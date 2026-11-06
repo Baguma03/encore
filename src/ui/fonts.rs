@@ -1,11 +1,13 @@
-//! The two font roles. The interface font, the bundled Lexend Deca, sets panels, overlays,
+//! The three font roles. The interface font, the bundled Lexend Deca, sets panels, overlays,
 //! notifications and every other piece of egui chrome. The display font sets the now playing
 //! display and exported clips; it defaults to the bundled Figtree and can be any installed font
-//! family or font file, switched while running.
+//! family or font file, switched while running, each with its own text sizes. The Up next font
+//! sets the Up next card: the display font unless a font of its own is configured.
 //!
 //! Each role has its own egui font families, so switching the display font only replaces the
-//! font data of the display families. egui's default fonts stay behind every family as glyph
-//! fallbacks (emoji, symbols and scripts the chosen fonts lack).
+//! font data of the display families and, while it has no font of its own, the Up next family.
+//! egui's default fonts stay behind every family as glyph fallbacks (emoji, symbols and scripts
+//! the chosen fonts lack).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,6 +16,8 @@ use std::sync::{mpsc, Arc};
 use egui::epaint::text::VariationCoords;
 use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
 use log::{info, warn};
+
+use crate::config::{FontEntry, TextSizes};
 
 /// Font data and family of the interface's regular face; it heads the proportional family.
 pub const INTERFACE_REGULAR: &str = "interface-regular";
@@ -26,6 +30,8 @@ const INTERFACE_FALLBACK_BOLD: &str = "interface-fallback-bold";
 pub const DISPLAY_REGULAR: &str = "display";
 /// Font data and family name of the display font's bold face.
 pub const DISPLAY_BOLD: &str = "display-bold";
+/// Font data and family name of the Up next card's bold face.
+pub const UP_NEXT_BOLD: &str = "up-next-bold";
 
 /// Name of the bundled display font, which needs no lookup.
 pub const BUNDLED_NAME: &str = "Figtree";
@@ -73,8 +79,54 @@ impl std::fmt::Debug for DisplayFont {
     }
 }
 
-/// The font definitions of both roles, with `display` as the display font.
-pub fn definitions(display: &DisplayFont) -> FontDefinitions {
+/// How the now playing display sets its text; exported clips take the same look.
+#[derive(Clone, Debug)]
+pub struct TextLook {
+    /// The display font.
+    pub font: DisplayFont,
+    /// The text sizes that go with `font`.
+    pub sizes: TextSizes,
+    /// Font of the Up next card; it follows `font` when `None`.
+    pub up_next_font: Option<DisplayFont>,
+    /// Multiplier of the Up next card's text size.
+    pub up_next_size: f32,
+}
+
+impl TextLook {
+    /// Installs the fonts of this look; see [`install`].
+    pub fn install(&self, ctx: &egui::Context) {
+        install(ctx, &self.font, self.up_next_font.as_ref());
+    }
+
+    /// Takes on the font and sizes of a switch, together, and says whether `change` was one
+    /// and so needs installing. Nothing changes while a font is still loading or after a
+    /// failure.
+    pub fn follow(&mut self, change: &Change) -> bool {
+        match change {
+            Change::Switched(font, sizes) => {
+                self.font = font.clone();
+                self.sizes = *sizes;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Default for TextLook {
+    fn default() -> Self {
+        Self {
+            font: DisplayFont::default(),
+            sizes: TextSizes::default(),
+            up_next_font: None,
+            up_next_size: 1.0,
+        }
+    }
+}
+
+/// The font definitions of every role, with `display` as the display font and `up_next` as the
+/// Up next card's, which is `display` when `None`.
+pub fn definitions(display: &DisplayFont, up_next: Option<&DisplayFont>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     // egui's own proportional fonts, kept behind every family as fallbacks.
     let fallbacks = fonts
@@ -100,6 +152,7 @@ pub fn definitions(display: &DisplayFont) -> FontDefinitions {
         (INTERFACE_FALLBACK_BOLD, bundled.bold),
         (DISPLAY_REGULAR, Arc::clone(&display.regular)),
         (DISPLAY_BOLD, Arc::clone(&display.bold)),
+        (UP_NEXT_BOLD, Arc::clone(&up_next.unwrap_or(display).bold)),
     ];
     for (name, data) in data {
         fonts.font_data.insert(name.to_owned(), data);
@@ -117,6 +170,7 @@ pub fn definitions(display: &DisplayFont) -> FontDefinitions {
         ),
         (FontFamily::Name(DISPLAY_REGULAR.into()), &[DISPLAY_REGULAR]),
         (FontFamily::Name(DISPLAY_BOLD.into()), &[DISPLAY_BOLD]),
+        (FontFamily::Name(UP_NEXT_BOLD.into()), &[UP_NEXT_BOLD]),
     ];
     for (family, faces) in families {
         let mut chain: Vec<String> = faces.iter().map(|f| (*f).to_owned()).collect();
@@ -126,10 +180,10 @@ pub fn definitions(display: &DisplayFont) -> FontDefinitions {
     fonts
 }
 
-/// Installs both roles' fonts, with `display` as the display font. Text laid out after this
-/// call uses them; otherwise they take over from the next frame.
-pub fn install(ctx: &egui::Context, display: &DisplayFont) {
-    ctx.set_fonts(definitions(display));
+/// Installs every role's fonts, as in [`definitions`]. Text laid out after this call uses them;
+/// otherwise they take over from the next frame.
+pub fn install(ctx: &egui::Context, display: &DisplayFont, up_next: Option<&DisplayFont>) {
+    ctx.set_fonts(definitions(display, up_next));
 }
 
 /// What an entry of the display font list names.
@@ -369,6 +423,19 @@ pub fn resolve(spec: &FontSpec) -> Result<DisplayFont, String> {
     })
 }
 
+/// The Up next card's font from its `entry` in the display font list's forms, loaded like
+/// [`resolve`]. `None` when unset, or unusable, which is logged; the card then follows the
+/// display font.
+pub fn load_up_next(entry: Option<&str>, home: Option<&Path>) -> Option<DisplayFont> {
+    let spec = FontSpec::parse(entry?, home);
+    resolve(&spec)
+        .map_err(|e| {
+            let name = spec.display_name();
+            warn!("Up next font {name}: {e}; following the display font");
+        })
+        .ok()
+}
+
 /// The bytes of the font file at `path`, checked to hold an OpenType face at `index`.
 fn read_font(path: &Path, index: u32) -> Result<egui::epaint::text::Blob, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -474,8 +541,8 @@ enum Slot {
 /// What a step through the list or a finished lookup did.
 #[derive(Debug)]
 pub enum Change {
-    /// Switched to this font; install it.
-    Switched(DisplayFont),
+    /// Switched to this font and the sizes of its entry; install it.
+    Switched(DisplayFont, TextSizes),
     /// Moved to a font whose lookup is still running; it is installed once it is ready.
     Loading(String),
     /// The list holds no other usable font.
@@ -488,6 +555,8 @@ pub enum Change {
 pub struct DisplayFonts {
     names: Vec<String>,
     slots: Vec<Slot>,
+    /// The text sizes of each entry.
+    sizes: Vec<TextSizes>,
     /// The entry chosen last.
     selected: usize,
     /// The entry whose font is installed.
@@ -497,17 +566,22 @@ pub struct DisplayFonts {
 
 impl DisplayFonts {
     /// Loads `entries[start]` right away, falling back to the bundled Figtree when it cannot be
-    /// used, and looks the other entries up on a background thread, calling `wake` as each one
-    /// is done.
+    /// used, with the sizes of Figtree's own entry if it has one, and looks the other entries up
+    /// on a background thread, calling `wake` as each one is done.
     pub fn new(
-        entries: &[String],
+        entries: &[FontEntry],
         start: usize,
         home: Option<&Path>,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
-        let mut specs: Vec<FontSpec> = entries.iter().map(|e| FontSpec::parse(e, home)).collect();
+        let mut specs: Vec<FontSpec> = entries
+            .iter()
+            .map(|e| FontSpec::parse(&e.font, home))
+            .collect();
+        let mut sizes: Vec<TextSizes> = entries.iter().map(|e| e.sizes).collect();
         if specs.is_empty() {
             specs.push(FontSpec::Bundled);
+            sizes.push(TextSizes::default());
         }
         let mut start = start.min(specs.len() - 1);
         let mut slots: Vec<Slot> = specs.iter().map(|_| Slot::Pending).collect();
@@ -524,6 +598,7 @@ impl DisplayFonts {
                     None => {
                         specs.insert(start, FontSpec::Bundled);
                         slots.insert(start, Slot::Pending);
+                        sizes.insert(start, TextSizes::default());
                         start
                     }
                 };
@@ -556,6 +631,7 @@ impl DisplayFonts {
         Self {
             names,
             slots,
+            sizes,
             selected: start,
             shown: start,
             results,
@@ -568,6 +644,11 @@ impl DisplayFonts {
             Slot::Ready(font) => font.clone(),
             _ => DisplayFont::bundled(),
         }
+    }
+
+    /// The text sizes of the installed display font.
+    pub fn sizes(&self) -> TextSizes {
+        self.sizes[self.shown]
     }
 
     /// Takes in finished lookups; reports a switch when the selected font has become ready, or
@@ -590,7 +671,7 @@ impl DisplayFonts {
                 change = Some(match &self.slots[i] {
                     Slot::Ready(font) => {
                         self.shown = i;
-                        Change::Switched(font.clone())
+                        Change::Switched(font.clone(), self.sizes[i])
                     }
                     _ => {
                         self.selected = self.shown;
@@ -612,7 +693,7 @@ impl DisplayFonts {
         match &self.slots[i] {
             Slot::Ready(font) => {
                 self.shown = i;
-                Change::Switched(font.clone())
+                Change::Switched(font.clone(), self.sizes[i])
             }
             _ => Change::Loading(self.names[i].clone()),
         }
@@ -622,6 +703,35 @@ impl DisplayFonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A font file that exists whatever is installed, as a list entry.
+    fn font_file() -> String {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/font/LexendDeca-Regular.ttf"
+        )
+        .to_owned()
+    }
+
+    /// Waits for the lookup a step started to end.
+    fn next_change(fonts: &mut DisplayFonts) -> Change {
+        loop {
+            if let Some(change) = fonts.poll() {
+                return change;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn sized(font: &str, lyrics: f32) -> FontEntry {
+        FontEntry {
+            font: font.to_owned(),
+            sizes: TextSizes {
+                lyrics,
+                ..Default::default()
+            },
+        }
+    }
 
     #[test]
     fn list_entries() {
@@ -735,18 +845,18 @@ mod tests {
 
     #[test]
     fn cycling_through_bundled_and_unusable_fonts() {
-        let entries = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let entries = |names: &[&str]| {
+            names
+                .iter()
+                .map(|s| FontEntry::plain(*s))
+                .collect::<Vec<_>>()
+        };
         let missing = "/nonexistent/Missing-Regular.ttf";
         let mut fonts = DisplayFonts::new(&entries(&["Figtree", missing]), 0, None, || {});
         assert_eq!(fonts.current().name(), "Figtree");
         // The missing file's lookup runs in the background; moving to it waits for it.
         assert!(matches!(fonts.step(true), Change::Loading(n) if n == "Missing"));
-        let change = loop {
-            if let Some(change) = fonts.poll() {
-                break change;
-            }
-            std::thread::yield_now();
-        };
+        let change = next_change(&mut fonts);
         assert!(matches!(change, Change::Failed(n) if n == "Missing"));
         assert_eq!(fonts.current().name(), "Figtree");
         assert!(matches!(fonts.step(false), Change::OnlyOne(n) if n == "Figtree"));
@@ -755,6 +865,103 @@ mod tests {
         let fonts = DisplayFonts::new(&entries(&[missing]), 0, None, || {});
         assert_eq!(fonts.current().name(), "Figtree");
         assert_eq!(fonts.names, ["Figtree", "Missing"]);
+    }
+
+    #[test]
+    fn sizes_follow_a_font_once_it_is_installed() {
+        let figtree = sized("Figtree", 0.8);
+        let file = sized(&font_file(), 0.6);
+        let mut fonts = DisplayFonts::new(&[figtree.clone(), file.clone()], 0, None, || {});
+        assert_eq!(fonts.sizes(), figtree.sizes);
+        let mut look = TextLook {
+            font: fonts.current(),
+            sizes: fonts.sizes(),
+            ..Default::default()
+        };
+
+        // While the font loads, the shown font keeps its sizes.
+        let loading = fonts.step(true);
+        assert!(matches!(loading, Change::Loading(_)));
+        assert!(!look.follow(&loading));
+        assert_eq!(look.sizes, figtree.sizes);
+        assert_eq!(fonts.sizes(), figtree.sizes);
+
+        // The sizes arrive with the font.
+        let switched = next_change(&mut fonts);
+        assert!(look.follow(&switched));
+        assert_eq!(look.font.name(), "LexendDeca");
+        assert_eq!(look.sizes, file.sizes);
+        assert_eq!(fonts.sizes(), file.sizes);
+
+        // A font that is ready switches at once, back and forth.
+        let back = fonts.step(false);
+        assert!(look.follow(&back));
+        assert_eq!(look.font.name(), "Figtree");
+        assert_eq!(look.sizes, figtree.sizes);
+        let forward = fonts.step(true);
+        assert!(look.follow(&forward));
+        assert_eq!(look.sizes, file.sizes);
+    }
+
+    #[test]
+    fn a_failed_switch_keeps_the_shown_font_and_sizes() {
+        let figtree = sized("Figtree", 0.8);
+        let missing = sized("/nonexistent/Missing-Regular.ttf", 0.4);
+        let mut fonts = DisplayFonts::new(&[figtree.clone(), missing], 0, None, || {});
+        let mut look = TextLook {
+            font: fonts.current(),
+            sizes: fonts.sizes(),
+            ..Default::default()
+        };
+        assert!(!look.follow(&fonts.step(true)));
+        let failed = next_change(&mut fonts);
+        assert!(matches!(failed, Change::Failed(_)));
+        assert!(!look.follow(&failed));
+        assert_eq!(look.font.name(), "Figtree");
+        assert_eq!(look.sizes, figtree.sizes);
+        assert_eq!(fonts.sizes(), figtree.sizes);
+    }
+
+    #[test]
+    fn a_step_with_no_other_font_changes_nothing() {
+        let mut fonts = DisplayFonts::new(&[sized("Figtree", 0.8)], 0, None, || {});
+        let mut look = TextLook {
+            sizes: fonts.sizes(),
+            ..Default::default()
+        };
+        let change = fonts.step(true);
+        assert!(matches!(change, Change::OnlyOne(_)));
+        assert!(!look.follow(&change));
+        assert_eq!(look.sizes.lyrics, 0.8);
+    }
+
+    #[test]
+    fn startup_picks_an_entrys_sizes() {
+        let list = [sized("Figtree", 0.8), sized(&font_file(), 0.6)];
+        let fonts = DisplayFonts::new(&list, 1, None, || {});
+        assert_eq!(fonts.current().name(), "LexendDeca");
+        assert_eq!(fonts.sizes().lyrics, 0.6);
+    }
+
+    #[test]
+    fn a_startup_fallback_uses_figtrees_own_sizes() {
+        let missing = sized("/nonexistent/Missing-Regular.ttf", 0.4);
+        // With Figtree listed, its entry's sizes.
+        let list = [sized("Figtree", 0.8), missing.clone()];
+        let fonts = DisplayFonts::new(&list, 1, None, || {});
+        assert_eq!(fonts.current().name(), "Figtree");
+        assert_eq!(fonts.sizes().lyrics, 0.8);
+        assert_eq!(fonts.names, ["Figtree", "Missing"]);
+
+        // Added to the list, the default sizes, the failed entry keeping its own.
+        let fonts = DisplayFonts::new(&[missing], 0, None, || {});
+        assert_eq!(fonts.current().name(), "Figtree");
+        assert_eq!(fonts.sizes(), TextSizes::default());
+        assert_eq!(fonts.sizes[1].lyrics, 0.4);
+
+        // An empty list stands for Figtree.
+        let fonts = DisplayFonts::new(&[], 0, None, || {});
+        assert_eq!(fonts.sizes(), TextSizes::default());
     }
 
     #[test]
@@ -780,13 +987,14 @@ mod tests {
     }
 
     #[test]
-    fn both_roles_install_with_fallbacks() {
-        let defs = definitions(&DisplayFont::bundled());
+    fn every_role_installs_with_fallbacks() {
+        let defs = definitions(&DisplayFont::bundled(), None);
         for (family, first) in [
             (FontFamily::Proportional, INTERFACE_REGULAR),
             (FontFamily::Name(INTERFACE_BOLD.into()), INTERFACE_BOLD),
             (FontFamily::Name(DISPLAY_REGULAR.into()), DISPLAY_REGULAR),
             (FontFamily::Name(DISPLAY_BOLD.into()), DISPLAY_BOLD),
+            (FontFamily::Name(UP_NEXT_BOLD.into()), UP_NEXT_BOLD),
         ] {
             let chain = &defs.families[&family];
             assert_eq!(chain[0], first);
@@ -797,7 +1005,7 @@ mod tests {
             );
         }
         let ctx = egui::Context::default();
-        install(&ctx, &DisplayFont::bundled());
+        install(&ctx, &DisplayFont::bundled(), None);
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let g = ui.painter().layout_no_wrap(
                 "Aä😀".into(),
@@ -807,6 +1015,33 @@ mod tests {
             assert!(g.size().x > 0.0);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_up_next_family_follows_the_display_font_unless_it_has_its_own() {
+        let display = resolve(&FontSpec::parse(&font_file(), None)).expect("font file");
+        let own = DisplayFont::bundled();
+        let data = |defs: &FontDefinitions, name: &str| Arc::clone(&defs.font_data[name]);
+
+        let defs = definitions(&display, None);
+        assert!(Arc::ptr_eq(&data(&defs, UP_NEXT_BOLD), &display.bold));
+
+        let defs = definitions(&display, Some(&own));
+        assert!(Arc::ptr_eq(&data(&defs, UP_NEXT_BOLD), &own.bold));
+        assert!(Arc::ptr_eq(&data(&defs, DISPLAY_BOLD), &display.bold));
+        assert!(Arc::ptr_eq(&data(&defs, DISPLAY_REGULAR), &display.regular));
+        let chain = &defs.families[&FontFamily::Name(UP_NEXT_BOLD.into())];
+        assert_eq!(chain[0], UP_NEXT_BOLD);
+    }
+
+    #[test]
+    fn up_next_font_loading() {
+        assert!(load_up_next(None, None).is_none());
+        let font = load_up_next(Some("figtree"), None).expect("bundled");
+        assert_eq!(font.name(), "Figtree");
+        let font = load_up_next(Some(&font_file()), None).expect("font file");
+        assert_eq!(font.name(), "LexendDeca");
+        assert!(load_up_next(Some("/nonexistent/Missing-Regular.ttf"), None).is_none());
     }
 
     /// Resolves a family installed on this machine through fontconfig.

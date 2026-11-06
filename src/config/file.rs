@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use log::{info, warn};
 use toml::{Table, Value};
 
+use super::{text_size, FontEntry, TextSizes};
+
 /// Commented-out starter file written when none exists; every key shows its default.
 pub const STARTER: &str = r#"# Encore configuration.
 #
@@ -64,16 +66,32 @@ pub const STARTER: &str = r#"# Encore configuration.
 # Folder for exported clips. Defaults to "~/Videos/encore".
 # export_dir = "~/Videos/encore"
 
-# Font of the now playing display (title, artist, album, lyrics, clock, times and the Up next
-# card) and of exported clips: "Figtree" (bundled), the family name of an installed font, or
-# the path to a .ttf or .otf file. Panels, overlays and notifications always use the bundled
-# Lexend Deca.
+# Font of the now playing display (title, artist, album, lyrics, clock, times and, unless
+# up_next_font is set, the Up next card) and of exported clips: "Figtree" (bundled), the family
+# name of an installed font, or the path to a .ttf or .otf file. Panels, overlays and
+# notifications always use the bundled Lexend Deca.
 # display_font = "Figtree"
 
 # Fonts the u key cycles through (Shift+u backwards), in the same forms as display_font. A
 # file named "...Regular..." takes its bold face from the file named "...Bold..." beside it.
 # Left unset, the list holds Figtree and display_font.
 # display_fonts = ["Figtree", "Inter", "~/.local/share/fonts/Poppins-Regular.ttf"]
+
+# An entry can also be a table that gives its font its own text sizes, for fonts that render
+# larger or smaller than others. title_size, artist_size, lyrics_size and clock_size each
+# multiply that text's default size (1.0 is the default, 0.7 is 70%, at most 4.0); a size left
+# out stays at the default. The album and the times have no size setting.
+# display_fonts = [
+#   "Figtree",
+#   { display_font = "Inter", lyrics_size = 0.7, title_size = 0.8 },
+# ]
+
+# Font of the Up next card, in the same forms as display_font. Left unset, the card follows the
+# display font; set, it stays when u changes the display font.
+# up_next_font = "Inter"
+
+# Multiplier of the Up next card's title and artist size, whichever font the card uses.
+# up_next_size = 1.0
 
 [mpd]
 # MPD server host. For a server with a password, use "password@host".
@@ -126,8 +144,10 @@ enum Kind {
     Choice(&'static [&'static str]),
     Text,
     Port,
-    /// A list of strings, or one string holding a comma-separated list.
-    List,
+    /// A text size multiplier, written as a float or an integer.
+    Size,
+    /// A list of strings and font tables, or one string holding a comma-separated list.
+    FontList,
 }
 
 /// Keys of the top level and of `[mpd]`, with the variable each stands in for.
@@ -163,7 +183,9 @@ const TOP_KEYS: &[(&str, &str, Kind)] = &[
     ("clock", "ENCORE_CLOCK", Kind::Bool),
     ("export_dir", "ENCORE_EXPORT_DIR", Kind::Text),
     ("display_font", "ENCORE_DISPLAY_FONT", Kind::Text),
-    ("display_fonts", "ENCORE_DISPLAY_FONTS", Kind::List),
+    ("display_fonts", "ENCORE_DISPLAY_FONTS", Kind::FontList),
+    ("up_next_font", "ENCORE_UP_NEXT_FONT", Kind::Text),
+    ("up_next_size", "ENCORE_UP_NEXT_SIZE", Kind::Size),
 ];
 const MPD_KEYS: &[(&str, &str, Kind)] = &[
     ("host", "MPD_HOST", Kind::Text),
@@ -171,18 +193,28 @@ const MPD_KEYS: &[(&str, &str, Kind)] = &[
     ("music_dir", "MPD_MUSIC_DIR", Kind::Text),
 ];
 
-/// The file's settings keyed by the variable each stands in for, in the variables' own
-/// spelling (`on`/`off` for switches). Unknown keys and bad values are logged and left out, so
-/// one mistake only drops that setting; a file that is not valid TOML gives no settings.
-pub fn parse(text: &str) -> HashMap<&'static str, String> {
+/// What a config file sets.
+#[derive(Debug, Default)]
+pub struct FileSettings {
+    /// Settings keyed by the variable each stands in for, in the variables' own spelling
+    /// (`on`/`off` for switches).
+    pub values: HashMap<&'static str, String>,
+    /// The entries of a `display_fonts` array, with sizes no variable can carry. The names of
+    /// the list still come from `values`, where a variable can replace them.
+    pub display_fonts: Vec<FontEntry>,
+}
+
+/// The file's settings. Unknown keys and bad values are logged and left out, so one mistake
+/// only drops that setting; a file that is not valid TOML gives no settings.
+pub fn parse(text: &str) -> FileSettings {
     let table: Table = match text.parse() {
         Ok(t) => t,
         Err(e) => {
             warn!("ignoring the config file, it is not valid TOML: {e}");
-            return HashMap::new();
+            return FileSettings::default();
         }
     };
-    let mut out = HashMap::new();
+    let mut out = FileSettings::default();
     read_table(&table, "", TOP_KEYS, &mut out);
     match table.get("mpd") {
         Some(Value::Table(mpd)) => read_table(mpd, "mpd.", MPD_KEYS, &mut out),
@@ -196,7 +228,7 @@ fn read_table(
     table: &Table,
     prefix: &str,
     keys: &[(&str, &'static str, Kind)],
-    out: &mut HashMap<&'static str, String>,
+    out: &mut FileSettings,
 ) {
     for (key, value) in table {
         if prefix.is_empty() && key == "mpd" {
@@ -206,18 +238,86 @@ fn read_table(
             warn!("ignoring unknown config key \"{prefix}{key}\"");
             continue;
         };
-        match convert(value, kind) {
+        let converted = match (kind, value) {
+            (Kind::FontList, Value::Array(items)) => font_entries(items).map(|entries| {
+                let names: Vec<_> = entries.iter().map(|e| e.font.as_str()).collect();
+                let names = names.join("\n");
+                out.display_fonts = entries;
+                names
+            }),
+            _ => convert(value, kind),
+        };
+        match converted {
             Some(v) => {
-                out.insert(*var, v);
+                out.values.insert(*var, v);
             }
             None => warn!("ignoring config key \"{prefix}{key}\": invalid value {value}"),
         }
     }
 }
 
-/// `value` in its variable's spelling, or `None` when it is not a valid `kind`. A list's
-/// entries are joined with newlines, so entries holding commas, such as some font file names,
-/// survive; see [`crate::config::split_list`].
+/// The entries of a `display_fonts` array, whose names are joined with newlines in
+/// [`FileSettings::values`] so names holding commas, such as some font file names, survive; see
+/// [`crate::config::split_list`]. A table that cannot be used is skipped; `None` when no entry
+/// is left, or when one is neither a string nor a table.
+fn font_entries(items: &[Value]) -> Option<Vec<FontEntry>> {
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::String(name) => entries.extend(
+                Some(name.trim())
+                    .filter(|n| !n.is_empty())
+                    .map(FontEntry::plain),
+            ),
+            Value::Table(table) => entries.extend(font_table(table)),
+            _ => return None,
+        }
+    }
+    (!entries.is_empty()).then_some(entries)
+}
+
+/// A `display_fonts` table as an entry, or `None` without a usable `display_font`. An unknown
+/// key or a bad size only drops that key, the element keeping its default size.
+fn font_table(table: &Table) -> Option<FontEntry> {
+    let name = table.get("display_font").and_then(Value::as_str);
+    let Some(font) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        warn!("skipping a display_fonts entry without a usable display_font");
+        return None;
+    };
+    let mut sizes = TextSizes::default();
+    for (key, value) in table {
+        let size = match key.as_str() {
+            "display_font" => continue,
+            "title_size" => &mut sizes.title,
+            "artist_size" => &mut sizes.artist,
+            "lyrics_size" => &mut sizes.lyrics,
+            "clock_size" => &mut sizes.clock,
+            _ => {
+                warn!("ignoring unknown key \"{key}\" of display font {font}");
+                continue;
+            }
+        };
+        match multiplier(value) {
+            Some(v) => *size = v,
+            None => warn!("ignoring \"{key}\" of display font {font}: invalid value {value}"),
+        }
+    }
+    Some(FontEntry {
+        font: font.to_owned(),
+        sizes,
+    })
+}
+
+/// `value` as a text size multiplier, or `None` when it is not a number in range.
+fn multiplier(value: &Value) -> Option<f32> {
+    match value {
+        Value::Float(f) => text_size(*f as f32),
+        Value::Integer(n) => text_size(*n as f32),
+        _ => None,
+    }
+}
+
+/// `value` in its variable's spelling, or `None` when it is not a valid `kind`.
 fn convert(value: &Value, kind: &Kind) -> Option<String> {
     match (kind, value) {
         (Kind::Bool, Value::Boolean(b)) => Some(if *b { "on" } else { "off" }.to_owned()),
@@ -230,15 +330,8 @@ fn convert(value: &Value, kind: &Kind) -> Option<String> {
             .ok()
             .filter(|&p| p > 0)
             .map(|p| p.to_string()),
-        (Kind::List, Value::String(s)) => Some(s.trim().to_owned()).filter(|s| !s.is_empty()),
-        (Kind::List, Value::Array(items)) => {
-            let entries = items
-                .iter()
-                .map(|v| v.as_str().map(str::trim))
-                .collect::<Option<Vec<_>>>()?;
-            let entries: Vec<_> = entries.into_iter().filter(|e| !e.is_empty()).collect();
-            (!entries.is_empty()).then(|| entries.join("\n"))
-        }
+        (Kind::Size, value) => multiplier(value).map(|m| m.to_string()),
+        (Kind::FontList, Value::String(s)) => Some(s.trim().to_owned()).filter(|s| !s.is_empty()),
         _ => None,
     }
 }
@@ -267,13 +360,16 @@ mod tests {
             export_dir = "~/clips"
             display_font = " Inter "
             display_fonts = ["Figtree", "Inter", "~/f/A,B-Regular.ttf"]
+            up_next_font = " Lato "
+            up_next_size = 0.9
 
             [mpd]
             host = "secret@media.lan"
             port = 6601
             music_dir = "/srv/music"
             "#,
-        );
+        )
+        .values;
         let expected: HashMap<&str, String> = [
             ("ENCORE_SOURCE", "mpris"),
             ("ENCORE_MPRIS_PLAYER", "spotify"),
@@ -294,6 +390,8 @@ mod tests {
                 "ENCORE_DISPLAY_FONTS",
                 "Figtree\nInter\n~/f/A,B-Regular.ttf",
             ),
+            ("ENCORE_UP_NEXT_FONT", "Lato"),
+            ("ENCORE_UP_NEXT_SIZE", "0.9"),
             ("MPD_HOST", "secret@media.lan"),
             ("MPD_PORT", "6601"),
             ("MPD_MUSIC_DIR", "/srv/music"),
@@ -306,11 +404,11 @@ mod tests {
 
     #[test]
     fn partial_file() {
-        let values = parse("layout = \"vibrant\"\n[mpd]\nport = 6602\n");
+        let values = parse("layout = \"vibrant\"\n[mpd]\nport = 6602\n").values;
         assert_eq!(values.len(), 2);
         assert_eq!(values["ENCORE_LAYOUT"], "vibrant");
         assert_eq!(values["MPD_PORT"], "6602");
-        assert!(parse("").is_empty());
+        assert!(parse("").values.is_empty());
     }
 
     #[test]
@@ -330,17 +428,20 @@ mod tests {
             port = 70000
             host = "box"
             "#,
-        );
+        )
+        .values;
         let mut keys: Vec<_> = values.keys().copied().collect();
         keys.sort_unstable();
         assert_eq!(keys, ["ENCORE_TINT", "MPD_HOST"]);
-        assert!(parse("mpd = 3\nmotion = false").contains_key("ENCORE_MOTION"));
-        assert_eq!(parse("[mpd]\nport = 0").get("MPD_PORT"), None);
+        assert!(parse("mpd = 3\nmotion = false")
+            .values
+            .contains_key("ENCORE_MOTION"));
+        assert_eq!(parse("[mpd]\nport = 0").values.get("MPD_PORT"), None);
     }
 
     #[test]
     fn font_lists() {
-        let fonts = |text: &str| parse(text).get("ENCORE_DISPLAY_FONTS").cloned();
+        let fonts = |text: &str| parse(text).values.get("ENCORE_DISPLAY_FONTS").cloned();
         assert_eq!(
             fonts("display_fonts = \"Inter, Poppins\""),
             Some("Inter, Poppins".into())
@@ -354,14 +455,157 @@ mod tests {
         assert_eq!(fonts("display_fonts = 3"), None);
     }
 
+    /// The entries the `display_fonts` of a file gives.
+    fn entries(list: &str) -> Vec<FontEntry> {
+        parse(&format!("display_fonts = {list}")).display_fonts
+    }
+
+    #[test]
+    fn font_tables() {
+        let settings = parse(
+            r#"display_fonts = [
+                "Figtree",
+                { display_font = " Inter ", lyrics_size = 0.7, title_size = 0.8 },
+                { display_font = "~/f/A,B.ttf", artist_size = 2, clock_size = 1.1 },
+                { display_font = "Lato" },
+            ]"#,
+        );
+        assert_eq!(
+            settings.values["ENCORE_DISPLAY_FONTS"],
+            "Figtree\nInter\n~/f/A,B.ttf\nLato"
+        );
+        let [figtree, inter, file, lato] = settings.display_fonts.as_slice() else {
+            panic!("{:?}", settings.display_fonts);
+        };
+        assert_eq!(*figtree, FontEntry::plain("Figtree"));
+        assert_eq!(inter.font, "Inter");
+        assert_eq!(
+            inter.sizes,
+            TextSizes {
+                lyrics: 0.7,
+                title: 0.8,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            file.sizes,
+            TextSizes {
+                artist: 2.0,
+                clock: 1.1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(*lato, FontEntry::plain("Lato"));
+        // An array of tables is the same list spelt differently.
+        let tables = "[[display_fonts]]\ndisplay_font = \"Inter\"\nlyrics_size = 0.5\n";
+        assert_eq!(parse(tables).display_fonts[0].sizes.lyrics, 0.5);
+    }
+
+    #[test]
+    fn bad_sizes_drop_only_that_size() {
+        for bad in [
+            "0", "-1", "0.0", "4.01", "5", "nan", "inf", "-inf", "\"0.7\"", "true", "[1.0]",
+        ] {
+            let entries = entries(&format!(
+                "[{{ display_font = \"Inter\", title_size = {bad}, lyrics_size = 0.7 }}]"
+            ));
+            assert_eq!(entries.len(), 1, "{bad}");
+            assert_eq!(entries[0].sizes.title, 1.0, "{bad}");
+            assert_eq!(entries[0].sizes.lyrics, 0.7, "{bad}");
+        }
+        // The ends of the range are fine.
+        let entries =
+            entries("[{ display_font = \"Inter\", title_size = 4, lyrics_size = 0.0001 }]");
+        assert_eq!(entries[0].sizes.title, 4.0);
+        assert_eq!(entries[0].sizes.lyrics, 0.0001);
+    }
+
+    #[test]
+    fn unknown_table_keys_are_ignored() {
+        let entries = entries("[{ display_font = \"Inter\", album_size = 2, lyrics_size = 0.7 }]");
+        assert_eq!(entries[0].sizes.lyrics, 0.7);
+        assert_eq!(entries[0].font, "Inter");
+    }
+
+    #[test]
+    fn tables_without_a_usable_font_are_skipped() {
+        let settings = parse(
+            r#"display_fonts = [
+                { lyrics_size = 0.7 },
+                "Inter",
+                { display_font = "" },
+                { display_font = 3 },
+                { display_font = "Lato", title_size = 0.5 },
+            ]"#,
+        );
+        assert_eq!(settings.values["ENCORE_DISPLAY_FONTS"], "Inter\nLato");
+        assert_eq!(settings.display_fonts.len(), 2);
+        assert_eq!(settings.display_fonts[1].sizes.title, 0.5);
+        // With nothing left the setting is unset.
+        let settings = parse("display_fonts = [{ lyrics_size = 0.7 }]");
+        assert!(settings.values.is_empty());
+        assert!(settings.display_fonts.is_empty());
+    }
+
+    #[test]
+    fn a_wrongly_typed_entry_drops_the_list_with_its_sizes() {
+        let settings = parse("display_fonts = [{ display_font = \"Inter\", title_size = 1 }, 3]");
+        assert!(settings.values.is_empty());
+        assert!(settings.display_fonts.is_empty());
+    }
+
+    #[test]
+    fn a_comma_separated_list_has_no_tables() {
+        let settings = parse("display_fonts = \"Inter, Poppins\"");
+        assert_eq!(settings.values["ENCORE_DISPLAY_FONTS"], "Inter, Poppins");
+        assert!(settings.display_fonts.is_empty());
+    }
+
+    #[test]
+    fn up_next_keys() {
+        let size = |value: &str| {
+            parse(&format!("up_next_size = {value}"))
+                .values
+                .get("ENCORE_UP_NEXT_SIZE")
+                .cloned()
+        };
+        assert_eq!(size("0.9"), Some("0.9".into()));
+        assert_eq!(size("2"), Some("2".into()));
+        for bad in ["0", "-1.5", "4.5", "nan", "inf", "\"0.9\"", "true"] {
+            assert_eq!(size(bad), None, "{bad}");
+        }
+        let font = |text: &str| parse(text).values.get("ENCORE_UP_NEXT_FONT").cloned();
+        assert_eq!(font("up_next_font = \" Inter \""), Some("Inter".into()));
+        assert_eq!(font("up_next_font = \"\""), None);
+        assert_eq!(font("up_next_font = 3"), None);
+    }
+
     #[test]
     fn invalid_toml_gives_no_settings() {
-        assert!(parse("layout = \"vibrant\"\nthis is not toml").is_empty());
+        assert!(parse("layout = \"vibrant\"\nthis is not toml")
+            .values
+            .is_empty());
     }
 
     #[test]
     fn starter_sets_nothing() {
-        assert!(parse(STARTER).is_empty());
+        let settings = parse(STARTER);
+        assert!(settings.values.is_empty());
+        assert!(settings.display_fonts.is_empty());
+    }
+
+    #[test]
+    fn starter_examples_parse() {
+        let uncommented = STARTER
+            .lines()
+            .filter_map(|l| l.strip_prefix("# "))
+            .skip_while(|l| *l != "display_fonts = [")
+            .take_while(|l| *l != "]")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let settings = parse(&format!("{uncommented}\n]\n"));
+        assert_eq!(settings.display_fonts.len(), 2);
+        assert_eq!(settings.display_fonts[1].sizes.lyrics, 0.7);
     }
 
     #[test]

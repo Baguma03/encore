@@ -16,7 +16,7 @@ use log::{info, warn};
 
 use crate::config::{Config, Layout, LyricsAlign, LyricsFlow};
 use crate::player::{Origin, SongInfo};
-use crate::ui::fonts::DisplayFont;
+use crate::ui::fonts::TextLook;
 use ffmpeg::Encoder;
 pub use ffmpeg::Quality;
 use render::Renderer;
@@ -150,8 +150,8 @@ pub struct ExportRequest {
     pub lyrics_align: LyricsAlign,
     /// How the Encore Classic style's synced lyrics move.
     pub lyrics_flow: LyricsFlow,
-    /// The display font, which the clip's text is set in.
-    pub display_font: DisplayFont,
+    /// The fonts and text sizes the clip's text is set in.
+    pub text: TextLook,
     pub quality: Quality,
 }
 
@@ -1050,12 +1050,15 @@ mod tests {
                 Ok("scrolling") => LyricsFlow::Scrolling,
                 _ => LyricsFlow::Stacked,
             },
-            display_font: match std::env::var("ENCORE_TEST_DISPLAY_FONT") {
+            text: match std::env::var("ENCORE_TEST_DISPLAY_FONT") {
                 Ok(entry) => {
                     let spec = crate::ui::fonts::FontSpec::parse(&entry, None);
-                    crate::ui::fonts::resolve(&spec).expect("display font")
+                    TextLook {
+                        font: crate::ui::fonts::resolve(&spec).expect("display font"),
+                        ..Default::default()
+                    }
                 }
-                Err(_) => DisplayFont::default(),
+                Err(_) => TextLook::default(),
             },
             quality: match std::env::var("ENCORE_TEST_QUALITY").as_deref() {
                 Ok("small") => Quality::Small,
@@ -1236,7 +1239,7 @@ mod tests {
             skip_buttons: true,
             lyrics_align: LyricsAlign::Right,
             lyrics_flow: LyricsFlow::Stacked,
-            display_font: DisplayFont::default(),
+            text: TextLook::default(),
             quality: Quality::Small,
         };
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

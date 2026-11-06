@@ -8,7 +8,7 @@ use egui::epaint::Mesh;
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Sense, Shape, Vec2};
 
 use super::backdrop;
-use super::classic::{self, Meta, Orientation, COLUMN_SLIDE};
+use super::classic::{self, clock_room, Meta, Orientation, SongText, COLUMN_SLIDE};
 use super::lyrics_column::{self, LyricsColumn};
 use super::scheme::Ink;
 use super::up_next::{self, UpNext};
@@ -108,16 +108,15 @@ struct Info {
 }
 
 impl Info {
-    fn new(painter: &Painter, song: &SongInfo, width: f32, unit: f32, ink: &Ink) -> Self {
+    fn new(painter: &Painter, text: &SongText, width: f32, unit: f32) -> Self {
         Self {
             meta: Meta::new(
                 painter,
-                song,
+                text,
                 unit * 0.052,
                 unit * 0.045,
                 width,
                 SUBTITLE_ALPHA,
-                ink,
             ),
             left: 0.0,
             top: 0.0,
@@ -219,12 +218,18 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
     };
 
     // Stacked arrangements move down below the Up next card while it shows.
-    let up_next = UpNext::new(ui, screen, view);
+    let clock = classic::clock_area(&painter, screen, view);
+    let up_next = UpNext::new(ui, screen, view).clear_of(clock, unit * 0.03, clock_t);
     let clear = up_next.clear_below(screen.top(), unit * 0.04);
+    let text = SongText {
+        song,
+        sizes: view.sizes,
+        ink: &ink,
+    };
     let place = match Orientation::of(screen.size()) {
-        Orientation::Landscape => landscape(&painter, screen, song, clock_t, lyrics_t, &ink),
-        Orientation::Portrait => portrait(&painter, screen, song, clock_t, clear, lyrics_t, &ink),
-        Orientation::Square => square(&painter, screen, song, clock_t, clear, lyrics_t, &ink),
+        Orientation::Landscape => landscape(&painter, screen, &text, clock_t, lyrics_t),
+        Orientation::Portrait => portrait(&painter, screen, &text, clock_t, clear, lyrics_t),
+        Orientation::Square => square(&painter, screen, &text, clock_t, clear, lyrics_t),
     };
 
     if lyrics_t > 0.01 {
@@ -235,7 +240,7 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
         let column = LyricsColumn {
             rect: place.lyrics,
             clear_top: up_next.clear_below(place.lyrics.top(), screen.height() * 0.04),
-            base: place.lyrics_base,
+            base: place.lyrics_base * view.sizes.lyrics,
             anchor: place.lyrics_anchor,
             alpha: lyrics_t,
             line_alpha,
@@ -258,21 +263,21 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
 fn landscape(
     painter: &Painter,
     screen: Rect,
-    song: &SongInfo,
+    text: &SongText,
     clock_t: f32,
     lyrics_t: f32,
-    ink: &Ink,
 ) -> Placement {
     let (w, h) = (screen.width(), screen.height());
+    let clock = 0.22 + clock_room(&text.sizes);
     let content = Rect::from_min_max(
-        Pos2::new(screen.left(), screen.top() + h * lerp(0.08, 0.22, clock_t)),
+        Pos2::new(screen.left(), screen.top() + h * lerp(0.08, clock, clock_t)),
         Pos2::new(screen.right(), screen.bottom() - h * 0.08),
     );
     let s = lerp((h * 0.5).min(w * 0.4), (h * 0.44).min(w * 0.32), lyrics_t)
         .min(content.height() / 1.32);
     let column_x = lerp(screen.center().x, screen.left() + w * 0.27, lyrics_t);
 
-    let info = Info::new(painter, song, s, s, ink);
+    let info = Info::new(painter, text, s, s);
     let gap = s * 0.06;
     let block_h = s + gap + info.height(painter);
     let top = content.center().y - block_h / 2.0;
@@ -304,20 +309,20 @@ pub fn lyrics_width(width: f32) -> f32 {
 fn portrait(
     painter: &Painter,
     screen: Rect,
-    song: &SongInfo,
+    text: &SongText,
     clock_t: f32,
     clear: f32,
     lyrics_t: f32,
-    ink: &Ink,
 ) -> Placement {
     let (w, h) = (screen.width(), screen.height());
     let u = w.min(h);
     let pad = w * 0.08;
-    let top = (screen.top() + lerp(h * 0.07, u * 0.24, clock_t)).max(clear);
+    let clock = u * (0.24 + clock_room(&text.sizes));
+    let top = (screen.top() + lerp(h * 0.07, clock, clock_t)).max(clear);
     let bottom = screen.bottom() - h * 0.04;
 
     let s = lerp((w * 0.8).min(h * 0.42), (w * 0.62).min(h * 0.34), lyrics_t);
-    let info = Info::new(painter, song, s, u * 0.85, ink);
+    let info = Info::new(painter, text, s, u * 0.85);
     let gap = u * 0.04;
     let block_h = s + gap + info.height(painter);
     let centered = (top + bottom - block_h) / 2.0;
@@ -349,27 +354,29 @@ fn portrait(
 fn square(
     painter: &Painter,
     screen: Rect,
-    song: &SongInfo,
+    text: &SongText,
     clock_t: f32,
     clear: f32,
     lyrics_t: f32,
-    ink: &Ink,
 ) -> Placement {
     let (w, h) = (screen.width(), screen.height());
     let u = w.min(h);
     let pad = w * 0.08;
-    let top = (screen.top() + lerp(u * 0.07, u * 0.23, clock_t)).max(clear);
+    let clock = u * (0.23 + clock_room(&text.sizes));
+    let top = (screen.top() + lerp(u * 0.07, clock, clock_t)).max(clear);
     let bottom = screen.bottom() - u * 0.05;
 
     let s = lerp(u * 0.42, u * 0.3, lyrics_t);
     let gap = u * 0.045;
-    let info = Info::new(painter, song, w - 2.0 * pad - s - gap, u * 0.75, ink);
+    let info = Info::new(painter, text, w - 2.0 * pad - s - gap, u * 0.75);
     let centered = (top + bottom - s) / 2.0;
     let art_top = lerp(centered.max(top), top, lyrics_t);
     let art = Rect::from_min_size(Pos2::new(screen.left() + pad, art_top), Vec2::splat(s));
-    let info_top = art.center().y - info.height(painter) / 2.0;
+    // Large text can run past the art, centred on it; it stays clear of what is around it.
+    let info_top = (art.center().y - info.height(painter) / 2.0).max(top);
+    let above_lyrics = art.bottom().max(info_top + info.height(painter));
     let lyrics = Rect::from_min_max(
-        Pos2::new(screen.left() + pad, art.bottom() + u * 0.05),
+        Pos2::new(screen.left() + pad, above_lyrics + u * 0.05),
         Pos2::new(screen.right() - pad, bottom),
     );
 

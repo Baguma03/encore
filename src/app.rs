@@ -10,7 +10,7 @@ use crate::config::{Config, Layout, LyricsAlign, LyricsFlow, Source};
 use crate::export::{self, Aspect, ExportJob, ExportRequest, ExportStatus, Quality, Style};
 use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
 use crate::ui::export_panel::{ExportPanel, LiveLook, Marks, PanelResult};
-use crate::ui::fonts::{self, DisplayFont, DisplayFonts};
+use crate::ui::fonts::{self, DisplayFonts, TextLook};
 use crate::ui::lyrics_panel::{self, LyricsPanel};
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::toasts::{Progress, Toast, Toasts};
@@ -251,8 +251,8 @@ pub struct App {
     lyrics_flow: LyricsFlow,
     /// The display fonts `u` cycles through.
     display_fonts: DisplayFonts,
-    /// The installed display font, which exports also use.
-    display_font: DisplayFont,
+    /// The installed fonts with their text sizes, which exports also use.
+    text: TextLook,
     export_panel: Option<ExportPanel>,
     /// Formats ticked in the export panel, kept for the session.
     export_formats: Vec<Aspect>,
@@ -279,8 +279,16 @@ impl App {
             dirs::home_dir().as_deref(),
             move || ctx.request_repaint(),
         );
-        let display_font = display_fonts.current();
-        fonts::install(&cc.egui_ctx, &display_font);
+        let text = TextLook {
+            font: display_fonts.current(),
+            sizes: display_fonts.sizes(),
+            up_next_font: fonts::load_up_next(
+                config.up_next_font.as_deref(),
+                dirs::home_dir().as_deref(),
+            ),
+            up_next_size: config.up_next_size,
+        };
+        text.install(&cc.egui_ctx);
 
         let ctx = cc.egui_ctx.clone();
         let player = Player::spawn(&config, Box::new(move || ctx.request_repaint()));
@@ -314,7 +322,7 @@ impl App {
             lyrics_align: config.lyrics_align,
             lyrics_flow: config.lyrics_flow,
             display_fonts,
-            display_font,
+            text,
             show_clock: config.clock,
             config,
             player,
@@ -441,14 +449,15 @@ impl App {
         }
     }
 
-    /// Installs a display font switched to and says what happened in a toast.
+    /// Installs a display font switched to, with its text sizes, and says what happened in a
+    /// toast.
     fn apply_font_change(&mut self, ctx: &egui::Context, change: fonts::Change) {
+        if self.text.follow(&change) {
+            self.text.install(ctx);
+        }
         let toast = match change {
-            fonts::Change::Switched(font) => {
-                fonts::install(ctx, &font);
-                let toast = Toast::new(format!("Display font: {}", font.name()), FONT_TOAST);
-                self.display_font = font;
-                toast
+            fonts::Change::Switched(font, _) => {
+                Toast::new(format!("Display font: {}", font.name()), FONT_TOAST)
             }
             fonts::Change::Loading(name) => {
                 Toast::new(format!("Display font: {name}"), FONT_TOAST).detail("Loading…")
@@ -457,7 +466,7 @@ impl App {
                 .detail("The only display font; list more under display_fonts in the config"),
             fonts::Change::Failed(name) => {
                 Toast::new(format!("Display font: {name} not found"), FONT_TOAST)
-                    .detail(format!("Staying with {}", self.display_font.name()))
+                    .detail(format!("Staying with {}", self.text.font.name()))
             }
         };
         self.toasts.replace("Display font", toast);
@@ -504,7 +513,7 @@ impl App {
                 skip_buttons: self.skip_buttons,
                 lyrics_align: self.lyrics_align,
                 lyrics_flow: self.lyrics_flow,
-                display_font: self.display_font.clone(),
+                text: self.text.clone(),
             },
         ));
     }
@@ -691,6 +700,8 @@ impl App {
             skip_buttons: self.skip_buttons,
             lyrics_align: self.lyrics_align,
             lyrics_flow: self.lyrics_flow,
+            sizes: self.text.sizes,
+            up_next_size: self.text.up_next_size,
         }
     }
 
@@ -726,7 +737,7 @@ impl App {
             ui.label(format!("Fullscreen: {}", self.fullscreen));
             ui.label(format!("Frame rate: {fps:.0} fps"));
             ui.label(format!("Layout: {:?}", self.layout));
-            ui.label(format!("Display font: {}", self.display_font.name()));
+            ui.label(format!("Display font: {}", self.text.font.name()));
             let found = match lyrics {
                 _ if !self.lyrics_enabled => "off".to_owned(),
                 LyricsState::Loading => "searching".to_owned(),

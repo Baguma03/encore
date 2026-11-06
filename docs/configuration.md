@@ -18,6 +18,8 @@ clock = true                # date and clock overlay at startup
 export_dir = "~/Videos/encore"
 display_font = "Figtree"    # bundled Figtree, an installed family or a font file
 display_fonts = ["Figtree", "Inter", "~/.local/share/fonts/Poppins-Regular.ttf"] # cycled with u
+up_next_font = "Inter"      # unset: follows the display font
+up_next_size = 1.0          # multiplier of the Up next card's text
 source = "auto"             # auto | mpd | mpris
 mpris_player = "spotify"    # substring of the player's bus name; unset: any player
 
@@ -27,7 +29,7 @@ port = 6600
 music_dir = "~/Music"
 ```
 
-Each setting takes the same values as the environment variable of the same meaning ([below](#environment-variables)), and an environment variable that is set overrides the file. Settings left out use their defaults. A key that is unknown or has an invalid value is skipped with a warning in the log, and a file that is not valid TOML is ignored as a whole, so a mistake never stops Encore from starting. The file is only read: settings changed with the keyboard while Encore runs last until it closes.
+Each setting takes the same values as the environment variable of the same meaning ([below](#environment-variables)), and an environment variable that is set overrides the file. Only the [text sizes](#text-sizes) of `display_fonts` entries have no variable. Settings left out use their defaults. A key that is unknown or has an invalid value is skipped with a warning in the log, and a file that is not valid TOML is ignored as a whole, so a mistake never stops Encore from starting. The file is only read: settings changed with the keyboard while Encore runs last until it closes.
 
 ## Environment variables
 Environment variables override the [configuration file](#configuration-file). The `ENCORE_*` variables also accept an `MPD_DISPLAY_*` spelling (for example `MPD_DISPLAY_LAYOUT`) when the `ENCORE_*` variable is unset.
@@ -52,7 +54,9 @@ Environment variables override the [configuration file](#configuration-file). Th
 | `ENCORE_MPRIS_PLAYER` | Case-insensitive part of an MPRIS player's name (for example `spotify`, `firefox`, `vlc` or `mpv`) to follow. Defaults to any player. |
 | `ENCORE_CLOCK` | `on` or `off`: the date and clock overlay at startup (`t` toggles it). Defaults to `on`. |
 | `ENCORE_DISPLAY_FONT` | The [display font](#display-fonts) at startup. Defaults to the first entry of `ENCORE_DISPLAY_FONTS`, else `Figtree`. |
-| `ENCORE_DISPLAY_FONTS` | Comma-separated [display fonts](#display-fonts) that `u` and `Shift`+`u` cycle through, for example `Figtree,Inter,~/fonts/Poppins-Regular.ttf`. Defaults to `Figtree` and the startup font. |
+| `ENCORE_DISPLAY_FONTS` | Comma-separated [display fonts](#display-fonts) that `u` and `Shift`+`u` cycle through, for example `Figtree,Inter,~/fonts/Poppins-Regular.ttf`. Defaults to `Figtree` and the startup font. Names only: it replaces the file's `display_fonts`, and with them their [text sizes](#text-sizes). |
+| `ENCORE_UP_NEXT_FONT` | The [Up next card's font](#up-next-card), in the forms of a display font entry. Defaults to following the display font. |
+| `ENCORE_UP_NEXT_SIZE` | Multiplier of the [Up next card's](#up-next-card) title and artist text, above `0` and at most `4`. Defaults to `1`. |
 
 ## Display fonts
 The [display font](layouts.md#display-font) sets the now playing display and exported clips; panels, overlays and notifications always use the bundled Lexend Deca. `display_font` picks the font at startup and `display_fonts` lists the fonts `u` cycles through (`Shift`+`u` goes backwards). Each entry is one of:
@@ -67,3 +71,44 @@ display_fonts = ["Figtree", "Inter", "~/.local/share/fonts/Poppins-Regular.ttf"]
 ```
 
 When `display_fonts` is unset, the list holds `Figtree` and `display_font`; a list without `display_font` gets it added at the front. In `ENCORE_DISPLAY_FONTS` the entries are separated by commas, so a file whose path contains a comma can only be listed in the configuration file. Entries that cannot be used are skipped, and an unusable startup font falls back to Figtree. The startup font loads before the window first draws; the other entries are looked up in the background, and switching to one still loading waits for it. The font chosen with `u` lasts until Encore closes.
+
+### Text sizes
+Some fonts render far larger than others at the same size, so an entry of `display_fonts` can be a table that gives its font its own text sizes. Tables and plain strings mix freely:
+
+```toml
+display_fonts = [
+  "Figtree",
+  { display_font = "Druk Wide Bold", lyrics_size = 0.7, title_size = 0.8 },
+  { display_font = "Monument Extended", lyrics_size = 0.75, artist_size = 0.9, clock_size = 1.1 },
+]
+```
+
+`display_font` names the font in any of the forms above and is required. The sizes are optional and independent of each other:
+
+| Key | Text it sets |
+| --- | --- |
+| `title_size` | The song title. |
+| `artist_size` | The artist name. In the Classic and Vibrant layouts the album beside it keeps its size. |
+| `lyrics_size` | The lyrics in every flow, with the spacing between lines, and the "Searching lyrics…" note. |
+| `clock_size` | The clock and the date above it. |
+
+Every size is a multiplier of the element's default size, not a size in pixels, because the layouts derive their text from the window and exported clips render at other resolutions: `1.0` is the default and `0.7` is 70%. Integers work as well as decimals, and a size left out means `1.0`. The album, the elapsed and remaining times, the Up next card and the "Nothing playing" and waiting messages have no size here, except that the Encore Classic layout shows "Nothing playing" in the title's place and at its size; the interface font's text is never affected. Text that shrinks to fit its space, such as a long title, still does so from the scaled size.
+
+Sizes follow the font. `u` applies the sizes of the entry it switches to once that font is installed, so a font still loading keeps the shown font and its sizes on screen, and so does one that turns out unusable. `display_font` picks the matching entry, ignoring case, with its sizes; a startup font that is not listed uses the default sizes. An unusable startup font falls back to Figtree, at the sizes of Figtree's own entry if it has one. When a font is listed twice, the first entry counts, sizes included.
+
+A size that is not a number above `0` and at most `4` is skipped with a warning and that element keeps its default size. An unknown key in a table is ignored with a warning, a table without a usable `display_font` is skipped with a warning, and the rest of the list stands. An entry that is neither a string nor a table invalidates `display_fonts` as a whole.
+
+Sizes exist only in the configuration file. `ENCORE_DISPLAY_FONTS` holds names alone, and when it is set the file's sizes do not apply; `ENCORE_DISPLAY_FONT` only picks the startup entry, so with the file's list its sizes still apply.
+
+### Up next card
+The [Up next card](layouts.md) has settings of its own, independent of the `display_fonts` entries:
+
+```toml
+up_next_font = "Inter"
+up_next_size = 0.9
+```
+
+- `up_next_font` takes the forms of a display font entry. Left unset, the card follows the current display font, `u` included. Set, it stays when `u` changes the display font. A font that cannot be used is skipped with a warning in the log, and the card follows the display font.
+- `up_next_size` multiplies the card's title and artist text, `1.0` being the default, above `0` and at most `4`; integers work too. Above `1.0` the cover, the spacing and the card's width grow with the text, up to the width of the window. Below it the card stays as it is and only the text shrinks. The `u` key leaves it alone.
+
+In the Classic and Vibrant layouts a card that would meet the date and clock at the top of the window moves below them.

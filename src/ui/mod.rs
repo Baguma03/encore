@@ -18,12 +18,13 @@ pub mod widgets;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Vec2};
 
 use encore::lyrics::LyricsState;
 
 use crate::art::{ArtTextures, Thumb, ART_FADE};
-use crate::config::{LyricsAlign, LyricsFlow};
+use crate::config::{LyricsAlign, LyricsFlow, TextSizes};
 use crate::player::PlayerState;
 use scheme::{Ink, Scheme};
 
@@ -130,6 +131,10 @@ pub struct View<'a> {
     pub lyrics_align: LyricsAlign,
     /// How the Encore Classic layout's synced lyrics move.
     pub lyrics_flow: LyricsFlow,
+    /// Multipliers of the text sizes, from the display font's list entry.
+    pub sizes: TextSizes,
+    /// Multiplier of the Up next card's text size.
+    pub up_next_size: f32,
 }
 
 impl View<'_> {
@@ -154,7 +159,7 @@ impl View<'_> {
 
 /// Installs the interface font and the bundled display font; see [`fonts`].
 pub fn install_fonts(ctx: &egui::Context) {
-    fonts::install(ctx, &fonts::DisplayFont::bundled());
+    fonts::install(ctx, &fonts::DisplayFont::bundled(), None);
 }
 
 /// The interface font's regular face, for panels, overlays and notifications.
@@ -175,6 +180,11 @@ pub fn display_light(size: f32) -> FontId {
 /// The display font's bold face.
 pub fn display_bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(fonts::DISPLAY_BOLD.into()))
+}
+
+/// The Up next font's bold face, for the Up next card.
+pub fn up_next_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(fonts::UP_NEXT_BOLD.into()))
 }
 
 /// Formats a duration as `m:ss`.
@@ -199,6 +209,49 @@ pub fn fit_text(
             return galley;
         }
         size *= 0.95;
+    }
+}
+
+/// Top of a row in `font` down to its baseline, and the row's height.
+fn row_metrics(painter: &Painter, font: FontId) -> (f32, f32) {
+    let row = painter.layout_no_wrap("x".to_owned(), font, Color32::WHITE);
+    let height = row.size().y;
+    let glyph = row.rows.first().and_then(|r| r.glyphs.first());
+    (glyph.map_or(height, |g| g.pos.y), height)
+}
+
+/// Lays out `lead` and `rest`, each a text with its font size, on one line sharing a baseline,
+/// shrinking both by 5% steps until the line is narrower than `max_width`.
+pub fn fit_text_pair(
+    painter: &Painter,
+    lead: (&str, f32),
+    rest: (&str, f32),
+    font: fn(f32) -> FontId,
+    max_width: f32,
+    color: Color32,
+) -> Arc<Galley> {
+    let mut scale = 1.0;
+    loop {
+        let sizes = [lead.1 * scale, rest.1 * scale];
+        let (big, small) = (sizes[0].max(sizes[1]), sizes[0].min(sizes[1]));
+        let (big_baseline, row) = row_metrics(painter, font(big));
+        let (small_baseline, small_row) = row_metrics(painter, font(small));
+        let mut job = LayoutJob::default();
+        for (text, size) in [(lead.0, sizes[0]), (rest.0, sizes[1])] {
+            let mut format = TextFormat::simple(font(size), color);
+            // egui puts the bottoms of a row's fonts together. It centres a line height, so this
+            // one moves the smaller font's baseline to the larger one's.
+            if size == small && big != small {
+                let line = 2.0 * (small_baseline + row - big_baseline) - small_row;
+                format.line_height = Some(line);
+            }
+            job.append(text, 0.0, format);
+        }
+        let galley = painter.layout_job(job);
+        if galley.size().x < max_width || small < 4.0 {
+            return galley;
+        }
+        scale *= 0.95;
     }
 }
 
@@ -326,6 +379,201 @@ mod tests {
         let (from, t) = source.switch(start + ART_FADE * 2).expect("fading");
         assert_eq!(from, blue());
         assert_eq!(t, 0.0);
+    }
+
+    /// Runs `check` with a painter whose context has the app's fonts.
+    fn with_painter(check: impl FnOnce(&Painter)) {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut check = Some(check);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            if let Some(check) = check.take() {
+                check(ui.painter());
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Height of the baseline of the glyph at `index` of `galley`'s first row.
+    fn baseline(galley: &Galley, index: usize) -> f32 {
+        galley.rows[0].glyphs[index].pos.y
+    }
+
+    #[test]
+    fn a_text_pair_shares_a_baseline() {
+        with_painter(|painter| {
+            for (lead, rest) in [(24.0, 40.0), (40.0, 24.0), (10.0, 80.0), (32.0, 32.0)] {
+                let galley = fit_text_pair(
+                    painter,
+                    ("Ab", lead),
+                    ("Cd", rest),
+                    display_light,
+                    f32::INFINITY,
+                    Color32::WHITE,
+                );
+                let (a, c) = (baseline(&galley, 0), baseline(&galley, 2));
+                assert!((a - c).abs() <= 1.0, "{lead} {rest}: {a} {c}");
+                // The row is as tall as the larger font alone.
+                let alone = painter.layout_no_wrap(
+                    "Ab".into(),
+                    display_light(lead.max(rest)),
+                    Color32::WHITE,
+                );
+                assert_eq!(galley.size().y, alone.size().y, "{lead} {rest}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_text_pair_shrinks_to_fit_keeping_its_proportions() {
+        with_painter(|painter| {
+            let lead = "A long enough name";
+            let rest = " — and an album";
+            let fit = |width| {
+                fit_text_pair(
+                    painter,
+                    (lead, 24.0),
+                    (rest, 48.0),
+                    display_light,
+                    width,
+                    Color32::WHITE,
+                )
+            };
+            let full = fit(f32::INFINITY);
+            let narrow = fit(full.size().x / 2.0);
+            assert!(narrow.size().x < full.size().x / 2.0);
+            let size = |g: &Galley, section: usize| g.job.sections[section].format.font_id.size;
+            assert_eq!(size(&full, 0), 24.0);
+            assert_eq!(size(&full, 1), 48.0);
+            assert!(size(&narrow, 1) < 48.0);
+            assert!((size(&narrow, 0) / size(&narrow, 1) - 0.5).abs() < 1e-3);
+            // Too narrow for any size, it stops at the smallest.
+            assert!(fit(1.0).size().x > 1.0);
+        });
+    }
+
+    /// Renders a layout to the PNG named by `ENCORE_LAYOUT_SNAPSHOT`, or `layout.png` in the temp
+    /// folder, late in a song so the Up next card shows, in `ENCORE_LAYOUT_SNAPSHOT_STYLE`
+    /// (`classic`, `vibrant` or `encore-classic`, the default) at `ENCORE_LAYOUT_SNAPSHOT_FRAME`
+    /// (`<width>x<height>`, default `1920x1080`). `ENCORE_LAYOUT_SNAPSHOT_FLOW` sets the lyrics
+    /// flow, `ENCORE_LAYOUT_SNAPSHOT_LYRICS=plain` shows plain lyrics, and
+    /// `ENCORE_LAYOUT_SNAPSHOT_TITLE`, `_ARTIST` and `_ALBUM` replace the song's tags. The text
+    /// follows `ENCORE_LAYOUT_SNAPSHOT_FONT`, `_UP_NEXT_FONT` (font list entries), `_TITLE_SIZE`,
+    /// `_ARTIST_SIZE`, `_LYRICS_SIZE`, `_CLOCK_SIZE` and `_UP_NEXT_SIZE` (multipliers).
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn layout_snapshot() {
+        use crate::config::LyricsFlow;
+        use crate::export::render::Renderer;
+        use crate::player::{Origin, PlayState, SongInfo};
+        use crate::ui::fonts::{load_up_next, resolve, FontSpec, TextLook};
+
+        let env = |name: &str| std::env::var(format!("ENCORE_LAYOUT_SNAPSHOT_{name}")).ok();
+        let size = |name: &str| env(name).map_or(1.0, |v| v.parse().expect("multiplier"));
+        let out = std::env::var_os("ENCORE_LAYOUT_SNAPSHOT")
+            .map_or_else(|| std::env::temp_dir().join("layout.png"), Into::into);
+        let (w, h) = env("FRAME").map_or((1920, 1080), |frame| {
+            let (w, h) = frame.split_once('x').expect("<width>x<height>");
+            (w.parse().expect("width"), h.parse().expect("height"))
+        });
+        let tag = |name: &str, default: &str| env(name).unwrap_or_else(|| default.to_owned());
+        let song = SongInfo {
+            id: 1,
+            file: "x.flac".into(),
+            title: tag("TITLE", "All The Stars"),
+            artist: tag("ARTIST", "Kendrick Lamar & SZA"),
+            album: tag("ALBUM", "Black Panther"),
+            duration: Some(Duration::from_secs(100)),
+            origin: Origin::Mpd,
+        };
+        let next = SongInfo {
+            id: 2,
+            file: "y.flac".into(),
+            title: "Pray For Me".into(),
+            artist: "The Weeknd".into(),
+            album: "Black Panther".into(),
+            duration: Some(Duration::from_secs(200)),
+            origin: Origin::Mpd,
+        };
+        let lines = [
+            "Love, let's talk about love",
+            "Is it anything and everything you hoped for?",
+            "",
+            "Or do the feeling haunt you?",
+            "I know the feeling haunt you",
+        ];
+        let lyrics = if env("LYRICS").as_deref() == Some("plain") {
+            encore::lyrics::Lyrics::Plain(lines.iter().map(|l| (*l).to_owned()).collect())
+        } else {
+            let lrc: String = (0..30)
+                .map(|i| format!("[01:{:02}.00]{}\n", 2 + i * 2, lines[i % lines.len()]))
+                .collect();
+            encore::lyrics::lrc::parse_lrc(&lrc)
+        };
+        let look = TextLook {
+            font: env("FONT").map_or_else(Default::default, |entry| {
+                resolve(&FontSpec::parse(&entry, None)).expect("display font")
+            }),
+            sizes: TextSizes {
+                title: size("TITLE_SIZE"),
+                artist: size("ARTIST_SIZE"),
+                lyrics: size("LYRICS_SIZE"),
+                clock: size("CLOCK_SIZE"),
+            },
+            up_next_font: load_up_next(env("UP_NEXT_FONT").as_deref(), None),
+            up_next_size: size("UP_NEXT_SIZE"),
+        };
+        let mut player = PlayerState::snapshot(song, Duration::from_secs(95), PlayState::Playing);
+        player.next = Some(next);
+
+        let mut r = Renderer::new([w, h]).expect("renderer");
+        look.install(r.ctx());
+        let art = ArtView {
+            fade: 1.0,
+            ..Default::default()
+        };
+        let now = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 3, 14, 12, 34, 0)
+            .single()
+            .expect("date");
+        let mut pixels = Vec::new();
+        for i in 0..45 {
+            let px = r
+                .render_frame(f64::from(i) / 30.0, 1.0 / 30.0, |ui| {
+                    let view = View {
+                        player: &player,
+                        art,
+                        next_cover: None,
+                        show_clock: true,
+                        lyrics_enabled: true,
+                        lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
+                        now,
+                        capture: false,
+                        motion: false,
+                        artist_bg: false,
+                        tint: false,
+                        skip_buttons: true,
+                        lyrics_align: LyricsAlign::Right,
+                        lyrics_flow: match env("FLOW").as_deref() {
+                            Some("classic") => LyricsFlow::Classic,
+                            Some("scrolling") => LyricsFlow::Scrolling,
+                            _ => LyricsFlow::Stacked,
+                        },
+                        sizes: look.sizes,
+                        up_next_size: look.up_next_size,
+                    };
+                    match env("STYLE").as_deref() {
+                        Some("classic") => classic::draw(ui, &view),
+                        Some("vibrant") => vibrant::draw(ui, &view),
+                        _ => encore_classic::draw(ui, &view),
+                    };
+                })
+                .expect("frame");
+            pixels = px.to_vec();
+        }
+        image::RgbaImage::from_raw(w, h, pixels)
+            .expect("image")
+            .save(&out)
+            .expect("save");
     }
 
     #[test]

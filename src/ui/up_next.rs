@@ -11,13 +11,16 @@ use egui::{Color32, FontId, Galley, Id, Painter, Pos2, Rect, Vec2};
 use super::classic::square_uv;
 use super::scheme::Ink;
 use super::widgets::{ease, lerp, paint_text_shadow};
-use super::{display_bold, with_alpha, View};
+use super::{up_next_bold, with_alpha, View};
 use crate::player::SongInfo;
 
 /// Song progress from which the card shows.
 const UP_NEXT_AT: f32 = 0.9;
 /// Seconds for the card to slide in or out.
 const UP_NEXT_SLIDE: f32 = 0.5;
+/// Widest the card gets relative to the window, leaving the margin it keeps on its right on
+/// the left as well.
+const MAX_WIDTH: f32 = 1.0 - 2.0 / 30.0;
 
 /// Whether the Up next card is due: the last stretch of a song with another one queued.
 pub fn up_next_due(progress: f32, has_next: bool) -> bool {
@@ -62,6 +65,47 @@ impl Colors {
     }
 }
 
+/// The card's proportions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Metrics {
+    width: f32,
+    pad: f32,
+    thumb: f32,
+}
+
+impl Metrics {
+    /// Proportions in a window `w` wide with shorter side `unit`, for text at `size` times its
+    /// default size which is `text_height` tall. Larger text enlarges the whole card, so that a
+    /// title keeps its room and the rows stay beside the cover; smaller text leaves the card as
+    /// it is. Text in a font with tall lines may overhang the cover by half of what separates it
+    /// from the countdown bar, and beyond that the cover grows to hold it.
+    fn new(w: f32, unit: f32, size: f32, text_height: f32) -> Self {
+        let grow = size.max(1.0);
+        let pad = unit * 0.02 * grow;
+        Self {
+            width: ((unit * 0.36).min(w * 0.24) * grow).min(w * MAX_WIDTH),
+            pad,
+            thumb: (unit * 0.075 * grow).max(text_height - pad * 0.7),
+        }
+    }
+}
+
+/// Font of the card's title in a window with shorter side `unit`, for text at `size` times its
+/// default size.
+fn title_font(unit: f32, size: f32) -> FontId {
+    up_next_bold(unit * 0.028 * size)
+}
+
+/// Font of the card's artist.
+fn artist_font(unit: f32, size: f32) -> FontId {
+    up_next_bold(unit * 0.021 * size)
+}
+
+/// Space between the card's title and artist.
+fn row_gap(unit: f32, size: f32) -> f32 {
+    unit * 0.005 * size
+}
+
 /// The card for one frame: its sizes, its place in the top-right corner of the screen and how
 /// far it has slid in.
 pub struct UpNext {
@@ -72,6 +116,8 @@ pub struct UpNext {
     thumb: f32,
     /// Size unit: the window's shorter side.
     unit: f32,
+    /// Multiplier of the text size.
+    text_size: f32,
     /// Slide amount: 0 hidden, 1 in place.
     t: f32,
     /// The song on the card, kept while it slides out after the song changes.
@@ -98,12 +144,18 @@ impl UpNext {
         } else {
             None
         };
+        let text_size = view.up_next_size;
+        let text_height = ui.fonts_mut(|f| {
+            f.row_height(&title_font(unit, text_size)) + f.row_height(&artist_font(unit, text_size))
+        }) + row_gap(unit, text_size);
+        let Metrics { width, pad, thumb } = Metrics::new(w, unit, text_size, text_height);
         Self {
             corner: Pos2::new(screen.right() - w / 30.0, screen.top() + h / 20.0),
-            width: (unit * 0.36).min(w * 0.24),
-            pad: unit * 0.02,
-            thumb: unit * 0.075,
+            width,
+            pad,
+            thumb,
             unit,
+            text_size,
             t: if song.is_some() { t } else { 0.0 },
             song,
             countdown: if due {
@@ -125,6 +177,15 @@ impl UpNext {
             Pos2::new(self.corner.x - self.width, self.corner.y),
             Pos2::new(self.corner.x, self.corner.y + height),
         )
+    }
+
+    /// Moves the card `gap` below `area` when they would meet, as far as `shown` asks: 0 leaves
+    /// it where it is, 1 moves it all the way.
+    pub fn clear_of(mut self, area: Rect, gap: f32, shown: f32) -> Self {
+        if shown > 0.0 && self.rect().intersects(area.expand(gap)) {
+            self.corner.y = lerp(self.corner.y, area.bottom() + gap, shown);
+        }
+        self
     }
 
     /// How far the card shows, eased: 0 hidden, 1 in place.
@@ -149,6 +210,7 @@ impl UpNext {
             pad,
             thumb,
             unit,
+            text_size,
             ..
         } = *self;
         let bar_h = self.bar_height();
@@ -184,14 +246,14 @@ impl UpNext {
 
         let text_x = thumb_rect.right() + pad * 0.8;
         let text_w = left + width - text_x;
-        let title = one_row(&painter, &song.title, display_bold(unit * 0.028), text_w);
-        let artist = one_row(&painter, &song.artist, display_bold(unit * 0.021), text_w);
-        let gap = unit * 0.005;
+        let title = one_row(&painter, &song.title, title_font(unit, text_size), text_w);
+        let artist = one_row(&painter, &song.artist, artist_font(unit, text_size), text_w);
+        let gap = row_gap(unit, text_size);
         let text_h = title.size().y + gap + artist.size().y;
         let text_top = thumb_rect.center().y - text_h / 2.0;
         let title_pos = Pos2::new(text_x, text_top);
         let artist_pos = Pos2::new(text_x, text_top + title.size().y + gap);
-        let halo = unit * 0.004;
+        let halo = unit * 0.004 * text_size;
         paint_text_shadow(&painter, title_pos, &title, colors.halo, halo);
         paint_text_shadow(&painter, artist_pos, &artist, colors.halo, halo);
         painter.galley_with_override_text_color(title_pos, title, colors.title);
@@ -236,5 +298,71 @@ mod tests {
         assert_eq!(slide_offset(0.0, 100.0), 100.0);
         assert_eq!(slide_offset(1.0, 100.0), 0.0);
         assert!((slide_offset(0.5, 100.0) - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_default_size_keeps_the_cards_proportions() {
+        let unit = 1080.0;
+        for w in [1920.0, 1080.0] {
+            // Figtree's rows are about this tall together.
+            let m = Metrics::new(w, unit, 1.0, unit * 0.064);
+            assert_eq!(m.width, (unit * 0.36f32).min(w * 0.24));
+            assert_eq!(m.pad, unit * 0.02);
+            assert_eq!(m.thumb, unit * 0.075);
+        }
+        assert_eq!(title_font(unit, 1.0).size, unit * 0.028);
+        assert_eq!(artist_font(unit, 1.0).size, unit * 0.021);
+        assert_eq!(row_gap(unit, 1.0), unit * 0.005);
+    }
+
+    #[test]
+    fn smaller_text_leaves_the_card_as_it_is() {
+        let m = Metrics::new(1920.0, 1080.0, 0.5, 1080.0 * 0.032);
+        assert_eq!(m, Metrics::new(1920.0, 1080.0, 1.0, 1080.0 * 0.064));
+    }
+
+    #[test]
+    fn larger_text_keeps_clear_of_the_countdown_bar() {
+        let (w, unit) = (1920.0, 1080.0);
+        // Rows in proportion to the size, and in a font whose lines are twice as tall.
+        for line in [1.2, 2.0] {
+            for size in [1.0, 1.5, 2.0, 4.0] {
+                let text = (0.049 * line + 0.005) * unit * size;
+                let m = Metrics::new(w, unit, size, text);
+                // The rows are centred on the cover; the bar is `pad * 0.7` below it.
+                let overhang = (text - m.thumb) / 2.0;
+                assert!(overhang < m.pad * 0.7, "line {line}, size {size}");
+                assert!(m.thumb <= m.width);
+            }
+        }
+    }
+
+    #[test]
+    fn the_card_moves_below_an_area_it_would_meet() {
+        let card = |left: f32| UpNext {
+            corner: Pos2::new(1000.0, 50.0),
+            width: 1000.0 - left,
+            pad: 20.0,
+            thumb: 80.0,
+            unit: 1000.0,
+            text_size: 1.0,
+            t: 1.0,
+            song: None,
+            countdown: 0.0,
+        };
+        let clock = Rect::from_min_max(Pos2::new(400.0, 40.0), Pos2::new(600.0, 200.0));
+        assert_eq!(card(700.0).clear_of(clock, 10.0, 1.0).rect().top(), 50.0);
+        assert_eq!(card(500.0).clear_of(clock, 10.0, 0.0).rect().top(), 50.0);
+        assert_eq!(card(500.0).clear_of(clock, 10.0, 1.0).rect().top(), 210.0);
+        assert_eq!(card(500.0).clear_of(clock, 10.0, 0.5).rect().top(), 130.0);
+    }
+
+    #[test]
+    fn the_card_stays_within_the_window() {
+        for (w, unit) in [(1920.0, 1080.0), (1080.0, 1080.0), (540.0, 540.0)] {
+            let m = Metrics::new(w, unit, 4.0, 0.3 * unit);
+            assert!(m.width <= w - 2.0 * w / 30.0 + 0.01);
+            assert!(m.thumb + m.pad < m.width);
+        }
     }
 }

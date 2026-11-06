@@ -20,7 +20,7 @@ The **Style** chips (**Classic**, **Vibrant** and **Encore Classic**) choose the
 - **Artist background**: the artist image as the background; it starts at the live setting of the chosen style's layout and is disabled, with a note, when the [artists folder](artist-backgrounds.md) has no image for the song's artist.
 - **Album colours**: [album colours](layouts.md#album-colours), taken from the artist image when it is the clip's background and from the cover otherwise, or the plain look when off.
 
-Encore Classic clips also follow the display's skip-button setting (`s`), and every clip sets its text in the [display font](layouts.md#display-font) shown when the panel opened.
+Encore Classic clips also follow the display's skip-button setting (`s`), and every clip sets its text as the display does when the panel opens: in the [display font](layouts.md#display-font) with its [text sizes](configuration.md#text-sizes), and with the [Up next card's](configuration.md#up-next-card) font and size. Sizes are multipliers, so they look the same at every format's resolution.
 
 ## Choosing the range
 The lines inside the clip are highlighted in the lyric list, and the range slider below it spans the whole song, with a tick at the start of every lyric line. All three controls stay in sync:

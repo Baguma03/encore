@@ -5,8 +5,12 @@ use std::path::{Path, PathBuf};
 
 use log::warn;
 
+use file::FileSettings;
+
 const DEFAULT_HOST: &str = "localhost";
 const DEFAULT_PORT: u16 = 6600;
+/// Largest multiplier a text size setting takes.
+const MAX_TEXT_SIZE: f32 = 4.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Layout {
@@ -134,6 +138,55 @@ impl Config {
     }
 }
 
+/// Text sizes a display font list entry sets, each a multiplier of the element's default size,
+/// which the layouts derive from the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSizes {
+    /// The song title.
+    pub title: f32,
+    /// The artist name.
+    pub artist: f32,
+    /// The lyrics, with their spacing.
+    pub lyrics: f32,
+    /// The clock and the date with it.
+    pub clock: f32,
+}
+
+impl Default for TextSizes {
+    fn default() -> Self {
+        Self {
+            title: 1.0,
+            artist: 1.0,
+            lyrics: 1.0,
+            clock: 1.0,
+        }
+    }
+}
+
+/// `size` when it can be a text size multiplier: above 0 and at most [`MAX_TEXT_SIZE`], which
+/// rules out infinities and NaN too.
+pub fn text_size(size: f32) -> Option<f32> {
+    (size > 0.0 && size <= MAX_TEXT_SIZE).then_some(size)
+}
+
+/// An entry of the display font list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontEntry {
+    /// A family name or a font file path.
+    pub font: String,
+    pub sizes: TextSizes,
+}
+
+impl FontEntry {
+    /// An entry of `font` at the default sizes.
+    pub fn plain(font: impl Into<String>) -> Self {
+        Self {
+            font: font.into(),
+            sizes: TextSizes::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub mpd_host: String,
@@ -169,19 +222,26 @@ pub struct Config {
     /// `display_fonts`, else Figtree. A family name or a font file path.
     pub display_font: String,
     /// Display fonts `u` cycles through: `ENCORE_DISPLAY_FONTS` or `display_fonts`, always
-    /// holding `display_font`; Figtree and `display_font` when unset.
-    pub display_fonts: Vec<String>,
+    /// holding `display_font`; Figtree and `display_font` when unset. Only the config file's
+    /// entries set sizes.
+    pub display_fonts: Vec<FontEntry>,
+    /// Font of the Up next card: `ENCORE_UP_NEXT_FONT` or `up_next_font`, in the forms of a
+    /// display font entry. The card follows the display font when unset.
+    pub up_next_font: Option<String>,
+    /// Multiplier of the Up next card's text size: `ENCORE_UP_NEXT_SIZE` or `up_next_size`.
+    pub up_next_size: f32,
 }
 
 impl Config {
     /// Reads the environment variables and the config file, the variables taking precedence.
     pub fn from_env() -> Self {
-        let file_values = config_file_path()
+        let file_settings = config_file_path()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|text| file::parse(&text))
             .unwrap_or_default();
         Self::from_sources(
-            layered(env_var, &file_values),
+            env_var,
+            &file_settings,
             |path| std::fs::read_to_string(path).ok(),
             dirs::video_dir(),
         )
@@ -190,16 +250,24 @@ impl Config {
     /// Builds the config from a variable lookup alone, reading no files.
     #[cfg(test)]
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
-        Self::from_sources(get, |_| None, None)
+        Self::from_sources(get, &FileSettings::default(), |_| None, None)
     }
 
-    /// Builds the config from a variable lookup, a file reader and the user's videos folder,
-    /// so parsing is testable without the real environment or filesystem.
+    /// Builds the config from a variable lookup, the config file's settings, a file reader and
+    /// the user's videos folder, so parsing is testable without the real environment or
+    /// filesystem.
     pub fn from_sources(
-        get: impl Fn(&str) -> Option<String>,
+        env: impl Fn(&str) -> Option<String>,
+        file_settings: &FileSettings,
         read_file: impl Fn(&Path) -> Option<String>,
         video_dir: Option<PathBuf>,
     ) -> Self {
+        // A variable replaces the file's list, and with it the sizes of the file's entries.
+        let sized_fonts: &[FontEntry] = match env_value(&env, "ENCORE_DISPLAY_FONTS") {
+            Some(_) => &[],
+            None => &file_settings.display_fonts,
+        };
+        let get = layered(env, &file_settings.values);
         let get = |key: &str| {
             lookup_with_legacy(&get, key)
                 .map(|v| v.trim().to_owned())
@@ -297,6 +365,15 @@ impl Config {
             get("ENCORE_DISPLAY_FONT"),
             get("ENCORE_DISPLAY_FONTS").map(|v| split_list(&v)),
         );
+        let display_fonts = with_sizes(display_fonts, sized_fonts);
+
+        let up_next_size = match get("ENCORE_UP_NEXT_SIZE") {
+            Some(raw) => raw.parse().ok().and_then(text_size).unwrap_or_else(|| {
+                warn!("invalid ENCORE_UP_NEXT_SIZE {raw:?}, using 1");
+                1.0
+            }),
+            None => 1.0,
+        };
 
         Self {
             mpd_host,
@@ -319,6 +396,8 @@ impl Config {
             clock: get("ENCORE_CLOCK").is_none_or(|v| !is_off(&v)),
             display_font,
             display_fonts,
+            up_next_font: get("ENCORE_UP_NEXT_FONT"),
+            up_next_size,
         }
     }
 
@@ -326,7 +405,7 @@ impl Config {
     pub fn display_font_index(&self) -> usize {
         self.display_fonts
             .iter()
-            .position(|f| same_font(f, &self.display_font))
+            .position(|f| same_font(&f.font, &self.display_font))
             .unwrap_or(0)
     }
 
@@ -363,17 +442,18 @@ pub fn write_starter_config() {
     }
 }
 
+/// The variable `key` of `env`, under its legacy name too, unless it is blank.
+fn env_value(env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    lookup_with_legacy(env, key).filter(|v| !v.trim().is_empty())
+}
+
 /// A lookup of the variables in `env` (including their legacy names) that falls back to the
 /// config file's settings, so a variable always overrides the file.
 fn layered<'a>(
     env: impl Fn(&str) -> Option<String> + 'a,
     file_values: &'a HashMap<&'static str, String>,
 ) -> impl Fn(&str) -> Option<String> + 'a {
-    move |key| {
-        lookup_with_legacy(&env, key)
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| file_values.get(key).cloned())
-    }
+    move |key| env_value(&env, key).or_else(|| file_values.get(key).cloned())
 }
 
 /// Variable prefix of the application's settings.
@@ -476,6 +556,21 @@ fn display_fonts(font: Option<String>, list: Option<Vec<String>>) -> (String, Ve
     (font, unique)
 }
 
+/// The display font list `fonts` with each font's sizes: those of its first entry in `sized`,
+/// else the default ones.
+fn with_sizes(fonts: Vec<String>, sized: &[FontEntry]) -> Vec<FontEntry> {
+    fonts
+        .into_iter()
+        .map(|font| {
+            let entry = sized.iter().find(|e| same_font(&e.font, &font));
+            FontEntry {
+                sizes: entry.map(|e| e.sizes).unwrap_or_default(),
+                font,
+            }
+        })
+        .collect()
+}
+
 /// The entries of a list setting: one per line when the value has several lines, as the
 /// config file passes its lists, otherwise comma-separated, as typed in a variable. Entries
 /// are trimmed and empty ones dropped.
@@ -528,12 +623,27 @@ mod tests {
         assert!(cfg.clock);
     }
 
+    fn font_names(cfg: &Config) -> Vec<String> {
+        cfg.display_fonts.iter().map(|e| e.font.clone()).collect()
+    }
+
+    /// Config from the text of a config file and variables.
+    fn from_file(text: &str, vars: &[(&str, &str)]) -> Config {
+        let env = |key: &str| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        Config::from_sources(env, &file::parse(text), |_| None, None)
+    }
+
     #[test]
     fn display_font_settings() {
         let fonts = |vars: &[(&str, &str)]| {
             let cfg = parse(vars);
             let index = cfg.display_font_index();
-            (cfg.display_font, cfg.display_fonts, index)
+            let list = font_names(&cfg);
+            (cfg.display_font, list, index)
         };
         let list = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(fonts(&[]), ("Figtree".into(), list(&["Figtree"]), 0));
@@ -584,15 +694,141 @@ mod tests {
         let file_values = file::parse(
             "display_font = \"Inter\"\ndisplay_fonts = [\"Figtree\", \"Inter\", \"/f/A,B.ttf\"]\n",
         );
-        let cfg = Config::from_sources(layered(|_| None, &file_values), |_| None, None);
+        let cfg = Config::from_sources(|_| None, &file_values, |_| None, None);
         assert_eq!(cfg.display_font, "Inter");
-        assert_eq!(cfg.display_fonts, ["Figtree", "Inter", "/f/A,B.ttf"]);
+        assert_eq!(font_names(&cfg), ["Figtree", "Inter", "/f/A,B.ttf"]);
         assert_eq!(cfg.display_font_index(), 1);
         // A variable replaces the file's list.
         let env = |key: &str| (key == "ENCORE_DISPLAY_FONTS").then(|| "Poppins,Inter".to_owned());
-        let cfg = Config::from_sources(layered(env, &file_values), |_| None, None);
-        assert_eq!(cfg.display_fonts, ["Poppins", "Inter"]);
+        let cfg = Config::from_sources(env, &file_values, |_| None, None);
+        assert_eq!(font_names(&cfg), ["Poppins", "Inter"]);
         assert_eq!(cfg.display_font_index(), 1);
+    }
+
+    #[test]
+    fn font_sizes_from_the_config_file() {
+        let text = r#"
+            display_fonts = [
+                "Figtree",
+                { display_font = "Druk Wide Bold", lyrics_size = 0.7, title_size = 0.8 },
+                { display_font = "Monument", artist_size = 0.9, clock_size = 1 },
+            ]
+        "#;
+        let cfg = from_file(text, &[]);
+        assert_eq!(font_names(&cfg), ["Figtree", "Druk Wide Bold", "Monument"]);
+        assert_eq!(cfg.display_font, "Figtree");
+        assert_eq!(cfg.display_font_index(), 0);
+        assert_eq!(cfg.display_fonts[0].sizes, TextSizes::default());
+        let druk = TextSizes {
+            lyrics: 0.7,
+            title: 0.8,
+            ..Default::default()
+        };
+        assert_eq!(cfg.display_fonts[1].sizes, druk);
+        let monument = TextSizes {
+            artist: 0.9,
+            ..Default::default()
+        };
+        assert_eq!(cfg.display_fonts[2].sizes, monument);
+
+        // The list has the sizes of every entry whichever the startup font is, and the startup
+        // font picks its entry whatever its case and whichever source sets it.
+        let startup = |cfg: &Config| cfg.display_fonts[cfg.display_font_index()].sizes;
+        let text = format!("display_font = \"druk wide bold\"\n{text}");
+        assert_eq!(startup(&from_file(&text, &[])), druk);
+        let cfg = from_file(&text, &[("ENCORE_DISPLAY_FONT", "MONUMENT")]);
+        assert_eq!(startup(&cfg), monument);
+
+        // A startup font that is not listed joins at the default sizes.
+        let cfg = from_file(&text, &[("ENCORE_DISPLAY_FONT", "Inter")]);
+        assert_eq!(font_names(&cfg)[0], "Inter");
+        assert_eq!(startup(&cfg), TextSizes::default());
+        assert_eq!(cfg.display_fonts[2].sizes, druk);
+    }
+
+    #[test]
+    fn the_first_entry_of_a_repeated_font_wins() {
+        let cfg = from_file(
+            r#"display_fonts = [
+                { display_font = "Inter", lyrics_size = 0.5 },
+                { display_font = "inter", lyrics_size = 0.9 },
+                "Poppins",
+                { display_font = "POPPINS", lyrics_size = 0.9 },
+            ]"#,
+            &[],
+        );
+        assert_eq!(font_names(&cfg), ["Inter", "Poppins"]);
+        assert_eq!(cfg.display_fonts[0].sizes.lyrics, 0.5);
+        assert_eq!(cfg.display_fonts[1].sizes.lyrics, 1.0);
+    }
+
+    #[test]
+    fn a_font_list_variable_drops_the_files_sizes() {
+        let text = r#"display_fonts = [{ display_font = "Inter", lyrics_size = 0.5 }, "Lato"]"#;
+        let cfg = from_file(text, &[("ENCORE_DISPLAY_FONTS", "Inter,Poppins")]);
+        assert_eq!(font_names(&cfg), ["Inter", "Poppins"]);
+        assert_eq!(cfg.display_fonts[0].sizes, TextSizes::default());
+        // The legacy name overrides the file as well.
+        let cfg = from_file(text, &[("MPD_DISPLAY_DISPLAY_FONTS", "Inter")]);
+        assert_eq!(cfg.display_fonts, [FontEntry::plain("Inter")]);
+        // So does a variable with no entries, which leaves the list unset.
+        let cfg = from_file(text, &[("ENCORE_DISPLAY_FONTS", " , ")]);
+        assert_eq!(cfg.display_fonts, [FontEntry::plain("Figtree")]);
+        // A blank variable does not, and a startup font variable only picks an entry.
+        let cfg = from_file(text, &[("ENCORE_DISPLAY_FONTS", " ")]);
+        assert_eq!(cfg.display_fonts[0].sizes.lyrics, 0.5);
+        let cfg = from_file(text, &[("ENCORE_DISPLAY_FONT", "inter")]);
+        assert_eq!(
+            cfg.display_fonts[cfg.display_font_index()].sizes.lyrics,
+            0.5
+        );
+    }
+
+    #[test]
+    fn up_next_settings() {
+        let cfg = parse(&[]);
+        assert_eq!(cfg.up_next_font, None);
+        assert_eq!(cfg.up_next_size, 1.0);
+
+        let cfg = parse(&[
+            ("ENCORE_UP_NEXT_FONT", " Inter "),
+            ("ENCORE_UP_NEXT_SIZE", " 0.9 "),
+        ]);
+        assert_eq!(cfg.up_next_font.as_deref(), Some("Inter"));
+        assert_eq!(cfg.up_next_size, 0.9);
+        assert_eq!(
+            parse(&[("MPD_DISPLAY_UP_NEXT_SIZE", "2")]).up_next_size,
+            2.0
+        );
+
+        for bad in ["big", "0", "-1", "4.5", "inf", "NaN"] {
+            let cfg = parse(&[("ENCORE_UP_NEXT_SIZE", bad)]);
+            assert_eq!(cfg.up_next_size, 1.0, "{bad}");
+        }
+
+        let text = "up_next_font = \"Lato\"\nup_next_size = 2\n";
+        let cfg = from_file(text, &[]);
+        assert_eq!(cfg.up_next_font.as_deref(), Some("Lato"));
+        assert_eq!(cfg.up_next_size, 2.0);
+        let cfg = from_file(
+            text,
+            &[
+                ("ENCORE_UP_NEXT_FONT", "Inter"),
+                ("ENCORE_UP_NEXT_SIZE", "0.5"),
+            ],
+        );
+        assert_eq!(cfg.up_next_font.as_deref(), Some("Inter"));
+        assert_eq!(cfg.up_next_size, 0.5);
+    }
+
+    #[test]
+    fn text_size_range() {
+        for good in [0.01, 0.7, 1.0, 4.0] {
+            assert_eq!(text_size(good), Some(good));
+        }
+        for bad in [0.0, -1.0, 4.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(text_size(bad), None);
+        }
     }
 
     #[test]
@@ -627,7 +863,7 @@ mod tests {
                     .map(|(_, v)| v.to_string())
             }
         };
-        let load = |vars| Config::from_sources(layered(env(vars), &file_values), |_| None, None);
+        let load = |vars| Config::from_sources(env(vars), &file_values, |_| None, None);
 
         let cfg = load(&[]);
         assert_eq!(cfg.layout, Layout::Vibrant);
@@ -657,7 +893,7 @@ mod tests {
     #[test]
     fn starter_config_gives_the_defaults() {
         let file_values = file::parse(file::STARTER);
-        let from_file = Config::from_sources(layered(|_| None, &file_values), |_| None, None);
+        let from_file = Config::from_sources(|_| None, &file_values, |_| None, None);
         let defaults = parse(&[]);
         assert_eq!(format!("{from_file:?}"), format!("{defaults:?}"));
     }
@@ -878,11 +1114,12 @@ mod tests {
             }
         };
 
-        let cfg = Config::from_sources(env(&[("HOME", "/home/u")]), read, None);
+        let no_file = FileSettings::default();
+        let cfg = Config::from_sources(env(&[("HOME", "/home/u")]), &no_file, read, None);
         assert_eq!(cfg.music_dir, Some("/home/u/Tunes".into()));
         assert_eq!(cfg.export_dir, PathBuf::from("/home/u/Videos/encore"));
 
-        let cfg = Config::from_sources(env(&[]), read, Some("/vids".into()));
+        let cfg = Config::from_sources(env(&[]), &no_file, read, Some("/vids".into()));
         assert_eq!(cfg.music_dir, Some("/var/lib/mpd/music".into()));
         assert_eq!(cfg.export_dir, PathBuf::from("/vids/encore"));
 
@@ -892,6 +1129,7 @@ mod tests {
                 ("MPD_MUSIC_DIR", "~/Override"),
                 ("ENCORE_EXPORT_DIR", "~/clips"),
             ]),
+            &no_file,
             read,
             Some("/vids".into()),
         );
@@ -903,6 +1141,7 @@ mod tests {
         };
         let cfg = Config::from_sources(
             env(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/xdg")]),
+            &no_file,
             xdg,
             None,
         );

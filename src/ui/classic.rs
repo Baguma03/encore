@@ -16,9 +16,11 @@ use super::widgets::{
     self, ease, icon_button, lerp, paint_icon_button, paint_seek_bar, seek_bar, Icon,
 };
 use super::{
-    cover_rect, display_bold, display_light, fit_text, fmt_time, with_alpha, View, FULL_UV,
+    cover_rect, display_bold, display_light, fit_text, fit_text_pair, fmt_time, with_alpha, View,
+    FULL_UV,
 };
 use crate::art::ArtTextures;
+use crate::config::TextSizes;
 use crate::player::{Command, PlayState, SongInfo};
 
 /// Height of the art-and-controls block as a multiple of the art size.
@@ -38,6 +40,12 @@ const PORTRAIT_ASPECT: f32 = 0.8;
 const MUTED: f32 = 0.6;
 /// Corner radius of the art as a fraction of its side.
 const ART_RADIUS: f32 = 0.03;
+/// Height of the date and clock at their default size, relative to the window's shorter side.
+const CLOCK_HEIGHT: f32 = 0.15;
+/// Distance of the date from the top of the window, relative to its shorter side.
+const CLOCK_TOP: f32 = 0.045;
+const DATE_FORMAT: &str = "%a %-d %b";
+const TIME_FORMAT: &str = "%H:%M";
 
 /// Black wash over the full-brightness moving art: lighter on dark covers so the movement
 /// shows, heavier on light ones so white text stays readable.
@@ -65,6 +73,19 @@ impl Orientation {
     }
 }
 
+/// Room the date and clock need below where the layouts leave them at their default size, as a
+/// share of the window's shorter side; 0 at that size or smaller.
+pub fn clock_room(sizes: &TextSizes) -> f32 {
+    CLOCK_HEIGHT * (sizes.clock - 1.0).max(0.0)
+}
+
+/// What the title and "Artist — Album" lines show, and how.
+pub struct SongText<'a> {
+    pub song: &'a SongInfo,
+    pub sizes: TextSizes,
+    pub ink: &'a Ink,
+}
+
 /// Title and "Artist — Album" lines.
 pub struct Meta {
     title: Arc<Galley>,
@@ -73,32 +94,22 @@ pub struct Meta {
 }
 
 impl Meta {
-    /// Lines of font sizes `title` and `subtitle`, shrunk to fit `width`, in `ink` with the
-    /// subtitle at opacity `muted`.
+    /// Lines of default font sizes `title` and `subtitle` scaled by `text`'s sizes, shrunk to fit
+    /// `width`, with the subtitle at opacity `muted`.
     pub fn new(
         painter: &Painter,
-        song: &SongInfo,
+        text: &SongText,
         title: f32,
         subtitle: f32,
         width: f32,
         muted: f32,
-        ink: &Ink,
     ) -> Self {
-        let sub = match (song.artist.is_empty(), song.album.is_empty()) {
-            (false, false) => format!("{} — {}", song.artist, song.album),
-            (false, true) => song.artist.clone(),
-            (true, _) => song.album.clone(),
-        };
+        let SongText { song, sizes, ink } = *text;
+        let title = title * sizes.title;
+        let color = with_alpha(ink.soft, muted);
         Self {
             title: fit_text(painter, &song.title, display_bold, title, width, ink.text),
-            subtitle: fit_text(
-                painter,
-                &sub,
-                display_light,
-                subtitle,
-                width,
-                with_alpha(ink.soft, muted),
-            ),
+            subtitle: subtitle_line(painter, song, subtitle, sizes.artist, width, color),
             gap: title / 7.5,
         }
     }
@@ -143,6 +154,33 @@ impl Meta {
         for (at, galley) in self.lines(pos, centered) {
             widgets::paint_text_shadow(painter, at, galley, alpha, radius);
         }
+    }
+}
+
+/// The "Artist — Album" line at font size `size`, the artist at `artist_size` times that, shrunk
+/// to fit `width`.
+fn subtitle_line(
+    painter: &Painter,
+    song: &SongInfo,
+    size: f32,
+    artist_size: f32,
+    width: f32,
+    color: Color32,
+) -> Arc<Galley> {
+    let fit = |text: &str, size| fit_text(painter, text, display_light, size, width, color);
+    let (artist, album) = (song.artist.as_str(), song.album.as_str());
+    match (artist.is_empty(), album.is_empty()) {
+        (false, false) if artist_size == 1.0 => fit(&format!("{artist} — {album}"), size),
+        (false, false) => fit_text_pair(
+            painter,
+            (artist, size * artist_size),
+            (&format!(" — {album}"), size),
+            display_light,
+            width,
+            color,
+        ),
+        (false, true) => fit(artist, size * artist_size),
+        (true, _) => fit(album, size),
     }
 }
 
@@ -238,12 +276,18 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
     };
 
     // Stacked arrangements move down below the Up next card while it shows.
-    let up_next = UpNext::new(ui, screen, view);
+    let clock = clock_area(&painter, screen, view);
+    let up_next = UpNext::new(ui, screen, view).clear_of(clock, unit * 0.03, clock_t);
     let clear = up_next.clear_below(screen.top(), unit * 0.04);
+    let text = SongText {
+        song,
+        sizes: view.sizes,
+        ink: &ink,
+    };
     let place = match Orientation::of(screen.size()) {
-        Orientation::Landscape => landscape(&painter, screen, song, clock_t, lyrics_t, &ink),
-        Orientation::Portrait => portrait(&painter, screen, song, clock_t, clear, lyrics_t, &ink),
-        Orientation::Square => square(&painter, screen, song, clock_t, clear, lyrics_t, &ink),
+        Orientation::Landscape => landscape(&painter, screen, &text, clock_t, lyrics_t),
+        Orientation::Portrait => portrait(&painter, screen, &text, clock_t, clear, lyrics_t),
+        Orientation::Square => square(&painter, screen, &text, clock_t, clear, lyrics_t),
     };
 
     paint_backdrop(
@@ -264,7 +308,7 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
         let column = LyricsColumn {
             rect: place.lyrics,
             clear_top: up_next.clear_below(place.lyrics.top(), screen.height() * 0.04),
-            base: place.lyrics_base,
+            base: place.lyrics_base * view.sizes.lyrics,
             anchor: place.lyrics_anchor,
             alpha: lyrics_t,
             line_alpha: lyrics_column::line_alpha,
@@ -287,21 +331,21 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
 fn landscape(
     painter: &Painter,
     screen: Rect,
-    song: &SongInfo,
+    text: &SongText,
     clock_t: f32,
     lyrics_t: f32,
-    ink: &Ink,
 ) -> Placement {
     let (w, h) = (screen.width(), screen.height());
+    let clock = 0.22 + clock_room(&text.sizes);
     let content = Rect::from_min_max(
-        Pos2::new(screen.left(), screen.top() + h * lerp(0.07, 0.22, clock_t)),
+        Pos2::new(screen.left(), screen.top() + h * lerp(0.07, clock, clock_t)),
         Pos2::new(screen.right(), screen.bottom() - h * 0.07),
     );
     let s = lerp((h * 0.48).min(w * 0.4), (h * 0.44).min(w * 0.3), lyrics_t)
         .min(content.height() / BLOCK_HEIGHT);
     let column_x = lerp(screen.center().x, screen.left() + w * 0.27, lyrics_t);
 
-    let meta = Meta::new(painter, song, s * 0.075, s * 0.055, s, MUTED, ink);
+    let meta = Meta::new(painter, text, s * 0.075, s * 0.055, s, MUTED);
     let block_h = s * 1.33 + meta.height() + Controls::time_height(painter, s);
     let top = content.center().y - block_h / 2.0;
     let art = Rect::from_min_size(Pos2::new(column_x - s / 2.0, top), Vec2::splat(s));
@@ -337,22 +381,22 @@ fn landscape(
 fn portrait(
     painter: &Painter,
     screen: Rect,
-    song: &SongInfo,
+    text: &SongText,
     clock_t: f32,
     clear: f32,
     lyrics_t: f32,
-    ink: &Ink,
 ) -> Placement {
     let (w, h) = (screen.width(), screen.height());
     let u = w.min(h);
     let pad = w * 0.08;
-    let top = (screen.top() + lerp(h * 0.07, u * 0.24, clock_t)).max(clear);
+    let clock = u * (0.24 + clock_room(&text.sizes));
+    let top = (screen.top() + lerp(h * 0.07, clock, clock_t)).max(clear);
 
     let control_unit = u * 0.5;
     let controls_top = screen.bottom() - h * 0.045 - Controls::height(painter, control_unit);
 
     let s = lerp((w * 0.78).min(h * 0.42), (w * 0.62).min(h * 0.36), lyrics_t);
-    let meta = Meta::new(painter, song, u * 0.05, u * 0.036, s, MUTED, ink);
+    let meta = Meta::new(painter, text, u * 0.05, u * 0.036, s, MUTED);
     let meta_gap = u * 0.045;
     let block_h = s + meta_gap + meta.height();
     let centered = (top + controls_top - u * 0.04 - block_h) / 2.0;
@@ -390,16 +434,16 @@ fn portrait(
 fn square(
     painter: &Painter,
     screen: Rect,
-    song: &SongInfo,
+    text: &SongText,
     clock_t: f32,
     clear: f32,
     lyrics_t: f32,
-    ink: &Ink,
 ) -> Placement {
     let (w, h) = (screen.width(), screen.height());
     let u = w.min(h);
     let pad = w * 0.08;
-    let top = (screen.top() + lerp(u * 0.07, u * 0.23, clock_t)).max(clear);
+    let clock = u * (0.23 + clock_room(&text.sizes));
+    let top = (screen.top() + lerp(u * 0.07, clock, clock_t)).max(clear);
 
     let control_unit = u * 0.4;
     let controls_top = screen.bottom() - u * 0.04 - Controls::height(painter, control_unit);
@@ -408,19 +452,21 @@ fn square(
     let meta_gap = u * 0.045;
     let meta = Meta::new(
         painter,
-        song,
+        text,
         u * 0.05,
         u * 0.034,
         w - 2.0 * pad - s - meta_gap,
         MUTED,
-        ink,
     );
     let centered = (top + controls_top - u * 0.04 - s) / 2.0;
     let art_top = lerp(centered.max(top), top, lyrics_t);
     let art = Rect::from_min_size(Pos2::new(screen.left() + pad, art_top), Vec2::splat(s));
-    let meta_pos = Pos2::new(art.right() + meta_gap, art.center().y - meta.height() / 2.0);
+    // Large text can run past the art, centred on it; it stays clear of what is around it.
+    let meta_top = (art.center().y - meta.height() / 2.0).max(top);
+    let meta_pos = Pos2::new(art.right() + meta_gap, meta_top);
+    let above_lyrics = art.bottom().max(meta_top + meta.height());
     let lyrics = Rect::from_min_max(
-        Pos2::new(screen.left() + pad, art.bottom() + u * 0.05),
+        Pos2::new(screen.left() + pad, above_lyrics + u * 0.05),
         Pos2::new(screen.right() - pad, controls_top - u * 0.04),
     );
 
@@ -714,23 +760,50 @@ pub fn paint_art(painter: &Painter, rect: Rect, view: &View, radius: f32) {
     }
 }
 
-/// Date and time centred at the top of the window in `ink`, sized from its shorter side.
+/// Fonts of the date and the time, sized from the window's shorter side `unit` and the view's
+/// clock size, with the distance the time rises into the date's row.
+fn clock_fonts(unit: f32, view: &View) -> (FontId, FontId, f32) {
+    let size = view.sizes.clock;
+    (
+        display_light(unit * 0.028 * size),
+        display_bold(unit / 10.0 * size),
+        unit * 0.005 * size,
+    )
+}
+
+/// The area [`paint_clock`] paints in.
+pub fn clock_area(painter: &Painter, screen: Rect, view: &View) -> Rect {
+    let unit = screen.width().min(screen.height());
+    let (date_font, time_font, overlap) = clock_fonts(unit, view);
+    let size = |format, font| {
+        painter
+            .layout_no_wrap(view.now.format(format).to_string(), font, Color32::WHITE)
+            .size()
+    };
+    let (date, time) = (size(DATE_FORMAT, date_font), size(TIME_FORMAT, time_font));
+    let area = Vec2::new(date.x.max(time.x), date.y - overlap + time.y);
+    let top = screen.top() + unit * CLOCK_TOP;
+    Rect::from_min_size(Pos2::new(screen.center().x - area.x / 2.0, top), area)
+}
+
+/// Date and time centred at the top of the window in `ink`.
 pub fn paint_clock(painter: &Painter, screen: Rect, view: &View, alpha: f32, ink: &Ink) {
     let h = screen.width().min(screen.height());
+    let (date_font, time_font, overlap) = clock_fonts(h, view);
     let now = view.now;
-    let date_pos = Pos2::new(screen.center().x, screen.top() + h * 0.045);
+    let date_pos = Pos2::new(screen.center().x, screen.top() + h * CLOCK_TOP);
     let date = painter.text(
         date_pos,
         Align2::CENTER_TOP,
-        now.format("%a %-d %b").to_string(),
-        display_light(h * 0.028),
+        now.format(DATE_FORMAT).to_string(),
+        date_font,
         with_alpha(ink.soft, 0.6 * alpha),
     );
     painter.text(
-        Pos2::new(date_pos.x, date.bottom() - h * 0.005),
+        Pos2::new(date_pos.x, date.bottom() - overlap),
         Align2::CENTER_TOP,
-        now.format("%H:%M").to_string(),
-        display_bold(h / 10.0),
+        now.format(TIME_FORMAT).to_string(),
+        time_font,
         with_alpha(ink.text, 0.85 * alpha),
     );
 }
@@ -738,6 +811,116 @@ pub fn paint_clock(painter: &Painter, screen: Rect, view: &View, alpha: f32, ink
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player::Origin;
+    use crate::ui::install_fonts;
+
+    fn song(artist: &str, album: &str) -> SongInfo {
+        SongInfo {
+            id: 1,
+            file: "x.flac".into(),
+            artist: artist.into(),
+            title: "A Title".into(),
+            album: album.into(),
+            duration: None,
+            origin: Origin::Mpd,
+        }
+    }
+
+    /// The title and subtitle of `song` at font sizes 40 and 30, `width` wide, passed to `check`.
+    fn with_meta(song: &SongInfo, sizes: TextSizes, width: f32, check: impl Fn(&Painter, &Meta)) {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let painter = ui.painter();
+            let ink = Ink::WHITE;
+            let text = SongText {
+                song,
+                sizes,
+                ink: &ink,
+            };
+            check(
+                painter,
+                &Meta::new(painter, &text, 40.0, 30.0, width, MUTED),
+            );
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn default_sizes_set_the_lines_as_one_text() {
+        let song = song("Artist", "Album");
+        with_meta(&song, TextSizes::default(), 1000.0, |painter, meta| {
+            let fit = |text: &str, font: fn(f32) -> FontId, size: f32| {
+                fit_text(painter, text, font, size, 1000.0, Color32::WHITE)
+            };
+            let subtitle = fit("Artist — Album", display_light, 30.0);
+            let title = fit("A Title", display_bold, 40.0);
+            assert_eq!(meta.subtitle.job.sections.len(), 1);
+            assert_eq!(meta.subtitle.size(), subtitle.size());
+            assert_eq!(meta.title.size(), title.size());
+            assert_eq!(meta.gap, 40.0 / 7.5);
+        });
+    }
+
+    #[test]
+    fn sizes_reach_only_their_own_text() {
+        let font_size = |g: &Galley, section: usize| g.job.sections[section].format.font_id.size;
+        let song_with_album = song("Artist", "Album");
+        let sizes = TextSizes {
+            title: 0.5,
+            ..Default::default()
+        };
+        with_meta(&song_with_album, sizes, 1000.0, |_, meta| {
+            assert_eq!(font_size(&meta.title, 0), 20.0);
+            assert_eq!(font_size(&meta.subtitle, 0), 30.0);
+            assert_eq!(meta.gap, 20.0 / 7.5);
+        });
+
+        // The artist scales; the album beside it keeps its size.
+        let sizes = TextSizes {
+            artist: 0.5,
+            ..Default::default()
+        };
+        with_meta(&song_with_album, sizes, 1000.0, |_, meta| {
+            assert_eq!(font_size(&meta.title, 0), 40.0);
+            assert_eq!(meta.subtitle.text(), "Artist — Album");
+            assert_eq!(font_size(&meta.subtitle, 0), 15.0);
+            assert_eq!(font_size(&meta.subtitle, 1), 30.0);
+        });
+        with_meta(&song("Artist", ""), sizes, 1000.0, |_, meta| {
+            assert_eq!(font_size(&meta.subtitle, 0), 15.0);
+        });
+        with_meta(&song("", "Album"), sizes, 1000.0, |_, meta| {
+            assert_eq!(font_size(&meta.subtitle, 0), 30.0);
+        });
+    }
+
+    #[test]
+    fn scaled_lines_still_shrink_to_fit() {
+        let sizes = TextSizes {
+            title: 3.0,
+            artist: 3.0,
+            ..Default::default()
+        };
+        let song = song("A rather long artist name", "An even longer album name");
+        with_meta(&song, sizes, 300.0, |_, meta| {
+            assert!(meta.title.size().x < 300.0);
+            assert!(meta.subtitle.size().x < 300.0);
+        });
+    }
+
+    #[test]
+    fn only_a_larger_clock_needs_room() {
+        let room = |clock| {
+            clock_room(&TextSizes {
+                clock,
+                ..Default::default()
+            })
+        };
+        assert_eq!(room(1.0), 0.0);
+        assert_eq!(room(0.5), 0.0);
+        assert!((room(2.0) - CLOCK_HEIGHT).abs() < 1e-6);
+    }
 
     #[test]
     fn orientation_from_size() {

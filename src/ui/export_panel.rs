@@ -11,7 +11,7 @@ use egui::{
 };
 use encore::lyrics::{LyricLine, Lyrics, LyricsState};
 
-use super::fonts::DisplayFont;
+use super::fonts::TextLook;
 use super::panel_theme::PanelTheme;
 use super::{font_bold, font_light, with_alpha};
 use crate::art;
@@ -269,8 +269,8 @@ pub struct LiveLook {
     pub skip_buttons: bool,
     pub lyrics_align: LyricsAlign,
     pub lyrics_flow: LyricsFlow,
-    /// The display font, which the clip's text is set in.
-    pub display_font: DisplayFont,
+    /// The fonts and text sizes the clip's text is set in.
+    pub text: TextLook,
 }
 
 /// A drag on the range slider: what it holds, the range and the pointer's song position when
@@ -304,7 +304,7 @@ pub struct ExportPanel {
     skip_buttons: bool,
     lyrics_align: LyricsAlign,
     lyrics_flow: LyricsFlow,
-    display_font: DisplayFont,
+    text: TextLook,
     scroll_to: Option<usize>,
     /// Colours of the frame being drawn.
     theme: PanelTheme,
@@ -347,7 +347,7 @@ impl ExportPanel {
             skip_buttons: live.skip_buttons,
             lyrics_align: live.lyrics_align,
             lyrics_flow: live.lyrics_flow,
-            display_font: live.display_font,
+            text: live.text,
             scroll_to: None,
             theme: PanelTheme::PLAIN,
         };
@@ -440,7 +440,7 @@ impl ExportPanel {
             skip_buttons: self.skip_buttons,
             lyrics_align: self.lyrics_align,
             lyrics_flow: self.lyrics_flow,
-            display_font: self.display_font.clone(),
+            text: self.text.clone(),
             quality,
         }
     }
@@ -1599,7 +1599,7 @@ mod snapshot {
                 skip_buttons: true,
                 lyrics_align: LyricsAlign::Right,
                 lyrics_flow: LyricsFlow::Stacked,
-                display_font: DisplayFont::default(),
+                text: TextLook::default(),
             },
         );
         if panel.synced().is_some() {
@@ -1644,7 +1644,7 @@ mod snapshot {
         if let Ok(entry) = std::env::var("ENCORE_EXPORT_PANEL_DISPLAY_FONT") {
             let spec = crate::ui::fonts::FontSpec::parse(&entry, None);
             let font = crate::ui::fonts::resolve(&spec).expect("display font");
-            crate::ui::fonts::install(r.ctx(), &font);
+            crate::ui::fonts::install(r.ctx(), &font, None);
         }
         let art = art_song.map(|s| {
             let images = art::load_art_images(&crate::config::Config::from_env(), &s);
@@ -1677,6 +1677,8 @@ mod snapshot {
                         skip_buttons: true,
                         lyrics_align: LyricsAlign::Right,
                         lyrics_flow: LyricsFlow::Stacked,
+                        sizes: Default::default(),
+                        up_next_size: 1.0,
                     };
                     classic::draw(ui, &view);
                     let ctx = ui.ctx().clone();

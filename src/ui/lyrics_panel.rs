@@ -3509,6 +3509,8 @@ mod snapshot {
                         skip_buttons: true,
                         lyrics_align: LyricsAlign::Right,
                         lyrics_flow: LyricsFlow::Stacked,
+                        sizes: Default::default(),
+                        up_next_size: 1.0,
                     };
                     classic::draw(ui, &view);
                     let ctx = ui.ctx().clone();

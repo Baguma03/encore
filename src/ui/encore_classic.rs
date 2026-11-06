@@ -202,10 +202,11 @@ fn paint(
     let gap = w.min(h) * 0.03;
     let full = block.play.right() - block.title.x;
     let beside_button = block.play.left() - gap - block.title.x;
+    let sizes = view.sizes;
     let fit = |text, size, width, color| fit_text(painter, text, display_bold, size, width, color);
     let artist_text = fit(
         artist,
-        block.title_size / 2.0,
+        block.title_size / 2.0 * sizes.artist,
         beside_button,
         scheme.subtext,
     );
@@ -215,9 +216,10 @@ fn paint(
         let height = title.size().y + artist_gap + artist_text.size().y;
         block.title.y.min(art_rect.bottom() - height)
     };
-    let mut title_text = fit(title, block.title_size, full, scheme.text);
+    let title_size = block.title_size * sizes.title;
+    let mut title_text = fit(title, title_size, full, scheme.text);
     if title_top(&title_text) + title_text.size().y > block.play.top() - gap {
-        title_text = fit(title, block.title_size, beside_button, scheme.text);
+        title_text = fit(title, title_size, beside_button, scheme.text);
     }
     let title_pos = Pos2::new(block.title.x, title_top(&title_text));
     let artist_pos = title_pos + Vec2::new(0.0, title_text.size().y + artist_gap);
@@ -251,21 +253,25 @@ fn paint(
     // Lyrics in a column as wide as the Vibrant layout's, placed by the view's alignment between
     // the title's left edge and the play button's right edge. The active line's top stays at
     // `slot`, 60% of the art's height above the art; lines end one and a half art-to-title gaps
-    // above the title. While the Up next card shows, the area's top moves below it when the
-    // column reaches under the card, never past the active line.
+    // above the title, measured from where a larger title rose to. While the Up next card shows,
+    // the area's top moves below it when the column reaches under the card.
     let x_range = lyrics_x_range(block, w, view.lyrics_align);
     let under_card = x_range.max > up_next.rect().left() - w * 0.02;
     let top = origin.y + h * 0.06;
-    let bottom = block.title.y - LYRICS_BOTTOM_GAP * (block.title.x - art_rect.right());
+    let enlarged = sizes.title > 1.0 || sizes.artist > 1.0;
+    let title_y = if enlarged { title_pos.y } else { block.title.y };
+    let bottom = title_y - LYRICS_BOTTOM_GAP * (block.title.x - art_rect.right());
     if bottom > top && x_range.span() > 0.0 {
         // The Vibrant layout's lyric size at the same window size.
-        let base = (h / 22.0).min(x_range.span() / 14.0);
+        let base = (h / 22.0).min(x_range.span() / 14.0) * sizes.lyrics;
         let slot = (art_rect.top() - ACTIVE_LINE_RISE * art_rect.height()).clamp(top, bottom);
         let clear = if under_card {
             up_next.clear_below(top, h * 0.04)
         } else {
             top
         };
+        // A card reaching further down than the active line's place pushes the line below it.
+        let slot = slot.max(clear.min(bottom));
         let area = Rect::from_x_y_ranges(x_range, clear.min(slot)..=bottom);
         paint_lyrics(ui, painter, area, slot, base, view, scheme.text);
     }
@@ -275,9 +281,14 @@ fn paint(
 /// The date above the time, centred over the art with the time's bottom just above it, at
 /// `alpha`. `unit` is the shorter side of the screen.
 fn paint_clock(painter: &Painter, art: Rect, unit: f32, view: &View, scheme: &Scheme, alpha: f32) {
-    let time = painter.layout_no_wrap(
-        view.now.format("%H:%M").to_string(),
-        display_bold(unit / 10.0),
+    let size = view.sizes.clock;
+    // Centred on the art near the window's edge, a large clock shrinks to stay on screen.
+    let time = fit_text(
+        painter,
+        &view.now.format("%H:%M").to_string(),
+        display_bold,
+        unit / 10.0 * size,
+        (art.center().x - painter.clip_rect().left()) * 2.0,
         with_alpha(scheme.text, 0.85 * alpha),
     );
     let time_pos = Pos2::new(
@@ -285,10 +296,10 @@ fn paint_clock(painter: &Painter, art: Rect, unit: f32, view: &View, scheme: &Sc
         art.top() - unit * 0.03 - time.size().y,
     );
     painter.text(
-        Pos2::new(art.center().x, time_pos.y + unit * 0.005),
+        Pos2::new(art.center().x, time_pos.y + unit * 0.005 * size),
         Align2::CENTER_BOTTOM,
         view.now.format("%a %-d %b").to_string(),
-        display_light(unit * 0.028),
+        display_light(unit * 0.028 * size),
         with_alpha(scheme.subtext, 0.6 * alpha),
     );
     painter.galley(time_pos, time, scheme.text);
