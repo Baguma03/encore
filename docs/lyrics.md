@@ -43,6 +43,7 @@ The sync view times the editor's lyrics line by line while the song plays. It wo
 | --- | --- |
 | `Space` or `Enter` | Stamp the outlined line with the playback position and move to the next line |
 | `Backspace` | Step back to the line before and clear its time, to stamp it again |
+| `j` or `↓` / `k` or `↑` | Move the outline one line down / up without changing any time, stopping at the first and last lines; holding the key repeats. Once every line is stamped, `k` or `↑` outlines the last line |
 | `←` / `→` | Seek 3 seconds back / forward (also the transport's **−3 s** and **+3 s**) |
 | `p` | Play/pause (also the transport's play/pause button) |
 | `g` | Insert an instrumental break (a blank timestamped line, shown as `• • •`) before the next line, stamped now (also the **Gap** button) |
@@ -50,7 +51,7 @@ The sync view times the editor's lyrics line by line while the song plays. It wo
 
 While the view is open these keys belong to it and trigger no other shortcut; `Shift`+`y` and `F11` still work. A key stamp records the position 0.12 seconds early (`REACTION` in `src/lyrics/sync_edit.rs`) to make up for the delay between hearing a line start and pressing the key; while the song is paused the position is used as it is. Stamps account for the file's `[offset:]` tag and the song's timing offset and stretch, so a line shows at the position it was stamped at.
 
-Clicking a line makes it the next line to stamp. Blank lines between stanzas are stepped over when stamping; clicking one and stamping it turns it into an instrumental break. Each line's own controls, on the outlined and the hovered line, also work without tapping along:
+Clicking a line makes it the next line to stamp. Blank lines between stanzas are stepped over when stamping and when moving the outline with the keys; clicking one and stamping it turns it into an instrumental break. Each line's own controls, on the outlined and the hovered line, also work without tapping along:
 - Clicking a line's time plays from 1 second before the line, to hear the lead-in.
 - **−** and **+** move that line 0.1 seconds earlier or later.
 - The stopwatch sets the line to the playback position.

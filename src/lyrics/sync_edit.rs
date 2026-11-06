@@ -330,6 +330,25 @@ impl SyncSession {
             self.next = Some(i);
         }
     }
+
+    /// Moves the next line down one line, stepping over stanza breaks and changing no time.
+    /// The last line stays selected, and without a next line nothing moves. Returns whether
+    /// the next line changed.
+    pub fn select_below(&mut self) -> bool {
+        let below = self.next.and_then(|i| self.doc.next_after(i));
+        self.next = below.or(self.next);
+        below.is_some()
+    }
+
+    /// Moves the next line up one line, stepping over stanza breaks and changing no time.
+    /// The first line stays selected; without a next line the last line becomes it. Returns
+    /// whether the next line changed.
+    pub fn select_above(&mut self) -> bool {
+        let from = self.next.unwrap_or(self.doc.lines.len());
+        let above = self.doc.prev_before(from);
+        self.next = above.or(self.next);
+        above.is_some()
+    }
 }
 
 /// The time a stamp records at playback position `position`: [`REACTION`] earlier while the
@@ -542,6 +561,84 @@ mod tests {
         let full = SyncSession::new(SyncDoc::parse("[00:01.00]a\n[00:02.00]b"));
         assert_eq!(full.next, Some(0));
         assert_eq!(SyncSession::new(SyncDoc::parse("")).next, None);
+    }
+
+    #[test]
+    fn moving_the_next_line_steps_over_stanza_breaks() {
+        let mut s = SyncSession::new(SyncDoc::parse("One\nTwo\n\nThree"));
+        assert!(s.select_below());
+        assert_eq!(s.next, Some(1));
+        assert!(s.select_below());
+        assert_eq!(s.next, Some(3));
+        assert!(s.select_above());
+        assert_eq!(s.next, Some(1));
+        assert!(s.select_above());
+        assert_eq!(s.next, Some(0));
+        // From a clicked stanza break, the lines either side of it.
+        s.select(2);
+        assert!(s.select_below());
+        assert_eq!(s.next, Some(3));
+        s.select(2);
+        assert!(s.select_above());
+        assert_eq!(s.next, Some(1));
+    }
+
+    #[test]
+    fn moving_the_next_line_stops_at_both_ends() {
+        let mut s = SyncSession::new(SyncDoc::parse("One\nTwo"));
+        assert!(!s.select_above());
+        assert_eq!(s.next, Some(0));
+        s.select(1);
+        assert!(!s.select_below());
+        assert_eq!(s.next, Some(1));
+        // A last line followed only by a stanza break is still the end.
+        let mut s = SyncSession::new(SyncDoc::parse("[00:01.00]One\n[00:02.00]"));
+        s.doc.lines[1].time = None;
+        assert!(!s.select_below());
+        assert_eq!(s.next, Some(0));
+    }
+
+    #[test]
+    fn moving_without_a_next_line() {
+        let mut s = SyncSession::new(SyncDoc::parse("One\nTwo\n\nThree"));
+        for at in [1000, 2000, 3000] {
+            s.stamp(ms(at));
+        }
+        assert_eq!(s.next, None);
+        assert!(!s.select_below());
+        assert_eq!(s.next, None);
+        assert!(s.select_above());
+        assert_eq!(s.next, Some(3));
+        // The last line that is not a stanza break.
+        let mut s = SyncSession::new(SyncDoc::parse("[00:01.00]One\n[00:02.00]"));
+        s.doc.lines[1].time = None;
+        s.next = None;
+        assert!(s.select_above());
+        assert_eq!(s.next, Some(0));
+        // Nothing to select in an empty document.
+        let mut s = SyncSession::new(SyncDoc::parse(""));
+        assert!(!s.select_above());
+        assert!(!s.select_below());
+        assert_eq!(s.next, None);
+    }
+
+    #[test]
+    fn moving_the_next_line_keeps_every_time() {
+        let mut s = SyncSession::new(SyncDoc::parse("One\nTwo\nThree"));
+        s.stamp(ms(1000));
+        s.stamp(ms(2000));
+        s.stamp(ms(3000));
+        let stamped = times(&s.doc);
+        for _ in 0..3 {
+            assert!(s.select_above());
+            assert_eq!(times(&s.doc), stamped);
+        }
+        assert_eq!(s.next, Some(0));
+        assert!(s.select_below());
+        assert_eq!(times(&s.doc), stamped);
+        // A stamp goes to the line moved to; the others keep theirs.
+        s.stamp(ms(2500));
+        assert_eq!(times(&s.doc), vec![Some(1000), Some(2500), Some(3000)]);
     }
 
     #[test]

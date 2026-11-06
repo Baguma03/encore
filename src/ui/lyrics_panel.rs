@@ -100,9 +100,11 @@ const SYNC_ROW: f32 = 38.0;
 /// Width of a sync row's time column.
 const TIME_COLUMN: f32 = 96.0;
 /// Room above and below the sync view's list for its other parts.
-const SYNC_CHROME: f32 = 404.0;
+const SYNC_CHROME: f32 = 432.0;
 const MIN_SYNC_LIST: f32 = 160.0;
 const MAX_SYNC_LIST: f32 = 640.0;
+/// Gap between the sync view's two rows of key caps.
+const SYNC_HINT_GAP: f32 = 4.0;
 /// Shown in place of a line's time while it has none.
 const NO_TIME: &str = "--:--.--";
 
@@ -369,6 +371,15 @@ pub enum SyncKey {
     TogglePause,
     Gap,
     Cancel,
+    LineDown,
+    LineUp,
+}
+
+impl SyncKey {
+    /// Whether holding the key acts again on each repeat.
+    fn repeats(self) -> bool {
+        matches!(self, Self::LineDown | Self::LineUp)
+    }
 }
 
 /// The sync view's keys. They act without Ctrl, Alt or the command key.
@@ -381,8 +392,35 @@ pub fn sync_key(key: Key) -> Option<SyncKey> {
         Key::P => SyncKey::TogglePause,
         Key::G => SyncKey::Gap,
         Key::Escape => SyncKey::Cancel,
+        Key::J | Key::ArrowDown => SyncKey::LineDown,
+        Key::K | Key::ArrowUp => SyncKey::LineUp,
         _ => return None,
     })
+}
+
+/// Takes the sync view's keys out of `events` and returns what the presses among them do.
+/// Repeats of a held key count only for the keys that [repeat](SyncKey::repeats).
+fn take_sync_keys(events: &mut Vec<Event>) -> Vec<SyncKey> {
+    let mut keys = Vec::new();
+    events.retain(|e| match e {
+        Event::Key {
+            key,
+            pressed,
+            repeat,
+            modifiers,
+            ..
+        } if !(modifiers.ctrl || modifiers.alt || modifiers.command) => {
+            let Some(action) = sync_key(*key) else {
+                return true;
+            };
+            if *pressed && (!*repeat || action.repeats()) {
+                keys.push(action);
+            }
+            false
+        }
+        _ => true,
+    });
+    keys
 }
 
 /// What a playback key does outside the sync view.
@@ -816,28 +854,7 @@ impl LyricsPanel {
                 m.surrender_focus(id);
             }
         });
-        let keys: Vec<SyncKey> = ctx.input_mut(|i| {
-            let mut keys = Vec::new();
-            i.events.retain(|e| match e {
-                Event::Key {
-                    key,
-                    pressed,
-                    repeat,
-                    modifiers,
-                    ..
-                } if !(modifiers.ctrl || modifiers.alt || modifiers.command) => {
-                    let Some(action) = sync_key(*key) else {
-                        return true;
-                    };
-                    if *pressed && !*repeat {
-                        keys.push(action);
-                    }
-                    false
-                }
-                _ => true,
-            });
-            keys
-        });
+        let keys = ctx.input_mut(|i| take_sync_keys(&mut i.events));
         for key in keys {
             self.sync_action(key, env, shown, out);
         }
@@ -880,6 +897,8 @@ impl LyricsPanel {
                     sync.scroll = true;
                 }
             }
+            SyncKey::LineDown => sync.scroll |= sync.session.select_below(),
+            SyncKey::LineUp => sync.scroll |= sync.session.select_above(),
             SyncKey::SeekBack | SyncKey::SeekForward | SyncKey::TogglePause => {}
             SyncKey::Cancel => self.draft.cancel_sync(),
         }
@@ -1612,7 +1631,9 @@ impl LyricsPanel {
         ui.add_space(CARD_GAP);
         transport(ui, &t, env, self.draft.song.duration, true, out);
         ui.add_space(CARD_GAP);
-        key_hints(ui, &t, SYNC_HINTS);
+        key_hints(ui, &t, SYNC_LINE_HINTS);
+        ui.add_space(SYNC_HINT_GAP);
+        key_hints(ui, &t, SYNC_OTHER_HINTS);
         ui.add_space(CARD_GAP);
         let Some(sync) = &self.draft.sync else {
             return;
@@ -2351,13 +2372,18 @@ fn sync_row(
 /// Key caps and what they do, for [`key_hints`].
 type Hints = [(&'static [&'static str], &'static str)];
 
-/// The sync view's keys.
-const SYNC_HINTS: &Hints = &[
+/// The sync view's keys that act on its lines. Its keys are too wide for one row.
+const SYNC_LINE_HINTS: &Hints = &[
     (&["Space"], "stamp"),
     (&["Bksp"], "back"),
+    (&["J", "K", "↓", "↑"], "line"),
+    (&["G"], "gap"),
+];
+
+/// The sync view's other keys.
+const SYNC_OTHER_HINTS: &Hints = &[
     (&["←", "→"], "3 s"),
     (&["P"], "play/pause"),
-    (&["G"], "gap"),
     (&["Esc"], "cancel"),
 ];
 
@@ -3032,6 +3058,10 @@ mod tests {
         assert_eq!(sync_key(Key::P), Some(SyncKey::TogglePause));
         assert_eq!(sync_key(Key::G), Some(SyncKey::Gap));
         assert_eq!(sync_key(Key::Escape), Some(SyncKey::Cancel));
+        assert_eq!(sync_key(Key::J), Some(SyncKey::LineDown));
+        assert_eq!(sync_key(Key::ArrowDown), Some(SyncKey::LineDown));
+        assert_eq!(sync_key(Key::K), Some(SyncKey::LineUp));
+        assert_eq!(sync_key(Key::ArrowUp), Some(SyncKey::LineUp));
         assert_eq!(sync_key(Key::Y), None);
         let s = Duration::from_secs;
         let step = SEEK_STEP;
@@ -3132,6 +3162,66 @@ mod tests {
         assert_eq!(sync_key(Key::ArrowRight), Some(SyncKey::SeekForward));
         assert_eq!(sync_key(Key::P), Some(SyncKey::TogglePause));
         assert!(SEEK_STEP < TRANSPORT_STEP);
+    }
+
+    #[test]
+    fn sync_keys_leave_the_input_and_only_line_moves_repeat() {
+        let press = |key, repeat, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let none = Modifiers::NONE;
+        let mut events = vec![
+            press(Key::J, false, none),
+            press(Key::J, true, none),
+            press(Key::ArrowDown, true, none),
+            press(Key::K, true, none),
+            press(Key::ArrowUp, true, none),
+            Event::Key {
+                key: Key::J,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: none,
+            },
+        ];
+        assert_eq!(
+            take_sync_keys(&mut events),
+            vec![
+                SyncKey::LineDown,
+                SyncKey::LineDown,
+                SyncKey::LineDown,
+                SyncKey::LineUp,
+                SyncKey::LineUp,
+            ]
+        );
+        assert!(events.is_empty());
+        // Every other key acts once per press, and its repeats are still taken.
+        for key in [
+            Key::Space,
+            Key::Enter,
+            Key::Backspace,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::P,
+            Key::G,
+            Key::Escape,
+        ] {
+            let mut events = vec![press(key, true, none)];
+            assert_eq!(take_sync_keys(&mut events), vec![], "{key:?}");
+            assert!(events.is_empty(), "{key:?}");
+        }
+        // Keys of other views stay in the input, as do the view's keys with Ctrl or Alt.
+        let mut events = vec![
+            press(Key::Y, false, none),
+            press(Key::J, false, Modifiers::CTRL),
+            press(Key::ArrowDown, false, Modifiers::ALT),
+        ];
+        assert_eq!(take_sync_keys(&mut events), vec![]);
+        assert_eq!(events.len(), 3);
     }
 
     #[test]
