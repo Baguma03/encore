@@ -1,0 +1,52 @@
+# Genius notes
+The [Handwritten layout](layouts.md) can print what [Genius](https://genius.com) says about the song beside the lyrics: its About text and annotations on single lines. It needs a Genius access token; without one the feature is off.
+
+## Setting up
+1. Create an API client at [genius.com/api-clients](https://genius.com/api-clients) and get its client access token.
+2. Put the token, and nothing else, into `~/.config/encore/genius-token` (`$XDG_CONFIG_HOME/encore/genius-token` when `XDG_CONFIG_HOME` is set), readable by you only. This creates the empty file with mode 600, to paste the token into with an editor:
+   ```
+   mkdir -p ~/.config/encore
+   install -m 600 /dev/null ~/.config/encore/genius-token
+   ```
+3. Restart Encore.
+
+The file is read once, when Encore starts, so adding, changing or removing it takes effect after a restart. To turn the feature off, remove the file and restart.
+
+## Where the notes show
+The notes are on the right half of the window, in the Handwritten layout, in windows wider than 1.2 times their height, while a song is playing or paused. [Exported clips](export.md) do not have them.
+
+- An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next note or the About text takes its place. It is headed by the first line of the words it explains and credited "Genius".
+- The **About** text, headed "About this song", shows until the first annotation, when that one comes at least 4 seconds into the song, or all through a song without annotations. It can go on, where it stopped, in an instrumental break of 10 seconds or more. Without synced lyrics, or with lyrics hidden (`y`), it is the only note.
+
+A long text is cut after a sentence, or shortened, and set a little smaller if needed. In a window with too little room for it, nothing is shown.
+
+## Which annotations are used
+Only annotations that the artist wrote or confirmed, or that Genius marks as accepted, are used, one for each annotated passage. Web addresses, picture captions and quotations introduced by a colon are left out of the texts.
+
+Each annotation is placed by finding the words it explains in the song's [synced lyrics](lyrics.md). An annotation can be missing because:
+- The lyrics differ from those on Genius. A passage of five words or fewer has to be there word for word (one slip of spelling is allowed from four words on); a longer one may differ in a quarter of its words.
+- A passage of five words or fewer occurs in lines that read differently, so it is not clear which one is meant.
+- It comes too close to another one. Each gets at least 5 seconds, before the next note and before the end of the song; where they compete, Encore shows as many as fit, preferring the artist's own and then the ones with more votes.
+
+A passage that is sung more than once, such as a chorus, has its annotation at one of those places only, usually the first.
+
+## Which song is used
+A song needs an artist and a title; without a title tag, the file name is the title. Genius's title has to be the same apart from featured artists and endings such as "Remastered", and its credits have to include the artists of the tag. When several songs fit, or the title is one like "Intro" or "Skit", the album decides. When it is still unclear, no notes are shown.
+
+Some songs are missed for this reason, among them:
+- An artist tag like "A featuring B" or "A vs. B".
+- An artist with a comma in the name, together with another artist.
+
+## What is sent
+Requests go to `api.genius.com` only, over HTTPS, with the token and the user agent `encore/<version>`. They are made only while the Handwritten layout is on screen in a window wider than 1.2 times its height and a song is playing or paused, for that song and then the next one. Nothing is sent for a song whose saved answer is still in use.
+
+A search sends the first artist of the artist tag and the title. The About text and the annotations are then asked for by the song's Genius id.
+
+When Genius refuses the token, nothing more is sent until Encore restarts, and cached answers are still shown. After another failure, the song is asked for again no sooner than 2 minutes later, or 10 minutes when Genius reports too many requests.
+
+## What is kept
+Answers are saved in `~/.cache/encore/genius/` (`$XDG_CACHE_HOME/encore/genius/` when `XDG_CACHE_HOME` is set), one file per artist tag, title and album: the song's Genius id, the About text, and the annotations with the words they explain and their votes.
+
+An answer is used for 30 days, or 7 days for a song that was not found; then the song is asked for again, and an older answer still shows if that fails. The files are not removed automatically; the folder can be deleted safely. Without the token file, cached answers are not shown.
+
+The names that sign the page do not come from these requests: they are [pasted in the lyrics manager](lyrics.md#performers) and need no token.

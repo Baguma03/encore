@@ -32,6 +32,9 @@ music_dir = "~/Music"
 
 Each setting takes the same values as the environment variable of the same meaning ([below](#environment-variables)), and an environment variable that is set overrides the file. Only the [text sizes](#text-sizes) of `display_fonts` entries have no variable. Settings left out use their defaults. A key that is unknown or has an invalid value is skipped with a warning in the log, and a file that is not valid TOML is ignored as a whole, so a mistake never stops Encore from starting. The file is only read: settings changed with the keyboard while Encore runs last until it closes.
 
+## Genius token
+The [Genius notes](genius.md) need an access token in a file of its own, `~/.config/encore/genius-token` (`$XDG_CONFIG_HOME/encore/genius-token` when `XDG_CONFIG_HOME` is set), with mode 600. There is no setting or environment variable for it, and `lyrics_online` and `artists_online` do not affect it: the file turns the feature on. It is read when Encore starts.
+
 ## Environment variables
 Environment variables override the [configuration file](#configuration-file). The `ENCORE_*` variables also accept an `MPD_DISPLAY_*` spelling (for example `MPD_DISPLAY_LAYOUT`) when the `ENCORE_*` variable is unset.
 

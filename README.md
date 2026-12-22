@@ -13,6 +13,8 @@ Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://w
 - [Album colours](docs/layouts.md#album-colours) for text, icons and bars, drawn from the cover, or from the artist image when it is the background
 - A switchable [display font](docs/layouts.md#display-font) for titles, lyrics and the clock: the bundled Figtree, any installed font or a font file
 - Time-synced [lyrics](docs/lyrics.md) from local files, a cache, LRCLIB or KuGou
+- [Genius notes](docs/genius.md) beside the handwritten lyrics: the song's About text and annotations, with your own Genius access token
+- The name of [whoever sings](docs/lyrics.md#performers) each part signed under the handwritten lyrics, from lyrics pasted from Genius
 - A [lyrics manager](docs/lyrics.md#lyrics-manager) for searching, importing, editing and re-timing lyrics, with a tap-to-sync view
 - [Lyric clip export](docs/export.md) as share-ready MP4s in 16:9, 9:16 and 1:1
 - [Artist background images](docs/artist-backgrounds.md) from a local folder, TheAudioDB or Deezer
@@ -122,6 +124,7 @@ Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` sho
 - [Configuration](docs/configuration.md): the configuration file and environment variables
 - [Players](docs/players.md): MPD setup, MPRIS players, choosing a source and player, album art
 - [Lyrics](docs/lyrics.md): lyric sources, online lookup, the lyrics manager and the sync view
+- [Genius notes](docs/genius.md): the access token, what is shown, sent and kept
 - [Exporting lyric clips](docs/export.md): formats, the export panel, quality and output
 - [Artist backgrounds](docs/artist-backgrounds.md): artist images and artist name parsing
 - [Releasing](docs/releasing.md): building and publishing the `.deb` and tarball release packages
@@ -130,9 +133,9 @@ Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` sho
 Issues and pull requests are welcome.
 
 ## Licence
-MIT — see [LICENSE](LICENSE). The bundled [Figtree](https://github.com/erikdkennedy/figtree), [Lexend Deca](https://github.com/googlefonts/lexend) and [Caveat](https://github.com/googlefonts/caveat) fonts are licensed under the SIL Open Font License 1.1 — see [assets/font/OFL-Figtree.txt](assets/font/OFL-Figtree.txt), [assets/font/OFL-LexendDeca.txt](assets/font/OFL-LexendDeca.txt) and [assets/font/OFL-Caveat.txt](assets/font/OFL-Caveat.txt).
+MIT — see [LICENSE](LICENSE). The bundled [Figtree](https://github.com/erikdkennedy/figtree), [Lexend Deca](https://github.com/googlefonts/lexend), [Caveat](https://github.com/googlefonts/caveat) and [Crimson Pro](https://github.com/Fonthausen/CrimsonPro) fonts are licensed under the SIL Open Font License 1.1 — see [assets/font/OFL-Figtree.txt](assets/font/OFL-Figtree.txt), [assets/font/OFL-LexendDeca.txt](assets/font/OFL-LexendDeca.txt), [assets/font/OFL-Caveat.txt](assets/font/OFL-Caveat.txt) and [assets/font/OFL-CrimsonPro.txt](assets/font/OFL-CrimsonPro.txt).
 
 ## Credits
 Encore began as a fork of mpd-display-rs by Allison Linhart, original repository has since been taken down.
 
-Built with [eframe/egui](https://crates.io/crates/eframe), the [mpd](https://crates.io/crates/mpd) crate and [zbus](https://crates.io/crates/zbus). Online lyrics come from [LRCLIB](https://lrclib.net) and KuGou, and artist images from [TheAudioDB](https://www.theaudiodb.com) and [Deezer](https://www.deezer.com). The now playing display is set in [Figtree](https://github.com/erikdkennedy/figtree) by Erik Kennedy ([licence](assets/font/OFL-Figtree.txt)) unless another display font is chosen, and the interface in [Lexend Deca](https://github.com/googlefonts/lexend) by the Lexend Project ([licence](assets/font/OFL-LexendDeca.txt)). The Handwritten layout is written in [Caveat](https://github.com/googlefonts/caveat) by the Caveat Project ([licence](assets/font/OFL-Caveat.txt)). All three are under the SIL Open Font License 1.1.
+Built with [eframe/egui](https://crates.io/crates/eframe), the [mpd](https://crates.io/crates/mpd) crate and [zbus](https://crates.io/crates/zbus). Online lyrics come from [LRCLIB](https://lrclib.net) and KuGou, artist images from [TheAudioDB](https://www.theaudiodb.com) and [Deezer](https://www.deezer.com), and the song notes from [Genius](https://genius.com). The now playing display is set in [Figtree](https://github.com/erikdkennedy/figtree) by Erik Kennedy ([licence](assets/font/OFL-Figtree.txt)) unless another display font is chosen, and the interface in [Lexend Deca](https://github.com/googlefonts/lexend) by the Lexend Project ([licence](assets/font/OFL-LexendDeca.txt)). The Handwritten layout is written in [Caveat](https://github.com/googlefonts/caveat) by the Caveat Project ([licence](assets/font/OFL-Caveat.txt)), with its notes in [Crimson Pro](https://github.com/Fonthausen/CrimsonPro) by the Crimson Pro Project ([licence](assets/font/OFL-CrimsonPro.txt)). All four are under the SIL Open Font License 1.1.
