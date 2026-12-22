@@ -2,7 +2,8 @@
 //!
 //! [`Genius`] asks for a song once per session, keeps the answers in the cache folder
 //! ([`crate::paths::genius_cache_dir`]) and places the annotations on the lyrics that are
-//! shown, all on background threads. Without a token it does nothing.
+//! shown, all on background threads. Songs that are not wanted any more before their turn has
+//! come are never asked for. Without a token it does nothing.
 
 pub mod client;
 pub mod schedule;
@@ -33,7 +34,7 @@ const FRESH: u64 = 30 * DAY;
 const FRESH_MISS: u64 = 7 * DAY;
 /// Delay before a song is asked for again after a failure.
 const RETRY_FAILED: Duration = Duration::from_secs(2 * 60);
-/// The same when Genius had too many requests.
+/// Delay before anything is sent again after Genius had too many requests.
 const RETRY_BUSY: Duration = Duration::from_secs(10 * 60);
 /// Finished pages that are kept.
 const MAX_PAGES: usize = 8;
@@ -353,6 +354,8 @@ struct Job {
 
 struct State {
     access: Access,
+    /// Genius had too many requests: nothing is sent before this instant.
+    busy_until: Option<Instant>,
     songs: HashMap<Identity, Song>,
     /// Requests so far.
     requests: u64,
@@ -421,6 +424,21 @@ impl State {
             song.step = Step::Done(retry);
             song.settled = true;
         }
+    }
+
+    /// Ends the lookup of every song that is asked for or waits for that.
+    fn stop_asking(&mut self, retry: Option<Instant>) {
+        for song in self.songs.values_mut() {
+            if matches!(song.step, Step::ToAsk | Step::Asking) {
+                song.step = Step::Done(retry);
+                song.settled = true;
+            }
+        }
+    }
+
+    /// Until when nothing is sent, if `now` is before that.
+    fn busy(&self, now: Instant) -> Option<Instant> {
+        self.busy_until.filter(|until| now < *until)
     }
 }
 
@@ -523,6 +541,7 @@ impl Genius {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 access: Access::Unknown,
+                busy_until: None,
                 songs: HashMap::new(),
                 requests: 0,
                 answers: 0,
@@ -557,7 +576,8 @@ impl Genius {
     }
 
     /// Looks the song up unless that has been done or is under way. After a failure it is
-    /// asked for again once some minutes have passed.
+    /// asked for again once some minutes have passed. When Genius had too many requests, that
+    /// goes for every song.
     pub fn request(&self, key: &SongKey) {
         let Some(id) = Identity::new(key) else {
             return;
@@ -569,15 +589,13 @@ impl Genius {
         }
         state.requests += 1;
         let requested = state.requests;
+        let now = (self.shared.clock)();
+        let can_ask = state.access == Access::On && state.busy(now).is_none();
         match state.songs.get_mut(&id) {
             Some(song) => {
                 song.requested = requested;
                 match song.step {
-                    Step::Done(Some(at))
-                        if state.access == Access::On && (self.shared.clock)() >= at =>
-                    {
-                        song.step = Step::ToAsk;
-                    }
+                    Step::Done(Some(at)) if can_ask && now >= at => song.step = Step::ToAsk,
                     _ => return,
                 }
             }
@@ -593,6 +611,28 @@ impl Genius {
             }
         }
         self.shared.wake.notify_all();
+    }
+
+    /// Withdraws every song that still waits for its turn, except `wanted`, so that it is not
+    /// asked for unless it is requested again. A song that is being asked for is finished, and
+    /// finished ones stay. To be called before the requests of a frame, with the same songs.
+    pub fn keep_waiting(&self, wanted: &[SongKey]) {
+        let wanted: Vec<Identity> = wanted.iter().filter_map(Identity::new).collect();
+        let now = (self.shared.clock)();
+        let mut withdrawn = false;
+        self.shared.lock().songs.retain(|id, song| {
+            if matches!(song.step, Step::Asking | Step::Done(_)) || wanted.contains(id) {
+                return true;
+            }
+            withdrawn = true;
+            // One that waits to be asked for again keeps what is known about it.
+            song.step = Step::Done(Some(now));
+            song.settled
+        });
+        // A song may have waited for one that is gone, see `State::next_to_ask`.
+        if withdrawn {
+            self.shared.wake.notify_all();
+        }
     }
 
     /// Whether it is known what Genius has about a requested song, or asking has failed for
@@ -654,7 +694,7 @@ impl Drop for Genius {
 fn ask(shared: &Shared, api: &dyn Api) {
     shared.update(|state| state.access = Access::On);
     while let Some((id, key)) = shared.wait_for(State::next_to_ask) {
-        let retry_after = match look_up(api, &key) {
+        let error = match look_up(api, &key) {
             Ok(found) => {
                 let answer = Stored::new(found, unix_time());
                 if let Some(dir) = &shared.cache {
@@ -673,29 +713,28 @@ fn ask(shared: &Shared, api: &dyn Api) {
                 log::warn!("Genius did not accept the token; nothing more is asked");
                 shared.publish(|state| {
                     state.access = Access::Refused;
-                    for song in state.songs.values_mut() {
-                        if matches!(song.step, Step::ToAsk | Step::Asking) {
-                            song.step = Step::Done(None);
-                            song.settled = true;
-                        }
-                    }
+                    state.stop_asking(None);
                 });
                 return;
             }
-            Err(e) => {
-                log::warn!(
-                    "Genius lookup failed for {:?} by {:?}: {e}",
-                    derive_title(&key),
-                    key.artist
-                );
-                match e {
-                    Error::Busy => RETRY_BUSY,
-                    _ => RETRY_FAILED,
-                }
-            }
+            Err(e) => e,
         };
-        let retry = (shared.clock)() + retry_after;
-        shared.publish(|state| state.finish(&id, Some(retry)));
+        log::warn!(
+            "Genius lookup failed for {:?} by {:?}: {error}",
+            derive_title(&key),
+            key.artist
+        );
+        let now = (shared.clock)();
+        shared.publish(|state| {
+            if matches!(error, Error::Busy) {
+                // Songs that are still looked for in the cache follow in `read`.
+                let until = Some(now + RETRY_BUSY);
+                state.busy_until = until;
+                state.stop_asking(until);
+            } else {
+                state.finish(&id, Some(now + RETRY_FAILED));
+            }
+        });
     }
 }
 
@@ -738,7 +777,8 @@ fn read_and_place(shared: &Shared) {
     }
 }
 
-/// Takes the answer about a song from the cache, or passes the song on to be asked for.
+/// Takes the answer about a song from the cache, or passes the song on to be asked for. While
+/// nothing may be sent, an outdated answer or none has to do.
 fn read(shared: &Shared, id: &Identity, key: &SongKey) {
     let now = unix_time();
     let cached = shared
@@ -749,10 +789,17 @@ fn read(shared: &Shared, id: &Identity, key: &SongKey) {
     let texts = cached.and_then(Stored::into_texts);
     let mut settled = false;
     shared.update(|state| {
+        // The song may have been withdrawn meanwhile. If it was requested again since, it waits
+        // to be read anew.
+        let song = state.songs.get(id);
+        if song.is_none_or(|song| song.step != Step::Reading) {
+            return;
+        }
         state.set_texts(id, texts);
-        settled = is_fresh || state.access == Access::Refused;
+        let busy = state.busy((shared.clock)());
+        settled = is_fresh || state.access == Access::Refused || busy.is_some();
         if settled {
-            state.finish(id, None);
+            state.finish(id, busy.filter(|_| !is_fresh));
         } else if let Some(song) = state.songs.get_mut(id) {
             song.step = Step::ToAsk;
         }
@@ -1349,6 +1396,31 @@ mod tests {
                 && state.building.is_none()
         }
 
+        /// What the app does in a frame that can show the notes of `songs`.
+        fn frame(&self, songs: &[&SongKey]) {
+            let songs: Vec<SongKey> = songs.iter().map(|&song| song.clone()).collect();
+            self.genius().keep_waiting(&songs);
+            songs.iter().for_each(|song| self.genius().request(song));
+        }
+
+        fn step(&self, key: &SongKey) -> Option<Step> {
+            let state = self.genius().shared.lock();
+            let song = state.songs.get(&Identity::new(key).unwrap());
+            song.map(|song| song.step)
+        }
+
+        /// Waits until the song is not in the cache and waits to be asked for.
+        fn wait_until_queued(&self, key: &SongKey) {
+            poll_until(|| self.step(key) == Some(Step::ToAsk));
+        }
+
+        /// Requests a song and waits until its search is sent, which has to hang.
+        fn start_asking(&self, key: &SongKey) {
+            let before = self.searches().len();
+            self.frame(&[key]);
+            self.wait_until("the search", || self.searches().len() > before);
+        }
+
         /// Requests a song and waits for its outcome.
         fn look_up(&self, key: &SongKey) {
             self.genius().request(key);
@@ -1759,6 +1831,317 @@ mod tests {
         assert_eq!(placed(&page.notes), [(3, "It never points to anywhere")]);
         assert!(!rig.genius().settled(&slow));
         assert_eq!(rig.searches().len(), 1);
+    }
+
+    #[test]
+    fn songs_passed_by_are_not_asked_for() {
+        for last_is_wanted in [true, false] {
+            let rig = Rig::new();
+            let titles: Vec<String> = (0..11).map(|i| format!("Song{i:02}")).collect();
+            titles.iter().for_each(|title| rig.add(title, title));
+            let songs: Vec<SongKey> = titles.iter().map(|title| by_nora(title)).collect();
+            rig.hang(Some("/search"));
+            rig.start_asking(&songs[0]);
+            for (i, song) in songs.iter().enumerate().skip(1) {
+                rig.frame(&[song]);
+                // Some are passed by while they are looked for in the cache, others later.
+                if i % 2 == 0 {
+                    rig.wait_until_queued(song);
+                }
+                rig.frame(&[song]);
+            }
+            let mut expected = vec!["Nora Vale song00"];
+            if last_is_wanted {
+                expected.push("Nora Vale song10");
+            } else {
+                rig.frame(&[]);
+            }
+            rig.hang(None);
+            rig.wait_until("the lookups", || rig.is_idle());
+            assert_eq!(rig.searches(), expected);
+
+            // The one that was being asked for is finished.
+            assert!(rig.genius().settled(&songs[0]));
+            assert!(rig.cache_path(&songs[0]).exists());
+            assert_eq!(about(&rig.page(&songs[0], None)), "Song00");
+            assert_eq!(rig.genius().settled(&songs[10]), last_is_wanted);
+            assert!(!rig.genius().settled(&songs[5]));
+
+            // One that was passed by is asked for when it comes up again.
+            rig.look_up(&songs[5]);
+            expected.push("Nora Vale song05");
+            assert_eq!(rig.searches(), expected);
+        }
+    }
+
+    #[test]
+    fn withdrawn_song_is_asked_for_once_when_requested_again() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About.");
+        let (slow, song) = (by_nora("Slow"), by_nora("Harbour"));
+        rig.hang(Some("/search"));
+        rig.start_asking(&slow);
+        for _ in 0..3 {
+            rig.frame(&[&song]);
+            rig.wait_until_queued(&song);
+            rig.frame(&[]);
+            assert_eq!(rig.step(&song), None);
+            assert!(!rig.genius().settled(&song));
+        }
+        // The one being asked for is not asked for twice either.
+        rig.frame(&[&slow]);
+        rig.frame(&[&song]);
+        rig.hang(None);
+        rig.wait_until("the lookups", || rig.is_idle());
+        assert_eq!(rig.searches(), ["Nora Vale slow", "Nora Vale harbour"]);
+        assert_eq!(about(&rig.page(&song, None)), "About.");
+    }
+
+    #[test]
+    fn song_withdrawn_while_its_cache_file_is_read_is_asked_for_once() {
+        for days in [None, Some(31), Some(1)] {
+            // The threads take no songs yet.
+            let rig = Rig::without_token();
+            rig.add("Harbour", "New.");
+            let song = by_nora("Harbour");
+            let id = Identity::new(&song).unwrap();
+            if let Some(days) = days {
+                rig.cache(&song, Some("Old."), days);
+            }
+            let shared = &rig.genius().shared;
+            rig.frame(&[&song]);
+            assert!(shared.lock().next_to_read().is_some());
+            rig.frame(&[]);
+            assert_eq!(rig.step(&song), None);
+            read(shared, &id, &song);
+            assert_eq!(rig.step(&song), None);
+
+            // The first read ends after the song was requested again, at whatever step it is.
+            rig.frame(&[&song]);
+            for step in [Step::ToAsk, Step::Asking, Step::Done(None), Step::ToRead] {
+                shared.lock().songs.get_mut(&id).unwrap().step = step;
+                read(shared, &id, &song);
+                assert_eq!(rig.step(&song), Some(step));
+                assert!(!rig.genius().settled(&song));
+                assert!(shared.lock().songs[&id].texts.is_none());
+            }
+            assert_eq!(rig.ready(), 0);
+
+            rig.token.send(true).unwrap();
+            rig.look_up(&song);
+            let is_fresh = days == Some(1);
+            assert_eq!(rig.searches().len(), usize::from(!is_fresh));
+            let expected = if is_fresh { "Old." } else { "New." };
+            assert_eq!(about(&rig.page(&song, None)), expected);
+        }
+    }
+
+    #[test]
+    fn a_waiting_song_goes_on_when_the_one_before_it_is_withdrawn() {
+        let rig = Rig::new();
+        let (wanted, passed) = (by_nora("Wanted"), by_nora("Passed"));
+        // As if the cache file of a song requested later were being read all the time.
+        let reading = Song {
+            key: passed.clone(),
+            requested: u64::MAX,
+            step: Step::Reading,
+            settled: false,
+            texts: None,
+        };
+        let id = Identity::new(&passed).unwrap();
+        rig.genius().shared.lock().songs.insert(id, reading);
+        rig.genius().request(&wanted);
+        rig.wait_until_queued(&wanted);
+        // Time for the thread to find that it has to wait.
+        thread::sleep(Duration::from_millis(20));
+        assert!(rig.searches().is_empty());
+        rig.frame(&[&wanted]);
+        rig.wait_until("the lookup", || rig.is_idle());
+        assert_eq!(rig.searches(), ["Nora Vale wanted"]);
+    }
+
+    #[test]
+    fn finished_songs_stay_when_they_are_not_wanted() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About.");
+        let (found, missed, failed) = (by_nora("Harbour"), by_nora("Absent"), by_nora("Failed"));
+        rig.look_up(&found);
+        rig.look_up(&missed);
+        rig.cache(&failed, Some("Old."), 31);
+        rig.set_status(500);
+        rig.look_up(&failed);
+        let pages = [&found, &failed].map(|song| rig.page(song, None));
+        let is_unchanged = || {
+            assert!([&found, &missed, &failed].map(|s| rig.genius().settled(s)) == [true; 3]);
+            assert_eq!(rig.genius().page(&found, None), Some(pages[0].clone()));
+            assert_eq!(rig.genius().page(&failed, None), Some(pages[1].clone()));
+        };
+        for _ in 0..3 {
+            rig.frame(&[]);
+            is_unchanged();
+            rig.frame(&[&found, &missed, &failed]);
+            is_unchanged();
+            assert!(rig.is_idle());
+        }
+        assert_eq!(rig.searches().len(), 3);
+
+        // Nor is anything forgotten about one that waits to be asked for again.
+        rig.hang(Some("/search"));
+        rig.start_asking(&by_nora("Slow"));
+        let ready = rig.ready();
+        rig.advance(RETRY_FAILED);
+        for _ in 0..3 {
+            rig.frame(&[&failed]);
+            assert_eq!(rig.step(&failed), Some(Step::ToAsk));
+            is_unchanged();
+            rig.frame(&[]);
+            assert!(matches!(rig.step(&failed), Some(Step::Done(Some(_)))));
+            is_unchanged();
+        }
+        // The frames themselves call for no others.
+        assert_eq!(rig.ready(), ready);
+        rig.hang(None);
+        rig.wait_until("the lookup", || rig.is_idle());
+        assert_eq!(rig.searches().len(), 4);
+    }
+
+    #[test]
+    fn the_next_song_stays_queued_while_it_is_wanted() {
+        let rig = Rig::new();
+        rig.add("Next", "About.");
+        let (current, next) = (by_nora("Current"), by_nora("Next"));
+        rig.cache(&current, Some("Cached."), 1);
+        rig.hang(Some("/search"));
+        rig.start_asking(&by_nora("Slow"));
+        rig.frame(&[&current]);
+        rig.wait_until("the cached song", || rig.genius().settled(&current));
+        rig.frame(&[&current, &next]);
+        rig.wait_until_queued(&next);
+        let ready = rig.ready();
+        for _ in 0..100 {
+            rig.frame(&[&current, &next]);
+            assert!(rig.genius().settled(&current));
+            assert_eq!(rig.step(&next), Some(Step::ToAsk));
+        }
+        assert_eq!(rig.ready(), ready);
+        rig.hang(None);
+        rig.wait_until("the lookups", || rig.is_idle());
+        assert_eq!(rig.searches(), ["Nora Vale slow", "Nora Vale next"]);
+        assert_eq!(about(&rig.page(&next, None)), "About.");
+    }
+
+    #[test]
+    fn too_many_requests_hold_back_every_song() {
+        let rig = Rig::new();
+        let titles = ["Failed", "First", "Second", "Stale", "New", "Fresh"];
+        let songs = titles.map(by_nora);
+        titles.iter().for_each(|title| rig.add(title, "New."));
+        let [failed, first, second, stale, new, fresh] = &songs;
+        rig.cache(second, Some("Old."), 31);
+        rig.cache(stale, Some("Old."), 31);
+        rig.cache(fresh, Some("Cached."), 1);
+        rig.set_status(500);
+        rig.look_up(failed);
+
+        rig.set_status(429);
+        rig.hang(Some("/search"));
+        rig.start_asking(first);
+        rig.frame(&[first, second]);
+        rig.wait_until_queued(second);
+        rig.hang(None);
+        rig.wait_until("the answer", || rig.is_idle());
+        assert!(rig.genius().settled(first) && rig.genius().settled(second));
+        assert_eq!(rig.genius().page(first, None), None);
+        assert_eq!(about(&rig.page(second, None)), "Old.");
+        assert_eq!(rig.searches().len(), 2);
+
+        // Songs that come up during the wait.
+        rig.set_status(0);
+        for song in [stale, new, fresh] {
+            rig.frame(&[song]);
+            rig.wait_until("the cache", || rig.genius().settled(song));
+            assert!(rig.is_idle());
+        }
+        assert_eq!(about(&rig.page(stale, None)), "Old.");
+        assert_eq!(rig.genius().page(new, None), None);
+        assert_eq!(about(&rig.page(fresh, None)), "Cached.");
+
+        // The time of the song that failed before is over sooner, but it has to wait too.
+        rig.advance(RETRY_BUSY - Duration::from_secs(1));
+        for song in &songs {
+            rig.frame(&[song]);
+            assert!(rig.is_idle() && rig.genius().settled(song));
+        }
+        assert_eq!(rig.searches().len(), 2);
+
+        rig.advance(Duration::from_secs(1));
+        for song in [new, stale, second, first, failed] {
+            rig.frame(&[song]);
+            rig.wait_until("the lookup", || rig.is_idle());
+            assert_eq!(about(&rig.page(song, None)), "New.", "{}", song.title);
+        }
+        rig.look_up(fresh);
+        assert_eq!(rig.searches().len(), 7);
+    }
+
+    #[test]
+    fn too_many_requests_hold_back_a_song_whose_cache_file_is_read() {
+        for days in [None, Some(31), Some(1)] {
+            let rig = Rig::new();
+            rig.add("Harbour", "New.");
+            let (slow, song) = (by_nora("Slow"), by_nora("Harbour"));
+            let id = Identity::new(&song).unwrap();
+            if let Some(days) = days {
+                rig.cache(&song, Some("Old."), days);
+            }
+            rig.set_status(429);
+            rig.hang(Some("/search"));
+            rig.start_asking(&slow);
+            // Read by the test instead of the thread.
+            let reading = Song {
+                key: song.clone(),
+                requested: u64::MAX,
+                step: Step::Reading,
+                settled: false,
+                texts: None,
+            };
+            let shared = &rig.genius().shared;
+            shared.lock().songs.insert(id.clone(), reading);
+            rig.hang(None);
+            rig.wait_until("the answer", || rig.genius().settled(&slow));
+            assert_eq!(rig.step(&song), Some(Step::Reading));
+            read(shared, &id, &song);
+            assert!(rig.is_idle() && rig.genius().settled(&song));
+            match days {
+                Some(_) => assert_eq!(about(&rig.page(&song, None)), "Old."),
+                None => assert_eq!(rig.genius().page(&song, None), None),
+            }
+
+            rig.set_status(0);
+            rig.advance(RETRY_BUSY);
+            rig.look_up(&song);
+            let is_fresh = days == Some(1);
+            assert_eq!(rig.searches().len(), if is_fresh { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn a_failure_holds_back_only_its_song() {
+        let rig = Rig::new();
+        let songs = ["Failed", "Waiting", "New"].map(by_nora);
+        rig.set_status(500);
+        rig.hang(Some("/search"));
+        rig.start_asking(&songs[0]);
+        rig.frame(&[&songs[1]]);
+        rig.wait_until_queued(&songs[1]);
+        rig.hang(None);
+        rig.wait_until("the lookups", || rig.is_idle());
+        rig.look_up(&songs[2]);
+        rig.look_up(&songs[0]);
+        assert_eq!(
+            rig.searches(),
+            ["Nora Vale failed", "Nora Vale waiting", "Nora Vale new"]
+        );
     }
 
     #[test]

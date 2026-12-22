@@ -44,8 +44,8 @@ pub struct LayoutSpec {
     /// Whether synced lyrics are written out as [`View::lyrics_writing`] says. A layout follows
     /// at most one of the two.
     pub writes_lyrics: bool,
-    /// Whether the layout shows Genius notes, [`View::notes`]. Genius is asked for nothing while
-    /// another layout is on screen.
+    /// Whether the layout shows Genius notes, [`View::notes`]. While another layout is on screen,
+    /// no song is looked up on Genius; only a lookup already under way is finished.
     pub shows_notes: bool,
     /// Whether the moving backdrop animates continuously, even while playback is paused.
     pub animated_backdrop: bool,

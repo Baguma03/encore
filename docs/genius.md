@@ -15,7 +15,7 @@ The file is read once, when Encore starts, so adding, changing or removing it ta
 ## Where the notes show
 The notes are on the right half of the window, in the Handwritten layout, in windows wider than 1.2 times their height, while a song is playing or paused. [Exported clips](export.md) do not have them.
 
-- An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next note or the About text takes its place. It is headed by the first line of the words it explains and credited "Genius".
+- An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next note or the About text takes its place. With an enlarged [Up next card](configuration.md#up-next-card) it can start lower than the line, because the card's place stays free. It is headed by the first line of the words it explains and credited "Genius".
 - The **About** text, headed "About this song", shows until the first annotation, when that one comes at least 4 seconds into the song, or all through a song without annotations. It can go on, where it stopped, in an instrumental break of 10 seconds or more. Without synced lyrics, or with lyrics hidden (`y`), it is the only note.
 
 A long text is cut after a sentence, or shortened, and set a little smaller if needed. In a window with too little room for it, nothing is shown.
@@ -38,11 +38,11 @@ Some songs are missed for this reason, among them:
 - An artist with a comma in the name, together with another artist.
 
 ## What is sent
-Requests go to `api.genius.com` only, over HTTPS, with the token and the user agent `encore/<version>`. They are made only while the Handwritten layout is on screen in a window wider than 1.2 times its height and a song is playing or paused, for that song and then the next one. Nothing is sent for a song whose saved answer is still in use.
+Requests go to `api.genius.com` only, over HTTPS, with the token and the user agent `encore/<version>`. They are made only while the Handwritten layout is on screen in a window wider than 1.2 times its height and a song is playing or paused, for that song and, once its lookup has ended, for the next one. A lookup under way is finished when the layout, the window or the song changes, but songs that were still waiting for their turn are not looked up any more. Nothing is sent for a song whose saved answer is still in use.
 
-A search sends the first artist of the artist tag and the title. The About text and the annotations are then asked for by the song's Genius id.
+A search sends the first artist of the artist tag and the title. When several songs fit equally well, or the title is one like "Intro", up to three of them are asked for by their Genius ids, to compare their albums with the album tag. The About text and the annotations are then asked for by the song's Genius id.
 
-When Genius refuses the token, nothing more is sent until Encore restarts, and cached answers are still shown. After another failure, the song is asked for again no sooner than 2 minutes later, or 10 minutes when Genius reports too many requests.
+When Genius refuses the token, nothing more is sent until Encore restarts, and cached answers are still shown. When Genius reports too many requests, nothing is sent for 10 minutes, for any song. After another failure, that song is asked for again no sooner than 2 minutes later.
 
 ## What is kept
 Answers are saved in `~/.cache/encore/genius/` (`$XDG_CACHE_HOME/encore/genius/` when `XDG_CACHE_HOME` is set), one file per artist tag, title and album: the song's Genius id, the About text, and the annotations with the words they explain and their votes.

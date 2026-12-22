@@ -235,7 +235,8 @@ struct PendingSeek {
 /// What is asked of [`Genius`] for a frame.
 #[derive(Debug, Default)]
 struct NotesQuery {
-    /// The songs to look up, in this order. Genius learns of no others.
+    /// The songs to look up, in this order. Any other that still waits for its turn is
+    /// withdrawn, so Genius learns of no others; only a lookup under way is finished.
     songs: Vec<SongKey>,
     /// The song whose page is wanted and the lyrics to place its notes on; without lyrics the
     /// page has the About text alone. Getting a page sends nothing.
@@ -246,8 +247,8 @@ struct NotesQuery {
 /// an area of the size `area`. `previewing` tells that the lyrics of `view` are the lyrics
 /// manager's preview, `settled` whether the answer about a song is known.
 ///
-/// - Nothing is sent for notes that could not show: in a layout without them, in a window that
-///   is not wide, or while no song is playing or paused.
+/// - No lookup is begun for notes that could not show: in a layout without them, in a window that
+///   is not wide, or while no song is playing or paused. Songs passed by are not looked up either.
 /// - Otherwise the current song is looked up, and the next one once the current one is settled.
 /// - The page is the one for the lyrics on screen. Without lyrics, or with them switched off, it
 ///   is the one without notes. While the lyrics are loading, or a preview of unsaved timing takes
@@ -818,6 +819,7 @@ impl App {
         let query = notes_query(self.layout, area, &view, previewing, |key| {
             self.genius.settled(key)
         });
+        self.genius.keep_waiting(&query.songs);
         for song in &query.songs {
             self.genius.request(song);
         }
