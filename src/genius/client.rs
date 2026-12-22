@@ -395,17 +395,64 @@ fn is_release_word(word: &str) -> bool {
     is_year || RELEASE_WORDS.contains(&word)
 }
 
+/// Whether the credit after a word such as "feat." names only artists among `names`.
+fn is_credited(credit: &str, names: &[&str]) -> bool {
+    let known = |artist: &str| names.iter().any(|name| is_artist(artist, name));
+    let credit = credit.replace(", and ", " and ");
+    known(&credit)
+        || artists(&credit)
+            .into_iter()
+            .all(|artist| known(artist) || artist.split(" and ").all(known))
+}
+
+/// Whether "ft" stands for feet, as in "6 Ft Deep": it follows a number.
+fn is_measure(before: &str, credit: &str) -> bool {
+    let is_number = |word: &String| word.bytes().all(|b| b.is_ascii_digit());
+    credit.starts_with("ft") && words(before).last().is_some_and(is_number)
+}
+
+/// A piece of a title, in lowercase, without the credits in it. A bracket group that starts
+/// like one is a credit. Without brackets, as in "Tide feat. Ilse", only `names` tell a credit
+/// from a part of the title, as in "6 Ft Deep". `is_credit` gets the text before and after the
+/// place for those that name others.
+fn without_credits(piece: &str, names: &[&str], is_credit: fn(&str, &str) -> bool) -> String {
+    let mut from = 0;
+    loop {
+        let rest = &piece[from..];
+        let kept = strip_features(rest);
+        // `strip_features` takes away bracket groups, or all from the space before a credit on.
+        let tail = rest.strip_prefix(kept.as_str());
+        let Some(tail) = tail.and_then(|tail| tail.strip_prefix(' ')) else {
+            return format!("{}{kept}", &piece[..from]);
+        };
+        let at = from + kept.len();
+        let (before, credit) = (&piece[..at], tail.trim_end());
+        let artists = credit.split_once(['.', ' ']).map_or("", |(_, names)| names);
+        // The bracket around the piece.
+        let artists = if piece.starts_with(['(', '[']) {
+            artists.strip_suffix([')', ']']).unwrap_or(artists)
+        } else {
+            artists
+        };
+        if is_credited(artists, names) || is_credit(before, credit) {
+            return before.to_owned();
+        }
+        from = at + 1;
+    }
+}
+
 /// The pieces of a title, in lowercase, without credits and without what only tells releases
 /// apart at its end. What makes it another recording or text stays: "live", "remix", the name
-/// of a translation. `names` are the artists that a bracket starting with "with" can credit.
-fn base(title: &str, names: &[&str]) -> Vec<String> {
+/// of a translation. `names` are the artists that can be credited, and `is_credit` is that of
+/// [`without_credits`].
+fn base(title: &str, names: &[&str], is_credit: fn(&str, &str) -> bool) -> Vec<String> {
     let title = title.trim().to_lowercase();
     let mut kept: Vec<(String, bool)> = Vec::new();
     for piece in pieces(&title) {
         let text = match is_with_credit(piece.text, names) {
             Some(true) => continue,
             Some(false) => piece.text.to_owned(),
-            None => strip_features(piece.text),
+            None => without_credits(piece.text, names, is_credit),
         };
         // Only a title itself can do without words, like "?".
         if !words(&text).is_empty() || (kept.is_empty() && !text.trim().is_empty()) {
@@ -478,15 +525,21 @@ struct Rank {
 }
 
 impl Wanted<'_> {
-    /// The words of `title`, the one looked for or that of `hit`, that both must have.
-    fn base_words(&self, title: &str, hit: &Hit) -> Vec<String> {
+    /// The words of `title`, the one looked for or that of `hit`, without the credits of their
+    /// artists and those that `is_credit` accepts.
+    fn words(&self, title: &str, hit: &Hit, is_credit: fn(&str, &str) -> bool) -> Vec<String> {
         let credited = hit.primary.iter().chain(&hit.featured);
         let names: Vec<&str> = credited
             .map(String::as_str)
             .chain(self.artists.iter().copied())
             .chain([self.tag])
             .collect();
-        title_words(&base(title, &names))
+        title_words(&base(title, &names, is_credit))
+    }
+
+    /// The words of a title that both must have.
+    fn base_words(&self, title: &str, hit: &Hit) -> Vec<String> {
+        self.words(title, hit, |_, _| false)
     }
 
     /// `None` when the hit is another song, or another version of this one.
@@ -530,7 +583,11 @@ pub fn find_song(api: &dyn Api, key: &SongKey) -> Result<Option<u64>, Error> {
         tag,
         artists,
     };
-    let query = base(&title, &wanted.artists).join(" ");
+    // What looks like a credit is left out whoever it names, as the search needs few words.
+    let query = base(&title, &wanted.artists, |before, credit| {
+        !is_measure(before, credit)
+    })
+    .join(" ");
     let query = format!("{} {query}", primary_artist(tag));
     let query = utf8_percent_encode(query.trim(), NON_ALPHANUMERIC);
     let Some(json) = get(api, &format!("/search?q={query}"))? else {
@@ -548,7 +605,8 @@ pub fn find_song(api: &dyn Api, key: &SongKey) -> Result<Option<u64>, Error> {
     for (rank, hit) in ranked {
         if Some(rank) == best && !ids.contains(&hit.id) {
             ids.push(hit.id);
-            common |= is_common(&wanted.base_words(&hit.title, hit));
+            // An "Intro feat. Ilse" is common even when nothing else names Ilse.
+            common |= is_common(&wanted.words(&hit.title, hit, |_, _| true));
         }
     }
     if let ([id], false) = (&ids[..], common) {
@@ -870,7 +928,6 @@ mod tests {
             ("Café Nuit", "Cafe Nuit"),
             ("Paper Boats (feat. Ilse Brandt)", "Paper Boats"),
             ("Paper Boats", "Paper Boats (Ft. Ilse Brandt)"),
-            ("Paper Boats feat. Ilse Brandt", "Paper Boats"),
             ("Paper Boats [Featuring Ilse (Brandt)]", "Paper Boats"),
             ("Paper Boats (Explicit)", "Paper Boats"),
             ("Paper Boats", "Paper Boats [Clean]"),
@@ -888,7 +945,11 @@ mod tests {
             ("Stay (With Me)", "Stay (With Me)"),
             ("?", "?"),
             ("? (Explicit)", "?"),
-            ("? feat. Ilse", "?"),
+            ("? (feat. Ilse)", "?"),
+            ("6 Ft Deep", "6 Ft Deep"),
+            ("6 Ft. Deep", "6 ft deep"),
+            ("6 Ft Deep (feat. Ilse)", "6 Ft Deep"),
+            ("Tide feat. Nora Vale", "Tide"),
             ("!!!", "!!!"),
             // Words of a release that are all of the title.
             ("Original", "Original"),
@@ -927,8 +988,98 @@ mod tests {
             ("! (Live)", "? (Live)"),
             ("Original", "Single"),
             ("1999", "2001"),
+            ("6 Ft Deep", "6 Ft Under"),
+            ("6 Ft Deep", "6"),
+            ("Grave (6 Ft Deep)", "Grave (6 Ft Under)"),
+            // Nobody names the artist.
+            ("Tide feat. Ilse", "Tide"),
+            ("Tide", "Tide ft Ilse"),
+            ("Tide (Live feat. Ilse)", "Tide (Live)"),
         ] {
             assert!(!finds(title, other), "{title:?}, {other:?}");
+        }
+    }
+
+    #[test]
+    fn credits_without_brackets_name_known_artists() {
+        let found = |tag, title, other, primary: &[&str], featured: &[&str]| {
+            let api = Fake::search(&[hit(1, other, primary, featured)]);
+            find(&api, tag, title, "").is_some()
+        };
+        let (nora, ilse) = (&["Nora Vale"][..], &["Ilse"][..]);
+        for title in [
+            "Tide feat. Ilse",
+            "Tide feat Ilse",
+            "Tide ft. Ilse",
+            "Tide ft Ilse",
+            "Tide featuring Ilse",
+            "Tide feat. ILSE - Remastered",
+            "Tide - feat. Ilse",
+        ] {
+            // The hit names her as one of its artists, or the tag does.
+            assert!(found("Nora Vale", title, "Tide", nora, ilse), "{title}");
+            assert!(found("Nora Vale", "Tide", title, nora, ilse), "{title}");
+            let both = &["Nora Vale", "Ilse"];
+            assert!(found("Nora Vale", title, "Tide", both, &[]), "{title}");
+            let tag = "Nora Vale feat. Ilse";
+            assert!(found(tag, title, "Tide", nora, ilse), "{title}");
+            assert!(!found("Nora Vale", title, "Tide", nora, &["Bo"]), "{title}");
+        }
+
+        let more = &["Ilse", "Bo", "Cy"][..];
+        for title in [
+            "Tide ft. Ilse and Bo",
+            "Tide ft. Ilse & Bo",
+            "Tide feat. Ilse, Bo and Cy",
+            "Tide feat. Ilse, Bo, and Cy",
+        ] {
+            assert!(found("Nora Vale", title, "Tide", nora, more), "{title}");
+            assert!(!found("Nora Vale", title, "Tide", nora, ilse), "{title}");
+        }
+        let title = "Tide feat. Ilse and the Gulls";
+        let band = &["Ilse and the Gulls"];
+        assert!(found("Nora Vale", title, "Tide", nora, band));
+        assert!(!found("Nora Vale", title, "Tide", nora, ilse));
+
+        // More than names, which makes it another recording.
+        for title in ["Tide feat. Ilse Live", "Tide feat. Ilse - Live"] {
+            assert!(!found("Nora Vale", title, "Tide", nora, ilse), "{title}");
+        }
+        let live = "Tide (Live feat. Ilse)";
+        assert!(found("Nora Vale", live, "Tide (Live)", nora, ilse));
+        assert!(!found("Nora Vale", live, "Tide", nora, ilse));
+
+        // A credit behind a part of the title that looks like one.
+        let deep = "6 Ft Deep feat. Ilse";
+        assert!(found("Nora Vale", deep, "6 Ft Deep", nora, ilse));
+        assert!(!found("Nora Vale", deep, "6 Ft Under", nora, ilse));
+        assert!(!found("Nora Vale", deep, "6", nora, ilse));
+    }
+
+    #[test]
+    fn searches_without_credits() {
+        for (title, query) in [
+            ("6 Ft Deep", "6 ft deep"),
+            ("6 Ft. Deep", "6 ft. deep"),
+            ("Grave (6 Ft Deep)", "grave (6 ft deep)"),
+            ("6 Ft Deep feat. Bo", "6 ft deep"),
+            ("Tide feat. Ilse", "tide"),
+            ("Tide ft Bo", "tide"),
+            ("Tide feat. Ilse Live", "tide"),
+            ("Tide (feat. Bo)", "tide"),
+            ("Tide (Live feat. Bo)", "tide (live"),
+            ("Tide (with Ilse)", "tide"),
+            ("Tide (with Bo)", "tide (with bo)"),
+            ("Six Ft Deep", "six"),
+            ("1999 feat. Bo", "1999"),
+            // After a number, but an artist of the tag.
+            ("1999 ft. Ilse", "1999"),
+        ] {
+            let api = Fake::search(&[]);
+            assert_eq!(find(&api, "Nora Vale, Ilse", title, ""), None);
+            let query = format!("Nora Vale {query}");
+            let query = utf8_percent_encode(&query, NON_ALPHANUMERIC);
+            assert_eq!(api.asked(), [format!("/search?q={query}")], "{title}");
         }
     }
 
@@ -1076,6 +1227,11 @@ mod tests {
         // The credit of the hit's own artist does not make the title a rarer one.
         let api = Fake::search(&[hit(1, "Intro", &["Nora Vale"], &["Ilse"])]);
         assert_eq!(find(&api, "Nora Vale", "Intro (with Ilse)", ""), None);
+        // Nor does one of somebody whom nothing else names.
+        let title = "Intro feat. Ilse";
+        let api = Fake::search(&[hit(1, title, &["Nora Vale"], &[])]).album(1, "Harbour");
+        assert_eq!(find(&api, "Nora Vale", title, ""), None);
+        assert_eq!(find(&api, "Nora Vale", title, "Harbour"), Some(1));
     }
 
     #[test]

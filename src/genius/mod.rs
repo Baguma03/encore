@@ -119,6 +119,15 @@ fn is_heading(line: &str) -> bool {
     line.starts_with('[') && line.ends_with(']') && without_brackets(line).trim().is_empty()
 }
 
+/// Whether at least half the words of `line`, with or without its brackets, are among the words
+/// of a line of the lyrics.
+fn is_in(line: &str, sung: &[String]) -> bool {
+    [line.to_owned(), without_brackets(line)]
+        .iter()
+        .map(|line| words(line))
+        .any(|line| !line.is_empty() && align::align(&line, sung).len() * 2 >= line.len())
+}
+
 /// The annotations that have a text and whose fragment is in the lyrics, by line.
 fn place(annotations: &[Annotation], lyrics: &Lyrics) -> Vec<Note> {
     let sung = singers::sung(lyrics);
@@ -139,9 +148,13 @@ fn place(annotations: &[Annotation], lyrics: &Lyrics) -> Vec<Note> {
             let line = whole
                 .find(&fragment)
                 .or_else(|| bare.find(&without_brackets(&fragment)))?;
+            // The line it stands beside should have the words of the heading, which can differ
+            // from the start of the fragment.
+            let sung = words(sung[line].1);
+            let heading = lines.iter().find(|line| is_in(line, &sung));
             Some(Note {
                 line,
-                lemma: lemma(first),
+                lemma: lemma(heading.unwrap_or(first)),
                 text,
                 verified: annotation.verified,
                 votes: annotation.votes,
@@ -1028,6 +1041,55 @@ mod tests {
             "123456789 123456789 123456789 123456789 123456789…"
         );
         assert_eq!(lemma(&"é".repeat(70)), "é".repeat(59) + "…");
+    }
+
+    #[test]
+    fn the_lemma_is_a_line_of_the_lyrics() {
+        let compass = "My brother keeps a compass";
+        for start in [
+            "(Hey, hey)",
+            "Hey, hey",
+            "Hello out there",
+            // One word of four.
+            "Tell me about winter",
+            "♪",
+        ] {
+            let end = "in his winter coat, it never points";
+            assert_eq!(
+                place_one(&format!("{start}\n{compass}\n{end}"), &LINES),
+                Some((2, compass.to_owned())),
+                "{start}"
+            );
+        }
+        // Both are in the line, also with a slip of spelling or an ad-lib.
+        for first in [
+            compass,
+            "My brothers keeps a compas",
+            "My brother (my brother, oh, my only brother) keeps a compass",
+        ] {
+            assert_eq!(
+                place_one(&format!("{first}\nin his winter coat"), &LINES),
+                Some((2, lemma(first)))
+            );
+        }
+        // Half of the words are enough.
+        assert_eq!(
+            place_one(
+                &format!(
+                    "Oh now, my brother\n{compass} in his winter coat\nIt never points to anywhere"
+                ),
+                &LINES
+            ),
+            Some((2, "Oh now, my brother".into()))
+        );
+        // No line has half of its words in the line where the fragment starts.
+        assert_eq!(
+            place_one(
+                "wall my brother keeps a\ncompass in his winter coat",
+                &["Quiet harbour wall", LINES[2]]
+            ),
+            Some((0, "wall my brother keeps a".into()))
+        );
     }
 
     #[test]

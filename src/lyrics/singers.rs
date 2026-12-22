@@ -8,6 +8,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,6 +25,9 @@ const MAX_NAME: usize = 80;
 /// Lines in a row without a counterpart in the pasted text that take the name next to them.
 /// More of them are a part of the song that the pasted text lacks.
 const MAX_UNPLACED: usize = 3;
+/// Lines with the same time that are taken for one line in several forms: the words, how they
+/// are read and what they mean. Where more lines share a time, the times say nothing.
+const MAX_TOGETHER: usize = 3;
 /// First words of bracketed labels that hold something else than a performer after the colon:
 /// numbered parts, credits, notes on the page, and the tags of LRC files (`[ar:...]`).
 const NOT_PERFORMERS: [&str; 27] = [
@@ -55,6 +59,8 @@ const NOT_PERFORMERS: [&str; 27] = [
     "length",
     "offset",
 ];
+/// Words that stand in a heading where the performer would be, but name nobody.
+const REMARKS: [&str; 3] = ["repeat", "unknown", "spoken"];
 
 /// Who sings which lines of a song's synced lyrics.
 ///
@@ -178,7 +184,20 @@ fn performer(heading: &str) -> Option<String> {
     }
     let name = name.replace(is_control, " ");
     let name = name.trim();
-    is_name(name).then(|| name.to_owned())
+    (is_name(name) && !is_remark(name)).then(|| name.to_owned())
+}
+
+/// Whether `name` is no performer but a placeholder or a remark: it holds no word ("?"), or
+/// nothing but words such as "unknown" and counts such as "x2".
+fn is_remark(name: &str) -> bool {
+    let is_count = |word: &str| {
+        let number = word.strip_prefix('x').or_else(|| word.strip_suffix('x'));
+        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut rest = align::words(&name.replace('×', "x"));
+    rest.retain(|word| !REMARKS.contains(&word.as_str()) && !is_count(word));
+    // A count can be written with a space, like "x 2".
+    rest.is_empty() || is_count(&rest.concat())
 }
 
 /// Whether `name` can be shown as a performer: one line of a sensible length.
@@ -233,6 +252,49 @@ fn section_of_line(words: usize, paired: &[usize]) -> Option<usize> {
             best
         }
     })
+}
+
+/// The [`sung`] lines divided into those that are sung together: a line, or up to
+/// [`MAX_TOGETHER`] lines with the same time, such as a line and its translation.
+fn together(times: &[Option<Duration>]) -> Vec<Range<usize>> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for same in times.chunk_by(|a, b| a == b) {
+        let end = start + same.len();
+        if same.len() <= MAX_TOGETHER {
+            groups.push(start..end);
+        } else {
+            groups.extend((start..end).map(|line| line..line + 1));
+        }
+        start = end;
+    }
+    groups
+}
+
+/// The line of a group with the largest share of paired words; of equal ones the longest, and
+/// of these the first. `paired` and `lengths` are the paired words and all words of each line.
+fn best_paired(group: Range<usize>, paired: &[usize], lengths: &[usize]) -> Option<usize> {
+    group.reduce(|best, line| {
+        // The shares as fractions with the same denominator.
+        let (share, best_share) = (paired[line] * lengths[best], paired[best] * lengths[line]);
+        if (share, lengths[line]) > (best_share, lengths[best]) {
+            line
+        } else {
+            best
+        }
+    })
+}
+
+/// Whether so many of `all` words are paired that two texts are the same song.
+fn is_enough(paired: usize, all: usize) -> bool {
+    all > 0 && paired * 10 >= all * 6
+}
+
+/// The words of the lines `chosen` from the [`sung`] ones, and for each word the place of its
+/// line in `chosen`.
+fn words_of(chosen: &[usize], sung: &[Vec<String>]) -> (Vec<String>, Vec<usize>) {
+    let words = |(at, &line): (usize, &usize)| sung[line].iter().map(move |w| (w.clone(), at));
+    chosen.iter().enumerate().flat_map(words).unzip()
 }
 
 /// Moves the end of a section up to the lines it follows on, where [`align::align`] has paired
@@ -297,8 +359,9 @@ fn performers<'a>(placed: &[Option<usize>], names: &'a [Option<String>]) -> Vec<
 impl Singers {
     /// Reads the performers from the headings of `pasted` and gives each line of `lyrics` the
     /// performer of the section its words are in. The two texts may differ in spelling, in
-    /// ad-libs and in how they are split into lines. A longer part of the song that `pasted`
-    /// lacks has no performer.
+    /// ad-libs and in how they are split into lines, and `lyrics` may have translations that
+    /// share the times of their lines. A longer part of the song that `pasted` lacks has no
+    /// performer.
     pub fn from_pasted(pasted: &str, lyrics: &Lyrics) -> Result<Self, PasteError> {
         if !lyrics.is_synced() {
             return Err(PasteError::NotSynced);
@@ -318,37 +381,65 @@ impl Singers {
             return Err(PasteError::NoNames);
         }
 
-        let mut timed = Vec::new();
-        // The line of each timed word, and the number of words of each line.
-        let mut lines = Vec::new();
-        let mut lengths = Vec::new();
-        for (line, (_, text)) in sung(lyrics).into_iter().enumerate() {
-            let words = align::words(text);
-            lines.resize(lines.len() + words.len(), line);
-            lengths.push(words.len());
-            timed.extend(words);
-        }
+        let (times, sung): (Vec<Option<Duration>>, Vec<Vec<String>>) = sung(lyrics)
+            .into_iter()
+            .map(|(time, text)| (time, align::words(text)))
+            .unzip();
+        let lengths: Vec<usize> = sung.iter().map(Vec::len).collect();
+        let mut compared: Vec<usize> = (0..sung.len()).collect();
+        let (mut timed, mut lines) = words_of(&compared, &sung);
         // Words past the limit of `align` are never paired, which would look like a part that
         // the other text lacks.
         if words.len().max(timed.len()) > MAX_WORDS {
             return Err(PasteError::TooLong);
         }
+        let groups = together(&times);
         let mut pairs = align::align(&words, &timed);
-        if timed.is_empty() || pairs.len() * 10 < timed.len() * 6 {
-            return Err(PasteError::OtherSong);
+        if !is_enough(pairs.len(), timed.len()) {
+            // The pasted text lacks the translations that lyrics can have under their lines, so
+            // of lines that are sung together only the one it has is compared.
+            let mut paired = vec![0; sung.len()];
+            for &(_, j) in &pairs {
+                paired[lines[j]] += 1;
+            }
+            compared = groups
+                .iter()
+                .filter_map(|group| best_paired(group.clone(), &paired, &lengths))
+                .collect();
+            if compared.len() == sung.len() {
+                return Err(PasteError::OtherSong);
+            }
+            (timed, lines) = words_of(&compared, &sung);
+            pairs = align::align(&words, &timed);
+            // Lines that were chosen because they fit prove less: an "Oh" beside every line is
+            // in many songs. So most of the pasted words have to be in them too.
+            if !is_enough(pairs.len(), timed.len()) || !is_enough(pairs.len(), words.len()) {
+                return Err(PasteError::OtherSong);
+            }
         }
         // Closing gaps can cost pairs, so the share of paired words is measured before it.
         close_gaps(&mut pairs, &words, &sections, &timed, &lines);
 
-        let mut paired: Vec<Vec<usize>> = vec![Vec::new(); lengths.len()];
+        let mut paired: Vec<Vec<usize>> = vec![Vec::new(); sung.len()];
         for (i, j) in pairs {
-            paired[lines[j]].push(sections[i]);
+            paired[compared[lines[j]]].push(sections[i]);
         }
-        let placed: Vec<Option<usize>> = lengths
+        let mut placed: Vec<Option<usize>> = lengths
             .iter()
             .zip(&paired)
             .map(|(&words, paired)| section_of_line(words, paired))
             .collect();
+        // A translation belongs to the section of its line, whichever of the two comes first.
+        for group in groups {
+            let placed = &mut placed[group.clone()];
+            if placed.iter().any(Option::is_some) {
+                let paired = paired[group].concat();
+                let section = section_of_line(paired.len(), &paired);
+                for line in placed {
+                    *line = line.or(section);
+                }
+            }
+        }
 
         let mut runs: Vec<Run> = Vec::new();
         for (line, name) in performers(&placed, &names).into_iter().enumerate() {
@@ -860,6 +951,40 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_and_remarks_name_nobody() {
+        for name in [
+            "?",
+            "...",
+            "!!!",
+            "x2",
+            "X2",
+            "2x",
+            "x 2",
+            "×2",
+            "(x2)",
+            "Repeat 2x",
+            "Repeat x 2",
+            "Unknown",
+            "Unknown?",
+            "Spoken",
+        ] {
+            assert_eq!(heading_name(&format!("[Verse: {name}]")), None, "{name}");
+        }
+        for name in [
+            "311",
+            "X",
+            "Xx",
+            "Ana x2 Bo",
+            "Ana × Bo",
+            "Unknown Mortal",
+            "2x4",
+        ] {
+            let heading = format!("[Verse: {name}]");
+            assert_eq!(heading_name(&heading).as_deref(), Some(name));
+        }
+    }
+
+    #[test]
     fn labels_of_other_notes_name_nobody() {
         for word in NOT_PERFORMERS {
             assert_eq!(heading_name(&format!("[{word}: Xenia]")), None, "{word}");
@@ -983,6 +1108,223 @@ mod tests {
                 parts(&[(6, Some("Ana")), (4, None)])
             );
         }
+    }
+
+    /// Lyrics from the lines that are sung at each time.
+    fn at_once(groups: &[Vec<&str>]) -> Lyrics {
+        let lines = groups.iter().enumerate().flat_map(|(i, group)| {
+            group.iter().map(move |text| LyricLine {
+                time: Duration::from_secs(3 * i as u64),
+                text: (*text).to_owned(),
+            })
+        });
+        Lyrics::Synced(lines.collect())
+    }
+
+    /// The lines of [`SONG`], each with a translation.
+    const TRANSLATED: [&str; 20] = [
+        "Papierboote treiben unter der alten Steinbrücke her",
+        "Laternen lehnen sich zur stillen Hafenmauer",
+        "Mein Bruder trägt im Wintermantel einen Kompass",
+        "Er zeigt nie irgendwohin, kein einziges Mal",
+        "Trag mich über silbernes Wasser",
+        "Trag mich langsam zurück ans Ufer",
+        "Jedes Seil, das wir banden, geht auf",
+        "Niemand rudert hier jetzt noch",
+        "Sieben Möwen zählten zerbrochene Schornsteine",
+        "Der Rauch schrieb dem Regen lange Briefe",
+        "Ich ließ eine Kerze im Bootshaus brennen",
+        "Hoffte, du findest den Weg wieder",
+        "Mitternachtszüge halten nicht an kleinen Bahnhöfen",
+        "Koffer aus Pappe, die Knöpfe aus Blech",
+        "Oma sagte, der Fluss vergisst nichts",
+        "Mach die Tür auf und lass es herein",
+        "Jetzt faltet die Flut den Abend zusammen",
+        "Gelbe Fenster summen eine tiefere Melodie",
+        "Setz den Kessel auf und weck die Nachbarn",
+        "Wir werden unter dem Mond tanzen",
+    ];
+
+    /// The lines of [`SONG`].
+    fn song_lines() -> Vec<&'static str> {
+        SONG.iter().flat_map(|(_, text)| text.lines()).collect()
+    }
+
+    /// `lines`, each with the one of `others` at the same time, below it or above it.
+    fn beside<'a>(lines: &[&'a str], others: &[&'a str]) -> [Lyrics; 2] {
+        let both = |above: bool| {
+            let group = |(&line, &other)| match above {
+                true => vec![other, line],
+                false => vec![line, other],
+            };
+            at_once(&lines.iter().zip(others).map(group).collect::<Vec<_>>())
+        };
+        [both(false), both(true)]
+    }
+
+    /// The names of [`SONG`] with `n` lines at each time.
+    fn song_names(n: usize) -> Vec<Option<String>> {
+        parts(&SONG.map(|(name, _)| (4 * n, Some(name))))
+    }
+
+    #[test]
+    fn translations_take_the_name_of_their_line() {
+        let song = song_lines();
+        for lyrics in beside(&song, &TRANSLATED) {
+            assert_eq!(named(&paste(&SONG), &lyrics), song_names(2));
+        }
+        // So short that the pasted words are enough of all.
+        let short = TRANSLATED.map(|line| line.split(' ').next().unwrap());
+        for lyrics in beside(&song, &short) {
+            assert_eq!(named(&paste(&SONG), &lyrics), song_names(2));
+        }
+        // A script in which each character counts as a word.
+        for lyrics in beside(&song, &["紙の舟が古い橋の下を流れていく"; 20]) {
+            assert_eq!(named(&paste(&SONG), &lyrics), song_names(2));
+        }
+        // Lines that are the same in both languages.
+        for lyrics in beside(&song, &song) {
+            assert_eq!(named(&paste(&SONG), &lyrics), song_names(2));
+        }
+        // How it is read, the words, and what they mean.
+        let read: Vec<String> = song.iter().map(|l| l.chars().rev().collect()).collect();
+        let groups: Vec<Vec<&str>> = (0..20)
+            .map(|i| vec![read[i].as_str(), song[i], TRANSLATED[i]])
+            .collect();
+        assert_eq!(named(&paste(&SONG), &at_once(&groups)), song_names(3));
+    }
+
+    #[test]
+    fn a_translated_part_the_paste_lacks_has_no_name() {
+        let pasted = paste(&[SONG[0], SONG[1], SONG[3], SONG[4]]);
+        let mut expected = song_names(2);
+        expected[16..24].fill(None);
+        for lyrics in beside(&song_lines(), &TRANSLATED) {
+            assert_eq!(named(&pasted, &lyrics), expected);
+        }
+    }
+
+    #[test]
+    fn a_translated_line_the_paste_lacks_goes_with_its_neighbours() {
+        let missing = "Nobody rows here anymore\n";
+        let pasted = paste(&SONG).replace(missing, "");
+        for lyrics in beside(&song_lines(), &TRANSLATED) {
+            assert_eq!(named(&pasted, &lyrics), song_names(2));
+        }
+    }
+
+    #[test]
+    fn lines_sung_together_keep_their_performers() {
+        // Ana's last line and Bo's first one start together.
+        let (verse, chorus): (Vec<_>, Vec<_>) =
+            (VERSE_1.lines().collect(), CHORUS.lines().collect());
+        let mut groups: Vec<Vec<&str>> = verse[..3].iter().map(|&line| vec![line]).collect();
+        groups.push(vec![verse[3], chorus[0]]);
+        groups.extend(chorus[1..].iter().map(|&line| vec![line]));
+        assert_eq!(
+            named(&paste(&SONG[..2]), &at_once(&groups)),
+            parts(&[(4, Some("Ana")), (4, Some("Bo"))])
+        );
+    }
+
+    #[test]
+    fn translated_lyrics_of_another_song_are_refused() {
+        // "Oh" beside every line is in the pasted text as well, but little else of either.
+        let other = format!("{}\n{}", BRIDGE.replace('\n', " oh oh\n"), OUTRO);
+        let pasted = format!("[Verse: Ana]\n{other}");
+        let ours: Vec<&str> = song_lines()[..12].to_vec();
+        for others in [&TRANSLATED[..12], &["Oh"; 12], &["Oh, oh"; 6]] {
+            for lyrics in beside(&ours, others) {
+                assert_eq!(error(&pasted, &lyrics), PasteError::OtherSong, "{others:?}");
+            }
+        }
+        for lyrics in beside(&ours[..6], &["Oh"; 6]) {
+            assert_eq!(error(&pasted, &lyrics), PasteError::OtherSong);
+        }
+        // Here every "Oh" is there, and so one line of each time in full.
+        let short = ours.iter().map(|line| line.split_inclusive(' ').take(2));
+        let short: Vec<String> = short.map(Iterator::collect).collect();
+        let short: Vec<&str> = short.iter().map(String::as_str).collect();
+        let pasted = format!("{pasted}\n{}", "Oh, oh, oh\n".repeat(4));
+        for lyrics in beside(&short, &["Oh"; 12]) {
+            assert_eq!(error(&pasted, &lyrics), PasteError::OtherSong);
+        }
+        // The song itself is not.
+        for lyrics in beside(&ours, &["Oh"; 12]) {
+            assert!(Singers::from_pasted(&paste(&SONG[..3]), &lyrics).is_ok());
+        }
+    }
+
+    #[test]
+    fn many_lines_with_one_time_count_one_by_one() {
+        let song = song_lines();
+        // One line of twenty is there, which alone would be all that counts.
+        let pasted = format!("[Verse: Ana]\n{}\nCopper kettles", song[0]);
+        assert_eq!(
+            error(&pasted, &at_once(std::slice::from_ref(&song))),
+            PasteError::OtherSong
+        );
+        assert_eq!(
+            named(&paste(&SONG), &at_once(std::slice::from_ref(&song))),
+            song_names(1)
+        );
+        // In groups of up to three the best one counts.
+        for (n, accepted) in [(3, true), (4, false)] {
+            let groups: Vec<Vec<&str>> = song.chunks(n).map(<[_]>::to_vec).collect();
+            let first: Vec<&str> = groups.iter().map(|group| group[0]).collect();
+            let pasted = format!("[Verse: Ana]\n{}", first.join("\n"));
+            let result = Singers::from_pasted(&pasted, &at_once(&groups));
+            assert_eq!(result.is_ok(), accepted, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_translation_counts_only_at_the_time_of_its_line() {
+        let both: Vec<&str> = song_lines()
+            .into_iter()
+            .zip(TRANSLATED)
+            .flat_map(|(line, other)| [line, other])
+            .collect();
+        assert_eq!(error(&paste(&SONG), &synced(both)), PasteError::OtherSong);
+    }
+
+    #[test]
+    fn three_fifths_of_both_texts_must_be_there_with_translations() {
+        // Ten lines of ten words with as many of a translation.
+        let song = three_letters(100);
+        let other = "Zwölf Boxkämpfer jagen Viktor quer über den großen Sylter Deich";
+        let lines: Vec<&str> = song.lines().collect();
+        let pasted = |n, more: usize| {
+            let more = "Copper ".repeat(more);
+            format!("[Verse: Ana]\n{}\n{more}", three_letters(n))
+        };
+        for lyrics in beside(&lines, &[other; 10]) {
+            assert_eq!(error(&pasted(59, 0), &lyrics), PasteError::OtherSong);
+            assert_eq!(
+                named(&pasted(60, 40), &lyrics),
+                parts(&[(12, Some("Ana")), (8, None)])
+            );
+            assert_eq!(error(&pasted(60, 41), &lyrics), PasteError::OtherSong);
+        }
+    }
+
+    #[test]
+    fn the_best_paired_line_of_a_group() {
+        let best = |paired: &[usize], lengths: &[usize]| {
+            best_paired(0..paired.len(), paired, lengths).unwrap()
+        };
+        assert_eq!(best(&[4, 1], &[8, 8]), 0);
+        assert_eq!(best(&[1, 4], &[8, 8]), 1);
+        assert_eq!(best(&[3, 2], &[8, 4]), 1);
+        // The longest, then the first.
+        assert_eq!(best(&[0, 0], &[1, 8]), 1);
+        assert_eq!(best(&[1, 6], &[1, 6]), 1);
+        assert_eq!(best(&[6, 6], &[6, 6]), 0);
+
+        let time = |s| Some(Duration::from_secs(s));
+        let groups = together(&[1, 2, 2, 3, 3, 3, 4, 4, 4, 4, 5].map(time));
+        assert_eq!(groups, [0..1, 1..3, 3..6, 6..7, 7..8, 8..9, 9..10, 10..11]);
+        assert!(together(&[]).is_empty());
     }
 
     #[test]
