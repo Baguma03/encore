@@ -138,33 +138,42 @@ fn has_fresh_marker(dir: &Path, name: &str) -> bool {
         .is_ok_and(|t| marker_is_fresh(t, SystemTime::now()))
 }
 
+/// The plain letters for a lowercase Latin letter with a diacritic, a ligature or `ß`; `None`
+/// for every other character.
+pub(crate) fn fold_letter(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'č' => "c",
+        'ď' | 'đ' => "d",
+        'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => "e",
+        'ì'..='ï' | 'ī' | 'į' | 'ı' => "i",
+        'ł' | 'ľ' => "l",
+        'ñ' | 'ń' | 'ň' => "n",
+        'ò'..='ö' | 'ø' | 'ō' | 'ő' => "o",
+        'œ' => "oe",
+        'ř' => "r",
+        'ß' => "ss",
+        'ś' | 'š' | 'ş' => "s",
+        'ť' | 'ţ' => "t",
+        'ù'..='ü' | 'ū' | 'ů' | 'ű' => "u",
+        'ý' | 'ÿ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => return None,
+    })
+}
+
 /// `name` lowercased with common Latin diacritics removed, `&` read as "and" and other
 /// punctuation dropped, so "Beyoncé" matches "Beyonce" and "Simon & Garfunkel" matches
 /// "Simon and Garfunkel".
 fn normalize(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.to_lowercase().chars() {
-        match c {
-            'à'..='å' | 'ā' | 'ă' | 'ą' => out.push('a'),
-            'æ' => out.push_str("ae"),
-            'ç' | 'ć' | 'č' => out.push('c'),
-            'ď' | 'đ' => out.push('d'),
-            'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => out.push('e'),
-            'ì'..='ï' | 'ī' | 'į' | 'ı' => out.push('i'),
-            'ł' | 'ľ' => out.push('l'),
-            'ñ' | 'ń' | 'ň' => out.push('n'),
-            'ò'..='ö' | 'ø' | 'ō' | 'ő' => out.push('o'),
-            'œ' => out.push_str("oe"),
-            'ř' => out.push('r'),
-            'ß' => out.push_str("ss"),
-            'ś' | 'š' | 'ş' => out.push('s'),
-            'ť' | 'ţ' => out.push('t'),
-            'ù'..='ü' | 'ū' | 'ů' | 'ű' => out.push('u'),
-            'ý' | 'ÿ' => out.push('y'),
-            'ź' | 'ż' | 'ž' => out.push('z'),
-            '&' => out.push_str(" and "),
-            c if c.is_alphanumeric() => out.push(c),
-            _ => out.push(' '),
+        match fold_letter(c) {
+            Some(plain) => out.push_str(plain),
+            None if c == '&' => out.push_str(" and "),
+            None if c.is_alphanumeric() => out.push(c),
+            None => out.push(' '),
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -521,6 +530,19 @@ mod tests {
         assert_eq!(first_artist("NF; Hopsin"), "nf");
         assert_eq!(first_artist(""), "");
         assert_eq!(first_artist_name(" Kendrick Lamar, SZA"), "Kendrick Lamar");
+    }
+
+    #[test]
+    fn normalize_folds_letters_and_drops_punctuation() {
+        assert_eq!(
+            normalize("ÀÅāăą ÆŒß çćč ďđ èëēėęě ìïīįı łľ ñńň òöøōő"),
+            "aaaaa aeoess ccc dd eeeeee iiiii ll nnn ooooo"
+        );
+        assert_eq!(normalize("ř śšş ťţ ùüūůű ýÿ źżž"), "r sss tt uuuuu yy zzz");
+        assert_eq!(normalize("  Nils & the Owls! "), "nils and the owls");
+        assert_eq!(normalize("Don't/Stop 99 夜"), "don t stop 99 夜");
+        assert_eq!(normalize("e\u{301}a"), "e a");
+        assert_eq!(normalize("?!"), "");
     }
 
     #[test]

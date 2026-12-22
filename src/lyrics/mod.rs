@@ -1,5 +1,6 @@
 //! Lyrics lookup, parsing and caching.
 
+pub mod align;
 pub mod lrc;
 pub mod manual;
 pub mod search;
