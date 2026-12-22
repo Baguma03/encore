@@ -14,7 +14,7 @@ Pick one or several with the **Size** chips; each becomes its own file. Portrait
 Press `e` to open the export panel. It has two columns: **Clip** on the left for the range, and **Look** and **Output** on the right, with Cancel and Export below them. Narrow windows stack the columns.
 
 ## Look
-The **Style** chips (**Classic**, **Vibrant** and **Encore Classic**) choose the look of the clip: the dark Classic layout over blurred art, the colourful Vibrant layout, or the Encore Classic layout (with the next song in the corner when the clip reaches the last 10% of the song). The panel starts on the style of the layout on screen. Everything else in the section starts at the display's current setting:
+The **Style** chips (**Encore Classic**, **Classic** and **Vibrant**) choose the look of the clip: the Encore Classic layout (with the next song in the corner when the clip reaches the last 10% of the song), the dark Classic layout over blurred art, or the colourful Vibrant layout. The panel starts on the style of the layout on screen. Everything else in the section starts at the display's current setting:
 - **Lyrics** (**Left**, **Center**, **Right**) and **Flow** (**Classic**, **Stacked**): the Encore Classic style's lyric alignment and flow; disabled for the other styles.
 - **Motion**: the moving backdrop, or a still one when off.
 - **Artist background**: the artist image as the background; it starts at the live setting of the chosen style's layout and is disabled, with a note, when the [artists folder](artist-backgrounds.md) has no image for the song's artist.

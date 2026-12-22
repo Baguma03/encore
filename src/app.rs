@@ -6,8 +6,9 @@ use egui::{Event, Key, Modifiers, ViewportCommand};
 use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState};
 
 use crate::art::ArtLoader;
-use crate::config::{Config, Layout, LyricsAlign, LyricsFlow, Source};
-use crate::export::{self, Aspect, ExportJob, ExportRequest, ExportStatus, Quality, Style};
+use crate::config::{Config, LyricsAlign, LyricsFlow, Source};
+use crate::export::{self, Aspect, ExportJob, ExportRequest, ExportStatus, Quality};
+use crate::layout::Layout;
 use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
 use crate::ui::export_panel::{ExportPanel, LiveLook, Marks, PanelResult};
 use crate::ui::fonts::{self, DisplayFonts, TextLook};
@@ -313,10 +314,7 @@ impl App {
             layout: config.layout,
             lyrics_enabled: config.lyrics_enabled,
             motion: config.motion,
-            artist_bg: [Layout::EncoreClassic, Layout::Classic, Layout::Vibrant]
-                .into_iter()
-                .map(|l| (l, config.artist_bg(l)))
-                .collect(),
+            artist_bg: Layout::all().map(|l| (l, config.artist_bg(l))).collect(),
             tint: config.tint,
             skip_buttons: config.skip_buttons,
             lyrics_align: config.lyrics_align,
@@ -506,7 +504,7 @@ impl App {
             self.marks,
             audio_found,
             LiveLook {
-                style: Style::for_layout(self.layout),
+                layout: self.layout,
                 motion: self.motion,
                 artist_bg: self.artist_bg.clone(),
                 tint: self.tint,
@@ -549,10 +547,9 @@ impl App {
             .current
             .as_ref()
             .is_some_and(|s| s.lyrics_key() == key);
-        // The timing view docks away from the lyrics: right when the Encore Classic layout's lyrics
-        // sit on the left, else left.
-        let dock_right =
-            self.layout == Layout::EncoreClassic && self.lyrics_align == LyricsAlign::Left;
+        // The timing view docks away from the lyrics: right when an aligned layout's lyrics sit
+        // on the left, else left.
+        let dock_right = self.layout.aligns_lyrics && self.lyrics_align == LyricsAlign::Left;
         let env = lyrics_panel::Env {
             provider: &self.lyrics,
             elapsed: playing.then(|| state.elapsed()),
@@ -707,11 +704,7 @@ impl App {
 
     fn draw_layout(&self, ui: &mut egui::Ui, state: &PlayerState, lyrics: LyricsState) {
         let view = self.view(state, lyrics);
-        let cmd = match self.layout {
-            Layout::EncoreClassic => ui::encore_classic::draw(ui, &view),
-            Layout::Classic => ui::classic::draw(ui, &view),
-            Layout::Vibrant => ui::vibrant::draw(ui, &view),
-        };
+        let cmd = (self.layout.draw)(ui, &view);
         // The panels' backdrops and the shortcuts overlay block clicks; this guards against any
         // that slip through.
         let covered =
@@ -857,7 +850,7 @@ impl eframe::App for App {
             || progress.is_some()
             || !self.toasts.is_empty();
         // The moving backdrop keeps flowing while paused.
-        let moving = self.motion && self.layout != Layout::EncoreClassic;
+        let moving = self.motion && self.layout.animated_backdrop;
         if state.state == PlayState::Playing || fading || overlays || moving {
             ctx.request_repaint_after(PLAYING_FRAME);
         } else {

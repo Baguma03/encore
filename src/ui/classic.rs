@@ -21,7 +21,20 @@ use super::{
 };
 use crate::art::ArtTextures;
 use crate::config::TextSizes;
+use crate::export::Aspect;
+use crate::layout::LayoutSpec;
 use crate::player::{Command, PlayState, SongInfo};
+
+pub static LAYOUT: LayoutSpec = LayoutSpec {
+    id: "classic",
+    name: "Classic",
+    draw,
+    aspects: &Aspect::ALL,
+    artist_bg: false,
+    aligns_lyrics: false,
+    flows_lyrics: false,
+    animated_backdrop: true,
+};
 
 /// Height of the art-and-controls block as a multiple of the art size.
 const BLOCK_HEIGHT: f32 = 1.56;

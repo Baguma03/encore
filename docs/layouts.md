@@ -27,3 +27,12 @@ Every layout takes its colours from the image behind it: the album cover, or the
 - **Panels**: the [keyboard shortcuts overlay](../README.md#keyboard-shortcuts), the [clip export panel](export.md#the-panel) and the [lyrics manager](lyrics.md#lyrics-manager) share one palette. The card is a dark surface with a faint hint of the source image's hue, and the dimmed backdrop behind it takes the same hint; titles use the pastel, and descriptions, key caps, outlines and hints are quieter shades of it. The overlay's section headings, selected chips, switches that are on, the Export button, the range slider's fill and handles, and the highlighted lyric lines use the primary colour, with dark text on filled controls. Tooltips and scroll bars inside the export panel follow the same palette.
 
 Every colour keeps a minimum contrast against its backdrop, so light, dark and very saturated images stay readable. The colours cross-fade along with the art when the song changes, and in the same way when their source changes: toggling the artist background with `a`, switching with `l` or `h` to a layout with the other setting, or the artist image arriving after the song started. `k` turns album colours off: the Classic and Vibrant layouts are then plain white, the Encore Classic layout uses a neutral grey scheme with white text, and the panels are neutral grey with white text and white buttons. `ENCORE_TINT=off` starts with them off.
+
+## Adding a layout
+A layout is one file in `src/ui/` with a `draw` function and a `LayoutSpec` describing it; `src/layout.rs` lists them all.
+
+1. Create `src/ui/<name>.rs` with `pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command>`, which paints a frame from `View` and returns the playback command a click asks for. Exports call the same function with `view.capture` set, for a frame without clock, hover effects or interaction.
+2. In the same file, define `pub static LAYOUT: LayoutSpec` with the layout's configuration id, its name, the shapes it can be exported in, whether it starts with the artist background, and which options it follows: lyric alignment, lyric flow and the continuously moving backdrop.
+3. Add `pub mod <name>;` to `src/ui/mod.rs` and `Layout(&<name>::LAYOUT)` to `LAYOUTS` in `src/layout.rs`. The order there is the order `l` cycles through and the order of the export panel's **Style** chips; the first entry is the default.
+
+The configuration values, layout switching, the export panel and exports pick the layout up from that list.

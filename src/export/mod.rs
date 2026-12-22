@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use encore::lyrics::LyricsState;
 use log::{info, warn};
 
-use crate::config::{Config, Layout, LyricsAlign, LyricsFlow};
+use crate::config::{Config, LyricsAlign, LyricsFlow};
+use crate::layout::Layout;
 use crate::player::{Origin, SongInfo};
 use crate::ui::fonts::TextLook;
 use ffmpeg::Encoder;
@@ -67,63 +68,6 @@ impl Aspect {
     }
 }
 
-/// Look of an exported clip, one per layout: the dark Classic layout, the colourful Vibrant
-/// one, or the Encore Classic layout over the artist background.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Style {
-    #[default]
-    Classic,
-    Vibrant,
-    EncoreClassic,
-}
-
-impl Style {
-    pub const ALL: [Style; 3] = [Style::Classic, Style::Vibrant, Style::EncoreClassic];
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Style::Classic => "Classic",
-            Style::Vibrant => "Vibrant",
-            Style::EncoreClassic => "Encore Classic",
-        }
-    }
-
-    /// The style matching the live layout.
-    pub fn for_layout(layout: Layout) -> Self {
-        match layout {
-            Layout::Classic => Style::Classic,
-            Layout::Vibrant => Style::Vibrant,
-            Layout::EncoreClassic => Style::EncoreClassic,
-        }
-    }
-
-    /// The live layout this style renders.
-    pub fn layout(self) -> Layout {
-        match self {
-            Style::Classic => Layout::Classic,
-            Style::Vibrant => Layout::Vibrant,
-            Style::EncoreClassic => Layout::EncoreClassic,
-        }
-    }
-
-    /// Whether this style can render `aspect`; the Encore Classic layout is landscape only.
-    pub fn supports(self, aspect: Aspect) -> bool {
-        self != Style::EncoreClassic || aspect == Aspect::Landscape
-    }
-
-    /// The formats to render for the `chosen` ones, in [`Aspect::ALL`] order. The Encore
-    /// Classic style always renders 16:9 alone.
-    pub fn formats(self, chosen: &[Aspect]) -> Vec<Aspect> {
-        if self == Style::EncoreClassic {
-            return vec![Aspect::Landscape];
-        }
-        Aspect::ALL
-            .into_iter()
-            .filter(|a| chosen.contains(a))
-            .collect()
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ExportRequest {
     pub song: SongInfo,
@@ -137,7 +81,8 @@ pub struct ExportRequest {
     pub formats: Vec<Aspect>,
     pub with_audio: bool,
     pub fps: u32,
-    pub style: Style,
+    /// The layout the clip is drawn in.
+    pub layout: Layout,
     /// Animated backdrop.
     pub motion: bool,
     /// Artist image as the background, when the artist has one.
@@ -648,25 +593,6 @@ mod tests {
     }
 
     #[test]
-    fn encore_classic_style_is_landscape_only() {
-        let chosen = [Aspect::Square, Aspect::Portrait];
-        assert_eq!(
-            Style::Classic.formats(&chosen),
-            [Aspect::Portrait, Aspect::Square]
-        );
-        assert_eq!(Style::EncoreClassic.formats(&chosen), [Aspect::Landscape]);
-        assert_eq!(Style::EncoreClassic.formats(&[]), [Aspect::Landscape]);
-        assert!(Style::EncoreClassic.supports(Aspect::Landscape));
-        assert!(!Style::EncoreClassic.supports(Aspect::Portrait));
-        assert!(Aspect::ALL.iter().all(|&a| Style::Vibrant.supports(a)));
-        assert_eq!(
-            Style::for_layout(Layout::EncoreClassic),
-            Style::EncoreClassic
-        );
-        assert_eq!(Style::for_layout(Layout::Classic), Style::Classic);
-    }
-
-    #[test]
     fn aspect_sizes_and_labels() {
         assert_eq!(Aspect::Landscape.size(), (1920, 1080));
         assert_eq!(Aspect::Portrait.size(), (1080, 1920));
@@ -1009,11 +935,11 @@ mod tests {
             })
             .collect();
         let lyrics = LyricsState::Found(Arc::new(encore::lyrics::lrc::parse_lrc(&lrc)));
-        let style = match std::env::var("ENCORE_TEST_STYLE").as_deref() {
-            Ok("vibrant") => Style::Vibrant,
-            Ok("encore-classic") => Style::EncoreClassic,
-            _ => Style::Classic,
-        };
+        let layout = std::env::var("ENCORE_TEST_STYLE")
+            .ok()
+            .and_then(|id| Layout::from_id(&id))
+            .or_else(|| Layout::from_id("classic"))
+            .expect("classic");
         let formats: Vec<Aspect> = match std::env::var("ENCORE_TEST_FORMATS") {
             Ok(list) => Aspect::ALL
                 .into_iter()
@@ -1021,7 +947,7 @@ mod tests {
                 .collect(),
             Err(_) => Aspect::ALL.to_vec(),
         };
-        let formats = style.formats(&formats);
+        let formats = layout.formats(&formats);
         let req = ExportRequest {
             song,
             next,
@@ -1031,11 +957,11 @@ mod tests {
             formats: formats.clone(),
             with_audio: true,
             fps: 30,
-            style,
+            layout,
             motion: std::env::var("ENCORE_TEST_MOTION").as_deref() != Ok("off"),
             artist_bg: match std::env::var("ENCORE_TEST_ARTIST_BG").as_deref() {
                 Ok(v) => v != "off",
-                Err(_) => style == Style::EncoreClassic,
+                Err(_) => layout.artist_bg,
             },
             tint: std::env::var("ENCORE_TEST_TINT").as_deref() != Ok("off"),
             skip_buttons: std::env::var("ENCORE_TEST_SKIP_BUTTONS").as_deref() != Ok("off"),
@@ -1232,7 +1158,7 @@ mod tests {
             formats: vec![Aspect::Square, Aspect::Square],
             with_audio: true,
             fps: 30,
-            style: Style::Classic,
+            layout: Layout::from_id("classic").expect("classic"),
             motion: true,
             artist_bg: false,
             tint: true,

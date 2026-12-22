@@ -465,10 +465,14 @@ mod tests {
     fn layout_snapshot() {
         use crate::config::LyricsFlow;
         use crate::export::render::Renderer;
+        use crate::layout::Layout;
         use crate::player::{Origin, PlayState, SongInfo};
         use crate::ui::fonts::{load_up_next, resolve, FontSpec, TextLook};
 
         let env = |name: &str| std::env::var(format!("ENCORE_LAYOUT_SNAPSHOT_{name}")).ok();
+        let layout = env("STYLE")
+            .and_then(|id| Layout::from_id(&id))
+            .unwrap_or_default();
         let size = |name: &str| env(name).map_or(1.0, |v| v.parse().expect("multiplier"));
         let out = std::env::var_os("ENCORE_LAYOUT_SNAPSHOT")
             .map_or_else(|| std::env::temp_dir().join("layout.png"), Into::into);
@@ -561,11 +565,7 @@ mod tests {
                         sizes: look.sizes,
                         up_next_size: look.up_next_size,
                     };
-                    match env("STYLE").as_deref() {
-                        Some("classic") => classic::draw(ui, &view),
-                        Some("vibrant") => vibrant::draw(ui, &view),
-                        _ => encore_classic::draw(ui, &view),
-                    };
+                    (layout.draw)(ui, &view);
                 })
                 .expect("frame");
             pixels = px.to_vec();

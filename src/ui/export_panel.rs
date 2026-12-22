@@ -15,8 +15,9 @@ use super::fonts::TextLook;
 use super::panel_theme::PanelTheme;
 use super::{font_bold, font_light, with_alpha};
 use crate::art;
-use crate::config::{Layout, LyricsAlign, LyricsFlow};
-use crate::export::{Aspect, ExportRequest, Quality, Style};
+use crate::config::{LyricsAlign, LyricsFlow};
+use crate::export::{Aspect, ExportRequest, Quality};
+use crate::layout::{Layout, LayoutSpec};
 use crate::player::SongInfo;
 
 /// Longest clip that can be exported.
@@ -261,7 +262,7 @@ pub enum PanelResult {
 
 /// The display's live settings, which the panel starts from.
 pub struct LiveLook {
-    pub style: Style,
+    pub layout: Layout,
     pub motion: bool,
     /// The artist background setting of each layout.
     pub artist_bg: HashMap<Layout, bool>,
@@ -282,6 +283,12 @@ struct Drag {
     pointer: f64,
 }
 
+/// Hint on an option only the layouts with a capability have, e.g. "Encore Classic style only".
+fn styles_only(has: fn(&LayoutSpec) -> bool) -> String {
+    let names: Vec<_> = Layout::all().filter(|l| has(l)).map(|l| l.name).collect();
+    format!("{} style only", names.join(", "))
+}
+
 pub struct ExportPanel {
     song: SongInfo,
     next: Option<SongInfo>,
@@ -294,9 +301,9 @@ pub struct ExportPanel {
     drag: Option<Drag>,
     with_audio: bool,
     audio_found: bool,
-    style: Style,
+    layout: Layout,
     motion: bool,
-    /// The live artist background setting of each layout, picked again with each style.
+    /// The live artist background setting of each layout, applied when a style is picked.
     artist_bg_live: HashMap<Layout, bool>,
     artist_bg: bool,
     has_artist_image: bool,
@@ -313,7 +320,7 @@ pub struct ExportPanel {
 impl ExportPanel {
     /// Opens on the marked range if there is one, else on the active lyric line, else on a
     /// stretch starting at `elapsed`, with the look of `live` and the artist background as it
-    /// is for the style's layout.
+    /// is for that layout.
     pub fn new(
         song: SongInfo,
         next: Option<SongInfo>,
@@ -325,11 +332,7 @@ impl ExportPanel {
     ) -> Self {
         let mut panel = Self {
             has_artist_image: art::has_artist_image(&song.artist),
-            artist_bg: live
-                .artist_bg
-                .get(&live.style.layout())
-                .copied()
-                .unwrap_or(false),
+            artist_bg: live.artist_bg.get(&live.layout).copied().unwrap_or(false),
             artist_bg_live: live.artist_bg,
             song,
             next,
@@ -341,7 +344,7 @@ impl ExportPanel {
             drag: None,
             with_audio: true,
             audio_found,
-            style: live.style,
+            layout: live.layout,
             motion: live.motion,
             tint: live.tint,
             skip_buttons: live.skip_buttons,
@@ -430,10 +433,10 @@ impl ExportPanel {
             lyrics: self.lyrics.clone(),
             start: self.start,
             end: self.end,
-            formats: self.style.formats(formats),
+            formats: self.layout.formats(formats),
             with_audio: self.with_audio,
             fps: EXPORT_FPS,
-            style: self.style,
+            layout: self.layout,
             motion: self.motion,
             artist_bg: self.artist_bg && self.has_artist_image,
             tint: self.tint,
@@ -449,7 +452,7 @@ impl ExportPanel {
     fn estimate_bytes(&self, formats: &[Aspect], quality: Quality) -> u64 {
         let secs = self.end.saturating_sub(self.start).as_secs_f64();
         let audio = self.with_audio && self.audio_found;
-        self.style
+        self.layout
             .formats(formats)
             .iter()
             .map(|a| quality.estimate_bytes(a.size(), secs, audio))
@@ -572,7 +575,7 @@ impl ExportPanel {
         let mut result = PanelResult::Open;
         self.look_card(ui, formats);
         ui.add_space(CARD_GAP);
-        let verdict = Verdict::of(self.start, self.end, self.style.formats(formats).len());
+        let verdict = Verdict::of(self.start, self.end, self.layout.formats(formats).len());
         let output_bottom = bottom.map(|b| b - PILL_HEIGHT - CARD_GAP);
         self.output_card(ui, formats, quality, verdict, output_bottom);
         ui.add_space(CARD_GAP);
@@ -604,25 +607,21 @@ impl ExportPanel {
             section_heading(ui, &t, "LOOK");
             ui.horizontal(|ui| {
                 row_label(ui, &t, "Style");
-                for style in Style::ALL {
-                    if chip(ui, &t, style.display_name(), self.style == style, true).clicked() {
-                        self.style = style;
-                        self.artist_bg = self
-                            .artist_bg_live
-                            .get(&style.layout())
-                            .copied()
-                            .unwrap_or(false);
+                for layout in Layout::all() {
+                    if chip(ui, &t, layout.name, self.layout == layout, true).clicked() {
+                        self.layout = layout;
+                        self.artist_bg = self.artist_bg_live.get(&layout).copied().unwrap_or(false);
                     }
                 }
             });
             ui.horizontal(|ui| {
                 row_label(ui, &t, "Size");
                 for aspect in Aspect::ALL {
-                    let enabled = self.style.supports(aspect);
-                    let on = if self.style == Style::EncoreClassic {
+                    let enabled = self.layout.supports(aspect);
+                    let on = if self.layout.sole_aspect().is_some() {
                         enabled
                     } else {
-                        formats.contains(&aspect)
+                        enabled && formats.contains(&aspect)
                     };
                     if chip(ui, &t, aspect.display_name(), on, enabled).clicked() {
                         if on {
@@ -635,14 +634,14 @@ impl ExportPanel {
             });
             ui.horizontal(|ui| {
                 row_label(ui, &t, "Lyrics");
-                let enabled = self.style == Style::EncoreClassic;
+                let enabled = self.layout.aligns_lyrics;
                 for align in LyricsAlign::ALL {
                     let on = self.lyrics_align == align;
                     let chip = chip(ui, &t, align.display_name(), on, enabled);
                     let chip = if enabled {
                         chip
                     } else {
-                        chip.on_hover_text("Encore Classic style only")
+                        chip.on_hover_text(styles_only(|l| l.aligns_lyrics))
                     };
                     if chip.clicked() {
                         self.lyrics_align = align;
@@ -651,14 +650,14 @@ impl ExportPanel {
             });
             ui.horizontal(|ui| {
                 row_label(ui, &t, "Flow");
-                let enabled = self.style == Style::EncoreClassic;
+                let enabled = self.layout.flows_lyrics;
                 for flow in LyricsFlow::ALL {
                     let on = self.lyrics_flow == flow;
                     let chip = chip(ui, &t, flow.display_name(), on, enabled);
                     let chip = if enabled {
                         chip
                     } else {
-                        chip.on_hover_text("Encore Classic style only")
+                        chip.on_hover_text(styles_only(|l| l.flows_lyrics))
                     };
                     if chip.clicked() {
                         self.lyrics_flow = flow;
@@ -724,21 +723,25 @@ impl ExportPanel {
                 }
             });
             let mut notes = Vec::new();
-            if self.style == Style::EncoreClassic {
-                notes.push("Encore Classic style is 16:9 only.");
+            if let Some(aspect) = self.layout.sole_aspect() {
+                notes.push(format!(
+                    "{} style is {} only.",
+                    self.layout.name,
+                    aspect.display_name(),
+                ));
             }
             if !self.has_artist_image {
-                notes.push("No artist image for this artist.");
+                notes.push("No artist image for this artist.".to_owned());
             }
             if self.with_audio && !self.audio_found {
-                notes.push("No audio file found — the clip will be silent.");
+                notes.push("No audio file found — the clip will be silent.".to_owned());
             }
             if !notes.is_empty() || verdict.message().is_some() {
                 ui.add_space(-2.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
             }
             for note in notes {
-                ui.label(muted(&t, note, 13.0));
+                ui.label(muted(&t, &note, 13.0));
             }
             if let Some(msg) = verdict.message() {
                 ui.label(
@@ -1545,7 +1548,7 @@ mod snapshot {
 
     /// Renders the panel and toasts over the Classic layout to the PNG named by
     /// `ENCORE_EXPORT_PANEL_SNAPSHOT`, or `export-panel.png` in the temp folder.
-    /// `ENCORE_EXPORT_PANEL_STYLE=encore-classic` picks the Encore Classic style instead of Vibrant, and
+    /// `ENCORE_EXPORT_PANEL_STYLE=<layout id>` picks a style other than Vibrant, and
     /// `ENCORE_EXPORT_PANEL_LYRICS=none` shows a song without lyrics.
     /// `ENCORE_EXPORT_PANEL_SONG=<file>` loads the art of that MPD file, which the layout and
     /// the panel take their colours from; `ENCORE_EXPORT_PANEL_TINT=off` turns album colours
@@ -1589,10 +1592,11 @@ mod snapshot {
             Marks::default(),
             false,
             LiveLook {
-                style: match std::env::var("ENCORE_EXPORT_PANEL_STYLE").as_deref() {
-                    Ok("encore-classic") => Style::EncoreClassic,
-                    _ => Style::Vibrant,
-                },
+                layout: std::env::var("ENCORE_EXPORT_PANEL_STYLE")
+                    .ok()
+                    .and_then(|id| Layout::from_id(&id))
+                    .or_else(|| Layout::from_id("vibrant"))
+                    .expect("vibrant"),
                 motion: true,
                 artist_bg: HashMap::new(),
                 tint: true,

@@ -2,6 +2,7 @@ mod app;
 mod art;
 mod config;
 mod export;
+mod layout;
 mod player;
 mod ui;
 

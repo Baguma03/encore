@@ -2,13 +2,13 @@
 
 use egui::ColorImage;
 
-use super::Style;
 use super::{ExportRequest, FrameInputs};
 use crate::art::{self, ArtImages, ArtTextures, Thumb};
 use crate::config::{Config, LyricsAlign, LyricsFlow};
+use crate::layout::Layout;
 use crate::player::{PlayState, PlayerState, SongInfo};
 use crate::ui::fonts::TextLook;
-use crate::ui::{classic, encore_classic, vibrant, ArtView, View};
+use crate::ui::{ArtView, View};
 
 /// Draws export frames. Lives on the export thread.
 pub trait Scene: Send {
@@ -20,20 +20,20 @@ pub trait Scene: Send {
     fn draw(&mut self, ui: &mut egui::Ui, frame: &FrameInputs<'_>);
 }
 
-/// The scene used by [`super::spawn`]: the layout of the request's style as a
-/// non-interactive capture.
+/// The scene used by [`super::spawn`]: the request's layout as a non-interactive
+/// capture.
 pub fn default_scene(cfg: &Config, req: &ExportRequest) -> Box<dyn Scene> {
     Box::new(LayoutScene::new(cfg.clone(), req))
 }
 
-/// The layout of a [`Style`] with the request's text look, without clock, hover effects or
+/// A [`Layout`] with the request's text look, without clock, hover effects or
 /// interaction. Art is loaded on
 /// the export thread on first use and uploaded into each format's context.
 pub struct LayoutScene {
     cfg: Config,
     song: SongInfo,
     next: Option<SongInfo>,
-    style: Style,
+    layout: Layout,
     motion: bool,
     artist_bg: bool,
     tint: bool,
@@ -48,13 +48,13 @@ pub struct LayoutScene {
 }
 
 impl LayoutScene {
-    /// The scene for the song, style and look of `req`.
+    /// The scene for the song, layout and look of `req`.
     pub fn new(cfg: Config, req: &ExportRequest) -> Self {
         Self {
             cfg,
             song: req.song.clone(),
             next: req.next.clone(),
-            style: req.style,
+            layout: req.layout,
             motion: req.motion,
             artist_bg: req.artist_bg,
             tint: req.tint,
@@ -116,11 +116,7 @@ impl Scene for LayoutScene {
             sizes: self.text.sizes,
             up_next_size: self.text.up_next_size,
         };
-        match self.style {
-            Style::Classic => classic::draw(ui, &view),
-            Style::Vibrant => vibrant::draw(ui, &view),
-            Style::EncoreClassic => encore_classic::draw(ui, &view),
-        };
+        (self.layout.draw)(ui, &view);
     }
 }
 
@@ -164,7 +160,7 @@ mod tests {
             formats: vec![Aspect::Square],
             with_audio: false,
             fps: 30,
-            style: Style::EncoreClassic,
+            layout: Layout::from_id("encore-classic").expect("encore-classic"),
             motion: false,
             artist_bg: false,
             tint: false,

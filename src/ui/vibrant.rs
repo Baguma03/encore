@@ -15,7 +15,20 @@ use super::up_next::{self, UpNext};
 use super::widgets::{ease, lerp};
 use super::{display_bold, display_light, with_alpha, View};
 use crate::art;
+use crate::export::Aspect;
+use crate::layout::LayoutSpec;
 use crate::player::{Command, SongInfo};
+
+pub static LAYOUT: LayoutSpec = LayoutSpec {
+    id: "vibrant",
+    name: "Vibrant",
+    draw,
+    aspects: &Aspect::ALL,
+    artist_bg: false,
+    aligns_lyrics: false,
+    flows_lyrics: false,
+    animated_backdrop: true,
+};
 
 /// Corner radius of the art as a fraction of its side.
 /// Opacity of the dark halo behind text over the artist image.

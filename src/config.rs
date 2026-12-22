@@ -5,39 +5,13 @@ use std::path::{Path, PathBuf};
 
 use log::warn;
 
+use crate::layout::Layout;
 use file::FileSettings;
 
 const DEFAULT_HOST: &str = "localhost";
 const DEFAULT_PORT: u16 = 6600;
 /// Largest multiplier a text size setting takes.
 const MAX_TEXT_SIZE: f32 = 4.0;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Layout {
-    EncoreClassic,
-    Classic,
-    Vibrant,
-}
-
-impl Layout {
-    /// The layout after this one in the cycle Encore Classic → Classic → Vibrant.
-    pub fn next(self) -> Self {
-        match self {
-            Layout::EncoreClassic => Layout::Classic,
-            Layout::Classic => Layout::Vibrant,
-            Layout::Vibrant => Layout::EncoreClassic,
-        }
-    }
-
-    /// The layout before this one in the cycle, the reverse of [`Layout::next`].
-    pub fn prev(self) -> Self {
-        match self {
-            Layout::EncoreClassic => Layout::Vibrant,
-            Layout::Classic => Layout::EncoreClassic,
-            Layout::Vibrant => Layout::Classic,
-        }
-    }
-}
 
 /// Horizontal alignment of the Encore Classic layout's lyrics.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -132,9 +106,9 @@ pub enum Source {
 
 impl Config {
     /// Whether `layout` starts with the artist image as its background:
-    /// `ENCORE_ARTIST_BG` or `artist_bg` when set, else only for the Encore Classic layout.
+    /// `ENCORE_ARTIST_BG` or `artist_bg` when set, else the layout's own default.
     pub fn artist_bg(&self, layout: Layout) -> bool {
-        self.artist_bg.unwrap_or(layout == Layout::EncoreClassic)
+        self.artist_bg.unwrap_or(layout.artist_bg)
     }
 }
 
@@ -308,14 +282,18 @@ impl Config {
             }
         };
 
-        let layout = match get("ENCORE_LAYOUT").map(|v| v.to_lowercase()).as_deref() {
-            Some("encore-classic") | None => Layout::EncoreClassic,
-            Some("classic") => Layout::Classic,
-            Some("vibrant") => Layout::Vibrant,
-            Some(other) => {
-                warn!("unknown ENCORE_LAYOUT {other:?}, using encore-classic");
-                Layout::EncoreClassic
-            }
+        let layout = match get("ENCORE_LAYOUT").map(|v| v.to_lowercase()) {
+            Some(id) => Layout::from_id(&id).unwrap_or_else(|| {
+                let default = Layout::default();
+                let ids: Vec<_> = Layout::all().map(|l| l.id).collect();
+                warn!(
+                    "unknown ENCORE_LAYOUT {id:?}, using {}; the layouts are {}",
+                    default.id,
+                    ids.join(", "),
+                );
+                default
+            }),
+            None => Layout::default(),
         };
 
         let lyrics_align = match get("ENCORE_LYRICS_ALIGN")
@@ -591,6 +569,10 @@ fn is_off(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named(id: &str) -> Layout {
+        Layout::from_id(id).expect(id)
+    }
     use std::collections::HashMap;
 
     fn parse(vars: &[(&str, &str)]) -> Config {
@@ -611,7 +593,7 @@ mod tests {
         assert_eq!(cfg.mpris_player, None);
         assert_eq!(cfg.music_dir, None);
         assert_eq!(cfg.export_dir, PathBuf::from("./encore"));
-        assert_eq!(cfg.layout, Layout::EncoreClassic);
+        assert_eq!(cfg.layout, named("encore-classic"));
         assert!(cfg.lyrics_enabled);
         assert!(cfg.lyrics_online);
         assert!(cfg.artists_online);
@@ -866,7 +848,7 @@ mod tests {
         let load = |vars| Config::from_sources(env(vars), &file_values, |_| None, None);
 
         let cfg = load(&[]);
-        assert_eq!(cfg.layout, Layout::Vibrant);
+        assert_eq!(cfg.layout, named("vibrant"));
         assert!(!cfg.tint);
         assert!(!cfg.clock);
         assert_eq!(cfg.mpd_host, "file.lan");
@@ -878,7 +860,7 @@ mod tests {
             ("ENCORE_TINT", "on"),
             ("MPD_PORT", "6700"),
         ]);
-        assert_eq!(cfg.layout, Layout::EncoreClassic);
+        assert_eq!(cfg.layout, named("encore-classic"));
         assert!(cfg.tint);
         assert!(!cfg.clock);
         assert_eq!(cfg.mpd_host, "file.lan");
@@ -886,13 +868,13 @@ mod tests {
 
         // A legacy variable still beats the file, and an empty variable does not.
         let cfg = load(&[("MPD_DISPLAY_LAYOUT", "classic"), ("ENCORE_TINT", " ")]);
-        assert_eq!(cfg.layout, Layout::Classic);
+        assert_eq!(cfg.layout, named("classic"));
         assert!(!cfg.tint);
     }
 
     #[test]
     fn starter_config_gives_the_defaults() {
-        let file_values = file::parse(file::STARTER);
+        let file_values = file::parse(&file::starter());
         let from_file = Config::from_sources(|_| None, &file_values, |_| None, None);
         let defaults = parse(&[]);
         assert_eq!(format!("{from_file:?}"), format!("{defaults:?}"));
@@ -983,7 +965,7 @@ mod tests {
             ("ENCORE_LYRICS_ONLINE", "0"),
             ("MPD_MUSIC_DIR", "/srv/music"),
         ]);
-        assert_eq!(cfg.layout, Layout::EncoreClassic);
+        assert_eq!(cfg.layout, named("encore-classic"));
         assert!(!cfg.lyrics_enabled);
         assert!(!cfg.lyrics_online);
         assert_eq!(cfg.music_dir, Some(PathBuf::from("/srv/music")));
@@ -992,7 +974,7 @@ mod tests {
             ("ENCORE_LAYOUT", "bogus"),
             ("ENCORE_LYRICS_ONLINE", "false"),
         ]);
-        assert_eq!(cfg.layout, Layout::EncoreClassic);
+        assert_eq!(cfg.layout, named("encore-classic"));
         assert!(cfg.lyrics_enabled);
         assert!(!cfg.lyrics_online);
     }
@@ -1016,50 +998,45 @@ mod tests {
     fn artist_background_defaults_and_override() {
         let cfg = parse(&[]);
         assert_eq!(cfg.artist_bg, None);
-        assert!(cfg.artist_bg(Layout::EncoreClassic));
-        assert!(!cfg.artist_bg(Layout::Classic));
-        assert!(!cfg.artist_bg(Layout::Vibrant));
+        assert!(cfg.artist_bg(named("encore-classic")));
+        assert!(!cfg.artist_bg(named("classic")));
+        assert!(!cfg.artist_bg(named("vibrant")));
 
         let on = parse(&[("ENCORE_ARTIST_BG", "on")]);
-        assert!([Layout::EncoreClassic, Layout::Classic, Layout::Vibrant]
-            .iter()
-            .all(|&l| on.artist_bg(l)));
+        assert!(Layout::all().all(|l| on.artist_bg(l)));
         let off = parse(&[("ENCORE_ARTIST_BG", "OFF")]);
-        assert!([Layout::EncoreClassic, Layout::Classic, Layout::Vibrant]
-            .iter()
-            .all(|&l| !off.artist_bg(l)));
-    }
-
-    #[test]
-    fn layout_cycle() {
-        assert_eq!(Layout::EncoreClassic.next(), Layout::Classic);
-        assert_eq!(Layout::Classic.next(), Layout::Vibrant);
-        assert_eq!(Layout::Vibrant.next(), Layout::EncoreClassic);
-        for layout in [Layout::EncoreClassic, Layout::Classic, Layout::Vibrant] {
-            assert_eq!(layout.next().prev(), layout);
-        }
+        assert!(Layout::all().all(|l| !off.artist_bg(l)));
     }
 
     #[test]
     fn layout_names() {
-        let layout = |v| parse(&[("ENCORE_LAYOUT", v)]).layout;
-        assert_eq!(layout("classic"), Layout::Classic);
-        assert_eq!(layout("CLASSIC"), Layout::Classic);
-        assert_eq!(layout("encore-classic"), Layout::EncoreClassic);
-        assert_eq!(layout("vibrant"), Layout::Vibrant);
-        assert_eq!(layout("apple"), Layout::EncoreClassic);
-        assert_eq!(layout("spotify"), Layout::EncoreClassic);
+        let layout = |v: &str| parse(&[("ENCORE_LAYOUT", v)]).layout;
+        assert_eq!(layout("classic"), named("classic"));
+        assert_eq!(layout("CLASSIC"), named("classic"));
+        assert_eq!(layout("encore-classic"), named("encore-classic"));
+        assert_eq!(layout("vibrant"), named("vibrant"));
+        assert_eq!(layout("apple"), named("encore-classic"));
+        assert_eq!(layout("spotify"), named("encore-classic"));
+        for l in Layout::all() {
+            assert_eq!(layout(l.id), l);
+            assert_eq!(layout(&format!(" {} ", l.id.to_uppercase())), l);
+            let from_file = file::parse(&format!("layout = {:?}", l.id)).values;
+            assert_eq!(
+                from_file.get("ENCORE_LAYOUT").map(String::as_str),
+                Some(l.id)
+            );
+        }
     }
 
     #[test]
     fn vibrant_layout_from_env() {
         assert_eq!(
             parse(&[("ENCORE_LAYOUT", "vibrant")]).layout,
-            Layout::Vibrant
+            named("vibrant")
         );
         assert_eq!(
             parse(&[("ENCORE_LAYOUT", " Vibrant ")]).layout,
-            Layout::Vibrant
+            named("vibrant")
         );
     }
 
@@ -1154,7 +1131,7 @@ mod tests {
             ("ENCORE_LAYOUT", "encore-classic"),
             ("MPD_DISPLAY_LAYOUT", "vibrant"),
         ]);
-        assert_eq!(cfg.layout, Layout::EncoreClassic);
+        assert_eq!(cfg.layout, named("encore-classic"));
     }
 
     #[test]
@@ -1163,7 +1140,7 @@ mod tests {
             ("MPD_DISPLAY_LAYOUT", "vibrant"),
             ("MPD_DISPLAY_TINT", "off"),
         ]);
-        assert_eq!(cfg.layout, Layout::Vibrant);
+        assert_eq!(cfg.layout, named("vibrant"));
         assert!(!cfg.tint);
         let cfg = parse(&[("MPD_DISPLAY_EXPORT_DIR", "/legacy")]);
         assert_eq!(cfg.export_dir, PathBuf::from("/legacy"));

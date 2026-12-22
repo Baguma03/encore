@@ -10,9 +10,20 @@ use log::{info, warn};
 use toml::{Table, Value};
 
 use super::{text_size, FontEntry, TextSizes};
+use crate::layout::Layout;
 
 /// Commented-out starter file written when none exists; every key shows its default.
-pub const STARTER: &str = r#"# Encore configuration.
+pub fn starter() -> String {
+    let ids: Vec<_> = Layout::all().map(|l| format!("{:?}", l.id)).collect();
+    let layouts = match ids.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => ids.concat(),
+    };
+    STARTER.replace("{layouts}", &layouts)
+}
+
+/// Text of [`starter`], with `{layouts}` standing for the layouts' ids.
+const STARTER: &str = r#"# Encore configuration.
 #
 # Every setting is optional: remove the leading `#` to change one. Settings left commented out
 # use the default shown. An ENCORE_* or MPD_* environment variable overrides the matching
@@ -27,7 +38,7 @@ pub const STARTER: &str = r#"# Encore configuration.
 # "firefox". Left unset, the playing player is followed.
 # mpris_player = "spotify"
 
-# Starting layout: "encore-classic", "classic" or "vibrant".
+# Starting layout: {layouts}.
 # layout = "encore-classic"
 
 # Lyrics on or off.
@@ -111,7 +122,7 @@ pub fn path(xdg_config: Option<PathBuf>, home: Option<&Path>) -> Option<PathBuf>
     Some(base.join("encore").join("config.toml"))
 }
 
-/// Writes [`STARTER`] to `path` when nothing is there. Never replaces an existing file; a
+/// Writes [`starter`] to `path` when nothing is there. Never replaces an existing file; a
 /// failure is only logged.
 pub fn write_starter_if_missing(path: &Path) {
     if path.exists() {
@@ -126,7 +137,7 @@ pub fn write_starter_if_missing(path: &Path) {
                 .create_new(true)
                 .open(path)
         })
-        .and_then(|mut file| std::io::Write::write_all(&mut file, STARTER.as_bytes()));
+        .and_then(|mut file| std::io::Write::write_all(&mut file, starter().as_bytes()));
     match result {
         Ok(()) => info!("wrote a starter config to {}", path.display()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -142,6 +153,8 @@ enum Kind {
     Bool,
     /// One of these strings, compared case-insensitively.
     Choice(&'static [&'static str]),
+    /// The id of a layout, compared case-insensitively.
+    Layout,
     Text,
     Port,
     /// A text size multiplier, written as a float or an integer.
@@ -158,11 +171,7 @@ const TOP_KEYS: &[(&str, &str, Kind)] = &[
         Kind::Choice(&["auto", "mpd", "mpris"]),
     ),
     ("mpris_player", "ENCORE_MPRIS_PLAYER", Kind::Text),
-    (
-        "layout",
-        "ENCORE_LAYOUT",
-        Kind::Choice(&["encore-classic", "classic", "vibrant"]),
-    ),
+    ("layout", "ENCORE_LAYOUT", Kind::Layout),
     ("lyrics", "ENCORE_LYRICS", Kind::Bool),
     ("lyrics_online", "ENCORE_LYRICS_ONLINE", Kind::Bool),
     ("artists_online", "ENCORE_ARTISTS_ONLINE", Kind::Bool),
@@ -324,6 +333,9 @@ fn convert(value: &Value, kind: &Kind) -> Option<String> {
         (Kind::Choice(choices), Value::String(s)) => {
             let s = s.trim().to_lowercase();
             choices.contains(&s.as_str()).then_some(s)
+        }
+        (Kind::Layout, Value::String(s)) => {
+            Layout::from_id(&s.trim().to_lowercase()).map(|l| l.id.to_owned())
         }
         (Kind::Text, Value::String(s)) => Some(s.trim().to_owned()).filter(|s| !s.is_empty()),
         (Kind::Port, Value::Integer(n)) => u16::try_from(*n)
@@ -589,14 +601,18 @@ mod tests {
 
     #[test]
     fn starter_sets_nothing() {
-        let settings = parse(STARTER);
+        let settings = parse(&starter());
         assert!(settings.values.is_empty());
         assert!(settings.display_fonts.is_empty());
     }
 
     #[test]
     fn starter_examples_parse() {
-        let uncommented = STARTER
+        let text = starter();
+        let layouts = text.lines().find(|l| l.starts_with("# Starting layout: "));
+        let layouts = layouts.expect("the layout comment");
+        assert!(Layout::all().all(|l| layouts.contains(&format!("{:?}", l.id))));
+        let uncommented = text
             .lines()
             .filter_map(|l| l.strip_prefix("# "))
             .skip_while(|l| *l != "display_fonts = [")
@@ -628,7 +644,7 @@ mod tests {
         let file = dir.join("encore").join("config.toml");
         let _ = std::fs::remove_dir_all(&dir);
         write_starter_if_missing(&file);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), STARTER);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), starter());
         std::fs::write(&file, "layout = \"vibrant\"\n").unwrap();
         write_starter_if_missing(&file);
         assert_eq!(

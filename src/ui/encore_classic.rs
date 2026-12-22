@@ -23,7 +23,20 @@ use super::widgets::{ease, lerp, paint_smeared_galley, seek_input, smooth_value}
 use super::{cover_rect, display_bold, display_light, fit_text, with_alpha, View, FULL_UV};
 use crate::art::ArtTextures;
 use crate::config::{LyricsAlign, LyricsFlow};
+use crate::export::Aspect;
+use crate::layout::LayoutSpec;
 use crate::player::{Command, PlayState};
+
+pub static LAYOUT: LayoutSpec = LayoutSpec {
+    id: "encore-classic",
+    name: "Encore Classic",
+    draw,
+    aspects: &[Aspect::Landscape],
+    artist_bg: true,
+    aligns_lyrics: true,
+    flows_lyrics: true,
+    animated_backdrop: false,
+};
 
 const BACKGROUND_IMAGE_TINT: Color32 = Color32::from_rgb(75, 75, 75);
 const BACKGROUND: Color32 = Color32::from_rgb(50, 50, 50);
