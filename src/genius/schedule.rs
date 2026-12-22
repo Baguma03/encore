@@ -1,29 +1,22 @@
-//! When a song's page shows which text: annotations while the lines they explain are sung,
-//! and the About text before the first one and in instrumental breaks.
+//! When a song's page shows which text: annotations from when the lines they explain are sung,
+//! and the About text before the first one and once an annotation has been read. Each text
+//! stays for as long as it takes to read.
 
 use std::time::Duration;
 
 use super::{text, Note, Page, Paragraph};
-use crate::lyrics::{align, singers, Lyrics};
+use crate::lyrics::{singers, Lyrics};
 
-/// How long an annotation stays at least.
+/// How long a text stays at least, however short it is.
 const MIN_STAY: Duration = Duration::from_secs(5);
-/// The least time before the first annotation in which the About text is shown.
-const MIN_INTRO: Duration = Duration::from_secs(4);
-/// How long a line counts as being sung when no gap follows it earlier.
-const LINE_LENGTH: Duration = Duration::from_secs(5);
-/// Shortest instrumental break in which the About text goes on.
-const MIN_BREAK: Duration = Duration::from_secs(10);
-/// From the start of a break until the About text appears.
-const BREAK_DELAY: Duration = Duration::from_secs(1);
-/// What must be left of a break when the About text appears.
-const MIN_BREAK_LEFT: Duration = Duration::from_secs(8);
+/// Shortest time for which the About text goes on after an annotation.
+const MIN_RETURN: Duration = Duration::from_secs(8);
 /// A time that never comes: the end when nothing ends an entry, or of a song of unknown
 /// duration.
 const NEVER: Duration = Duration::MAX;
 
 /// Characters read in a second.
-const READING_SPEED: f64 = 18.0;
+const READING_SPEED: u32 = 18;
 
 /// How many characters an entry holds.
 struct Room {
@@ -42,6 +35,11 @@ const ABOUT_ROOM: Room = Room {
     min: 300.0,
     max: 560.0,
     hard: 560,
+};
+/// For the About text after an annotation.
+const RETURN_ROOM: Room = Room {
+    min: 0.0,
+    ..ABOUT_ROOM
 };
 /// Characters of the About text when it is all the page shows.
 const ABOUT_ALONE: usize = 1000;
@@ -73,68 +71,76 @@ fn seconds(time: Duration) -> f64 {
     }
 }
 
-/// The characters that can be read between two times, within what `room` allows.
-fn budget(from: Duration, until: Duration, room: &Room) -> usize {
-    ((seconds(until) - seconds(from)) * READING_SPEED).clamp(room.min, room.max) as usize
+/// How long it takes to read `text`, at least [`MIN_STAY`].
+fn reading_time(text: &[Paragraph]) -> Duration {
+    let sentences = text.iter().flatten();
+    // One more for the space after each sentence but the last.
+    let characters: usize = sentences.map(|s| s.chars().count() + 1).sum();
+    let characters = u32::try_from(characters.saturating_sub(1)).unwrap_or(u32::MAX);
+    (Duration::from_secs(1) * characters / READING_SPEED).max(MIN_STAY)
 }
 
-/// Part of a song without singing.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Break {
+/// The sentences from number `from` on that can be read in `time`, within what `room` allows,
+/// and the number of the sentence to go on with. No time gives the shortest piece there is.
+///
+/// A piece is longer than its budget only when it is a single sentence, which is then in every
+/// piece from there. So with `time` for the shortest piece, any piece can be read in it.
+fn piece(
+    paragraphs: &[Paragraph],
+    from: usize,
+    time: Duration,
+    room: &Room,
+) -> (Vec<Paragraph>, usize) {
+    let budget = time.as_secs_f64() * f64::from(READING_SPEED);
+    let budget = budget.clamp(room.min, room.max) as usize;
+    text::excerpt(paragraphs, from, budget, room.hard)
+}
+
+/// A note at the time of its line.
+#[derive(Clone, Copy, Debug)]
+struct Timed<'a> {
     from: Duration,
-    until: Duration,
+    /// When its shortest text has been read.
+    read: Duration,
+    note: &'a Note,
 }
 
-/// The breaks after sung lines. A break starts at the first gap after the line, or when the
-/// line has had its usual length, and lasts until the next sung line or the end of the song.
-fn breaks(lyrics: &Lyrics, end: Duration) -> Vec<Break> {
-    let Lyrics::Synced(lines) = lyrics else {
-        return Vec::new();
-    };
-    let mut breaks = Vec::new();
-    let mut open: Option<Duration> = None;
-    let mut close = |from: Option<Duration>, until: Duration| {
-        if let Some(from) = from.filter(|&from| until.saturating_sub(from) >= MIN_BREAK) {
-            breaks.push(Break { from, until });
-        }
-    };
-    for line in lines {
-        if align::words(&line.text).is_empty() {
-            open = open.map(|from| from.min(line.time));
-        } else {
-            close(open, line.time.min(end));
-            open = Some(line.time.saturating_add(LINE_LENGTH));
+impl<'a> Timed<'a> {
+    fn new(from: Duration, note: &'a Note) -> Self {
+        let (text, _) = piece(&note.text, 0, Duration::ZERO, &NOTE_ROOM);
+        Self {
+            from,
+            read: from.saturating_add(reading_time(&text)),
+            note,
         }
     }
-    close(open, end);
-    breaks
 }
 
-/// The best of all choices of notes that leave each one [`MIN_STAY`] before the next and
-/// before `end`: the one with the most notes, then the most verified ones, then the most
-/// votes, then the earliest notes. Notes and choice are in the order of their times.
-fn choose<'a>(notes: &[(Duration, &'a Note)], end: Duration) -> Vec<(Duration, &'a Note)> {
+/// The best of all choices of notes in which each one can be read before the next and before
+/// `end`: the one with the most notes, then the most verified ones, then the most votes, then
+/// the earliest notes. Notes and choice are in the order of their times.
+fn choose<'a>(notes: &[Timed<'a>], end: Duration) -> Vec<Timed<'a>> {
     /// A choice among the notes from some note on: its number of notes, of verified ones and
-    /// of votes, and its first note. The rest is the best choice from [`MIN_STAY`] later on.
+    /// of votes, and its first note. The rest is the best choice from when that one is read.
     #[derive(Clone, Copy)]
     struct Choice {
         worth: (usize, usize, i64),
         first: usize,
     }
 
-    let after = |time: Duration| notes.partition_point(|&(t, _)| t < time.saturating_add(MIN_STAY));
+    let after = |timed: &Timed| notes.partition_point(|n| n.from < timed.read);
     // For each note, the best choice among it and the later ones. The extra one is empty.
     let mut best: Vec<Option<Choice>> = vec![None; notes.len() + 1];
-    for (i, &(time, note)) in notes.iter().enumerate().rev() {
+    for (i, timed) in notes.iter().enumerate().rev() {
         best[i] = best[i + 1];
-        if time.saturating_add(MIN_STAY) > end {
+        if timed.read > end {
             continue;
         }
-        let (count, verified, votes) = best[after(time)].map_or((0, 0, 0), |c| c.worth);
+        let (count, verified, votes) = best[after(timed)].map_or((0, 0, 0), |c| c.worth);
         let worth = (
             count + 1,
-            verified + usize::from(note.verified),
-            votes.saturating_add(note.votes.max(0)),
+            verified + usize::from(timed.note.verified),
+            votes.saturating_add(timed.note.votes.max(0)),
         );
         // On a tie the earlier note is taken.
         if best[i].is_none_or(|c| worth >= c.worth) {
@@ -145,45 +151,20 @@ fn choose<'a>(notes: &[(Duration, &'a Note)], end: Duration) -> Vec<(Duration, &
     let mut chosen = Vec::new();
     let mut next = best[0];
     while let Some(choice) = next {
-        let note = notes[choice.first];
-        chosen.push(note);
-        next = best[after(note.0)];
+        let timed = notes[choice.first];
+        chosen.push(timed);
+        next = best[after(&timed)];
     }
     chosen
-}
-
-/// The About text, given out piece by piece.
-struct About<'a> {
-    paragraphs: &'a [Paragraph],
-    /// The sentence to go on with.
-    next: usize,
-}
-
-impl About<'_> {
-    /// The next piece, sized for the time it is on show. None when all of it was given out.
-    fn entry(&mut self, from: Duration, until: Duration) -> Option<Entry> {
-        let (text, next) = text::excerpt(
-            self.paragraphs,
-            self.next,
-            budget(from, until, &ABOUT_ROOM),
-            ABOUT_ROOM.hard,
-        );
-        self.next = next;
-        (!text.is_empty()).then(|| Entry {
-            from: seconds(from),
-            until: seconds(until),
-            kind: Kind::About,
-            text,
-        })
-    }
 }
 
 /// What `page` shows during a song, in order and without overlaps. `duration` is the song's
 /// length in seconds.
 ///
-/// Annotations appear with their lines and stay until the next entry. The About text is on
-/// show until the first of them, and goes on where it stopped in long breaks. Without synced
-/// lyrics it is the only entry.
+/// The About text opens the song, and annotations on lines sung before it can be read are left
+/// out. The others appear with their lines. An annotation stays until the next one, or gives
+/// way to the About text, which goes on where it stopped, when it has been read and there is
+/// time to read more. Without synced lyrics the About text is the only entry.
 pub fn entries(page: &Page, lyrics: Option<&Lyrics>, duration: Option<f64>) -> Vec<Entry> {
     let Some(lyrics) = lyrics.filter(|l| l.is_synced()) else {
         let (text, _) = text::excerpt(&page.about, 0, ABOUT_ALONE, ABOUT_ALONE);
@@ -203,56 +184,60 @@ pub fn entries(page: &Page, lyrics: Option<&Lyrics>, duration: Option<f64>) -> V
         .and_then(|d| Duration::try_from_secs_f64(d).ok())
         .unwrap_or(NEVER);
 
+    let (opening, _) = piece(&page.about, 0, Duration::ZERO, &ABOUT_ROOM);
+    let start = if opening.is_empty() {
+        Duration::ZERO
+    } else {
+        reading_time(&opening)
+    };
     let sung = singers::sung(lyrics);
-    let mut notes: Vec<(Duration, &Note)> = page
+    let mut notes: Vec<Timed> = page
         .notes
         .iter()
-        .filter_map(|note| Some((sung.get(note.line)?.0?, note)))
+        .filter_map(|note| Some(Timed::new(sung.get(note.line)?.0?, note)))
+        .filter(|timed| timed.from >= start)
         .collect();
-    notes.sort_by_key(|&(time, _)| time);
+    notes.sort_by_key(|timed| timed.from);
     let chosen = choose(&notes, end);
-    let breaks = breaks(lyrics, end);
 
-    let mut about = About {
-        paragraphs: &page.about,
-        next: 0,
-    };
     let mut entries = Vec::new();
-    let first = chosen.first().map_or(NEVER, |&(time, _)| time);
-    if first >= MIN_INTRO {
-        entries.extend(about.entry(Duration::ZERO, first));
-    }
-    for (i, &(time, note)) in chosen.iter().enumerate() {
-        let next = chosen.get(i + 1).map_or(NEVER, |&(time, _)| time);
-        // Once the About text is back it stays until the next note, over any later break.
-        let back = breaks
-            .iter()
-            .filter(|b| b.from >= time && b.until <= next)
-            .map(|b| {
-                let from = b
-                    .from
-                    .saturating_add(BREAK_DELAY)
-                    .max(time.saturating_add(MIN_STAY));
-                (from, b.until)
-            })
-            .find(|&(from, until)| until.saturating_sub(from) >= MIN_BREAK_LEFT)
-            .and_then(|(from, _)| Some((from, about.entry(from, next)?)));
-        let until = back.as_ref().map_or(next, |&(from, _)| from);
-        let (text, _) = text::excerpt(
-            &note.text,
-            0,
-            budget(time, until, &NOTE_ROOM),
-            NOTE_ROOM.hard,
-        );
+    let first = chosen.first().map_or(NEVER, |timed| timed.from);
+    // The sentence that the About text goes on with.
+    let (opening, mut sentence) = piece(&page.about, 0, first, &ABOUT_ROOM);
+    if !opening.is_empty() {
         entries.push(Entry {
-            from: seconds(time),
-            until: seconds(until),
+            from: 0.0,
+            until: seconds(first),
+            kind: Kind::About,
+            text: opening,
+        });
+    }
+    for (i, &Timed { from, note, .. }) in chosen.iter().enumerate() {
+        let next = chosen.get(i + 1).map(|timed| timed.from);
+        let limit = next.unwrap_or(end);
+        let next = seconds(next.unwrap_or(NEVER));
+        let (text, _) = piece(&note.text, 0, limit.saturating_sub(from), &NOTE_ROOM);
+        let read = from.saturating_add(reading_time(&text));
+        let left = limit.saturating_sub(read);
+        let (about, after) = piece(&page.about, sentence, left, &RETURN_ROOM);
+        let goes_on = left >= MIN_RETURN && !about.is_empty() && reading_time(&about) <= left;
+        entries.push(Entry {
+            from: seconds(from),
+            until: if goes_on { seconds(read) } else { next },
             kind: Kind::Note {
                 lemma: note.lemma.clone(),
             },
             text,
         });
-        entries.extend(back.map(|(_, entry)| entry));
+        if goes_on {
+            sentence = after;
+            entries.push(Entry {
+                from: seconds(read),
+                until: next,
+                kind: Kind::About,
+                text: about,
+            });
+        }
     }
     entries
 }
@@ -287,16 +272,34 @@ mod tests {
         }
     }
 
+    /// A sentence of `length` characters that starts with its number, without a space.
+    fn sentence(number: usize, length: usize) -> String {
+        format!("{number:03}{}.", "x".repeat(length - 4))
+    }
+
+    /// A paragraph with sentences of these lengths.
+    fn text_of(lengths: &[usize]) -> Vec<Paragraph> {
+        let sentences = lengths.iter().enumerate();
+        vec![sentences.map(|(i, &length)| sentence(i, length)).collect()]
+    }
+
+    /// A note with sentences of these lengths.
+    fn note_of(line: usize, lengths: &[usize]) -> Note {
+        Note {
+            text: text_of(lengths),
+            ..note(line, false, 0)
+        }
+    }
+
     fn plain_notes(lines: std::ops::Range<usize>) -> Vec<Note> {
         lines.map(|line| note(line, false, 0)).collect()
     }
 
     /// A page whose About text has `about` sentences of 100 characters.
     fn page(about: usize, notes: Vec<Note>) -> Page {
-        let sentence = |i: usize| format!("{i:03}{}.", "x".repeat(96));
         Page {
             id: 1,
-            about: (0..about).map(|i| vec![sentence(i)]).collect(),
+            about: (0..about).map(|i| vec![sentence(i, 100)]).collect(),
             notes,
         }
     }
@@ -318,6 +321,11 @@ mod tests {
             .iter()
             .map(|e| e.2.to_owned())
             .collect()
+    }
+
+    /// The characters of a text with a space between its sentences.
+    fn length(text: &[Paragraph]) -> usize {
+        text.concat().join(" ").chars().count()
     }
 
     /// The numbers of the About sentences in an entry.
@@ -414,20 +422,69 @@ mod tests {
     }
 
     #[test]
-    fn about_is_shown_before_the_first_note() {
-        let start = |first| {
-            let lyrics = sung_at(&[first, first + 6.0]);
-            entries(
-                &page(9, plain_notes(0..2)),
-                Some(&lyrics),
-                Some(first + 12.0),
-            )
+    fn a_long_note_needs_more_time() {
+        // Of 270 characters, 60, and 140 in the two sentences that are always shown.
+        for (lengths, just_enough, too_little) in [
+            (&[270, 60][..], 15.0, 14.9),
+            (&[60, 270], 5.0, 4.9),
+            (&[70, 69, 100], 7.8, 7.7),
+        ] {
+            let notes = [note_of(0, lengths), note_of(1, &[60])];
+            let next = |need: f64| chosen(&[1.0, 1.0 + need], notes.to_vec());
+            assert_eq!(next(just_enough), ["0", "1"], "{lengths:?}");
+            assert_eq!(next(too_little), ["0"], "{lengths:?}");
+
+            let page = page(0, notes[..1].to_vec());
+            let end = |need: f64| entries(&page, Some(&sung_at(&[1.0])), Some(1.0 + need)).len();
+            assert_eq!(end(just_enough), 1, "{lengths:?}");
+            assert_eq!(end(too_little), 0, "{lengths:?}");
+        }
+    }
+
+    #[test]
+    fn more_short_notes_beat_a_long_one() {
+        let long = Note {
+            verified: true,
+            votes: 900,
+            ..note_of(0, &[270])
         };
+        let notes = vec![long, note(1, false, 0), note(2, false, 0)];
+        assert_eq!(chosen(&[1.0, 3.0, 8.0], notes.clone()), ["1", "2"]);
+        assert_eq!(chosen(&[1.0, 3.0, 7.0], notes), ["0"]);
+    }
+
+    #[test]
+    fn about_is_read_before_the_first_note() {
+        let show = |about: &[usize], times: &[f64]| {
+            let page = Page {
+                about: text_of(about),
+                ..page(0, plain_notes(0..times.len()))
+            };
+            entries(&page, Some(&sung_at(times)), None)
+        };
+        // 300 characters take 16.67 s.
         assert_eq!(
-            shown(&start(4.0)),
-            [(0.0, 4.0, "About"), (4.0, 10.0, "0"), (10.0, END, "1")]
+            shown(&show(&[99, 99, 100], &[4.0, 16.6, 16.7, 30.0])),
+            [(0.0, 16.7, "About"), (16.7, 30.0, "2"), (30.0, END, "3")]
         );
-        assert_eq!(shown(&start(3.9)), [(3.9, 9.9, "0"), (9.9, END, "1")]);
+        assert_eq!(
+            shown(&show(&[60], &[4.9, 5.0, 10.0])),
+            [(0.0, 5.0, "About"), (5.0, 10.0, "1"), (10.0, END, "2")]
+        );
+        // The first line at the very start.
+        assert_eq!(
+            shown(&show(&[60], &[0.0, 7.0])),
+            [(0.0, 7.0, "About"), (7.0, END, "1")]
+        );
+        assert_eq!(
+            shown(&show(&[], &[0.0, 7.0])),
+            [(0.0, 7.0, "0"), (7.0, END, "1")]
+        );
+        // All notes come too early.
+        assert_eq!(
+            shown(&show(&[300], &[4.0, 10.0, 16.0])),
+            [(0.0, END, "About")]
+        );
     }
 
     #[test]
@@ -454,188 +511,133 @@ mod tests {
         }
     }
 
-    /// Notes on the lines at 1 s and `next`, with a gap from 7 s between them.
-    fn around_break(about: usize, next: f64) -> Vec<Entry> {
-        let lyrics = song(&[(1.0, "la"), (4.0, "la"), (7.0, ""), (next, "la")]);
-        let notes = vec![note(0, false, 0), note(2, false, 0)];
-        entries(&page(about, notes), Some(&lyrics), Some(next + 6.0))
+    /// The entries before `next` for a page with a note at 12 s and one at `next`. Two of the
+    /// `about` sentences are in the opening.
+    fn after_note(about: usize, next: f64) -> Vec<Entry> {
+        let lyrics = sung_at(&[12.0, next]);
+        let mut entries = entries(&page(about, plain_notes(0..2)), Some(&lyrics), None);
+        entries.retain(|e| e.from < next);
+        entries
     }
 
     #[test]
-    fn about_goes_on_in_a_break_of_ten_seconds() {
-        assert_eq!(
-            shown(&around_break(9, 17.0)),
-            [(1.0, 8.0, "0"), (8.0, 17.0, "About"), (17.0, END, "2")]
-        );
-        assert_eq!(
-            shown(&around_break(9, 16.9)),
-            [(1.0, 16.9, "0"), (16.9, END, "2")]
-        );
-        assert_eq!(
-            shown(&around_break(0, 17.0)),
-            [(1.0, 17.0, "0"), (17.0, END, "2")]
-        );
-    }
-
-    #[test]
-    fn a_break_right_after_a_note_waits_for_it() {
-        let show = |next| {
-            let lyrics = song(&[(1.0, "la"), (2.0, ""), (next, "la")]);
-            entries(&page(9, plain_notes(0..2)), Some(&lyrics), Some(next + 6.0))
-        };
-        assert_eq!(
-            shown(&show(14.0)),
-            [(1.0, 6.0, "0"), (6.0, 14.0, "About"), (14.0, END, "1")]
-        );
-        // Less than 8 s would be left of the break.
-        assert_eq!(shown(&show(13.9)), [(1.0, 13.9, "0"), (13.9, END, "1")]);
-    }
-
-    #[test]
-    fn a_break_at_the_end() {
-        let lyrics = song(&[(1.0, "la"), (9.0, "la"), (12.0, "")]);
-        let show = |duration| entries(&page(9, plain_notes(0..1)), Some(&lyrics), duration);
-        let with_about = [(1.0, 13.0, "0"), (13.0, END, "About")];
-        assert_eq!(shown(&show(None)), with_about);
-        assert_eq!(shown(&show(Some(22.0))), with_about);
-        assert_eq!(shown(&show(Some(21.9))), [(1.0, END, "0")]);
-        assert_eq!(shown(&show(Some(8.0))), [(1.0, END, "0")]);
-
-        // Lyrics that go on after the end of the song.
-        let lyrics = song(&[(1.0, "la"), (4.0, ""), (30.0, "la")]);
-        let show = |duration| entries(&page(9, plain_notes(0..1)), Some(&lyrics), duration);
-        assert_eq!(
-            shown(&show(Some(14.0))),
-            [(1.0, 6.0, "0"), (6.0, END, "About")]
-        );
-        assert_eq!(shown(&show(Some(13.9))), [(1.0, END, "0")]);
-    }
-
-    #[test]
-    fn a_break_without_a_gap_starts_after_the_line() {
-        let show = |next| {
-            let lyrics = sung_at(&[1.0, 4.0, next]);
-            let notes = vec![note(0, false, 0), note(2, false, 0)];
-            entries(&page(9, notes), Some(&lyrics), Some(next + 6.0))
-        };
-        assert_eq!(
-            shown(&show(19.0)),
-            [(1.0, 10.0, "0"), (10.0, 19.0, "About"), (19.0, END, "2")]
-        );
-        assert_eq!(shown(&show(18.9)), [(1.0, 18.9, "0"), (18.9, END, "2")]);
-        // A gap that comes later does not delay it.
-        let lyrics = song(&[(1.0, "la"), (9.0, ""), (16.0, "la")]);
-        let late = entries(&page(9, plain_notes(0..2)), Some(&lyrics), Some(22.0));
-        assert_eq!(shown(&late)[1], (7.0, 16.0, "About"));
-    }
-
-    #[test]
-    fn gaps_in_a_row_are_one_break() {
-        let lyrics = song(&[(1.0, "la"), (5.0, ""), (11.0, "♪"), (16.0, "la")]);
-        let lines = breaks(&lyrics, Duration::from_secs(20));
-        let until = Duration::from_secs(16);
-        assert_eq!(
-            lines,
-            [Break {
-                from: Duration::from_secs(5),
-                until
-            }]
-        );
-        let entries = entries(&page(9, plain_notes(0..2)), Some(&lyrics), Some(22.0));
+    fn about_goes_on_when_a_note_has_been_read() {
+        let entries = after_note(9, 42.0);
         assert_eq!(
             shown(&entries),
-            [(1.0, 6.0, "0"), (6.0, 16.0, "About"), (16.0, END, "1")]
+            [
+                (0.0, 12.0, "About"),
+                (12.0, 17.0, "0"),
+                (17.0, 42.0, "About")
+            ]
         );
+        assert_eq!(sentences(&entries[0]), [0, 1]);
+        // 450 characters can be read in 25 s.
+        assert_eq!(sentences(&entries[2]), [2, 3, 4, 5]);
+
+        // 8 s must be left.
+        assert_eq!(
+            shown(&after_note(9, 25.0))[1..],
+            [(12.0, 17.0, "0"), (17.0, 25.0, "About")]
+        );
+        assert_eq!(shown(&after_note(9, 24.9))[1..], [(12.0, 24.9, "0")]);
+        // Nothing is left of the About text.
+        assert_eq!(shown(&after_note(2, 42.0))[1..], [(12.0, 42.0, "0")]);
     }
 
     #[test]
-    fn about_already_on_show_stays() {
-        let lyrics = song(&[
-            (1.0, "la"),
-            (3.0, ""),
-            (30.0, "la"),
-            (33.0, ""),
-            (60.0, "la"),
-        ]);
-        let show = |notes| entries(&page(20, notes), Some(&lyrics), Some(90.0));
-        assert_eq!(shown(&show(vec![])), [(0.0, END, "About")]);
-        // Breaks before the first note.
-        assert_eq!(
-            shown(&show(vec![note(2, false, 0)]))[..2],
-            [(0.0, 60.0, "About"), (60.0, 66.0, "2")]
-        );
-        // Two breaks between two notes.
-        assert_eq!(
-            shown(&show(vec![note(0, false, 0), note(2, false, 0)]))[..3],
-            [(1.0, 6.0, "0"), (6.0, 60.0, "About"), (60.0, 66.0, "2")]
-        );
+    fn about_goes_on_until_the_end() {
+        let lyrics = sung_at(&[12.0]);
+        let show = |about, duration| {
+            let mut entries = entries(&page(about, plain_notes(0..1)), Some(&lyrics), duration);
+            entries.remove(0);
+            entries
+        };
+        let with_about = [(12.0, 17.0, "0"), (17.0, END, "About")];
+        let known = show(9, Some(25.0));
+        assert_eq!(shown(&known), with_about);
+        assert_eq!(sentences(&known[1]), [2]);
+        assert_eq!(shown(&show(9, Some(24.9))), [(12.0, END, "0")]);
+
+        let unknown = show(9, None);
+        assert_eq!(shown(&unknown), with_about);
+        assert_eq!(sentences(&unknown[1]), [2, 3, 4, 5, 6]);
+        assert_eq!(shown(&show(2, None)), [(12.0, END, "0")]);
     }
 
     #[test]
-    fn a_later_break_is_used_when_the_first_is_too_short() {
-        let lyrics = song(&[
-            (1.0, "la"),
-            (1.5, ""),
+    fn a_long_note_is_read_before_about_goes_on() {
+        let page = page(9, vec![note_of(0, &[100, 100, 100, 100])]);
+        let entries = entries(&page, Some(&sung_at(&[12.0])), Some(100.0));
+        // Three sentences of the note fit, 302 characters.
+        assert_eq!(length(&entries[1].text), 302);
+        assert!((entries[1].until - (12.0 + 302.0 / 18.0)).abs() < 1e-6);
+        assert_eq!(entries[2].kind, Kind::About);
+    }
+
+    #[test]
+    fn a_sentence_waits_for_enough_time() {
+        // The second sentence of the About text takes 11.1 s.
+        let page = Page {
+            about: text_of(&[300, 200, 100]),
+            ..page(0, plain_notes(0..3))
+        };
+        let show = |second| entries(&page, Some(&sung_at(&[20.0, second, 80.0])), Some(86.0));
+        let late = show(36.1);
+        assert_eq!(
+            shown(&late),
+            [
+                (0.0, 20.0, "About"),
+                (20.0, 36.1, "0"),
+                (36.1, 41.1, "1"),
+                (41.1, 80.0, "About"),
+                (80.0, END, "2")
+            ]
+        );
+        assert_eq!(sentences(&late[3]), [1, 2]);
+        let early = show(36.2);
+        assert_eq!(
+            shown(&early)[1..3],
+            [(20.0, 25.0, "0"), (25.0, 36.2, "About")]
+        );
+        assert_eq!(sentences(&early[2]), [1]);
+    }
+
+    #[test]
+    fn gaps_in_the_lyrics_do_not_matter() {
+        let with_gaps = song(&[
             (12.0, "la"),
             (13.0, ""),
-            (40.0, "la"),
-        ]);
-        let notes = vec![note(0, false, 0), note(2, false, 0)];
-        let entries = entries(&page(9, notes), Some(&lyrics), Some(46.0));
-        assert_eq!(shown(&entries)[1], (14.0, 40.0, "About"));
-    }
-
-    #[test]
-    fn about_goes_on_where_it_stopped() {
-        let lyrics = song(&[
-            (5.0, "la"),
-            (8.0, ""),
-            (40.0, "la"),
+            (30.0, "♪"),
+            (42.0, "la"),
             (43.0, ""),
-            (80.0, "la"),
         ]);
-        let show = |about| entries(&page(about, plain_notes(0..3)), Some(&lyrics), Some(86.0));
-        let pieces = |entries: &[Entry]| -> Vec<Vec<usize>> {
-            let about = entries.iter().filter(|e| e.kind == Kind::About);
-            about.map(sentences).collect()
-        };
-        // Room for 300 characters, then twice for 540 or more.
-        assert_eq!(
-            pieces(&show(20)),
-            [vec![0, 1], vec![2, 3, 4, 5, 6], vec![7, 8, 9, 10, 11]]
-        );
-        // Used up before the last break, whose note then stays.
-        let short = show(5);
-        assert_eq!(pieces(&short), [vec![0, 1], vec![2, 3, 4]]);
-        assert_eq!(shown(&short)[3..], [(40.0, 80.0, "1"), (80.0, END, "2")]);
+        let show = |lyrics| entries(&page(9, plain_notes(0..2)), Some(lyrics), Some(60.0));
+        assert_eq!(show(&with_gaps), show(&sung_at(&[12.0, 42.0])));
     }
 
     #[test]
     fn texts_are_sized_for_their_time() {
-        let long = |line| Note {
-            text: vec![vec!["x".repeat(9); 50]],
-            ..note(line, false, 0)
-        };
-        let length = |e: &Entry| e.text.concat().join(" ").len();
+        let long = |line| note_of(line, &[9; 50]);
         let show = |seconds: f64| {
             let lyrics = sung_at(&[1.0, 1.0 + seconds]);
             let entries = entries(&page(0, vec![long(0), long(1)]), Some(&lyrics), None);
-            length(&entries[0])
+            length(&entries[0].text)
         };
         // Sentences of 9 characters and a space fill a multiple of 10, less one.
-        assert_eq!(show(5.0), 139);
+        assert_eq!(show(7.8), 139);
         assert_eq!(show(10.0), 179);
         assert_eq!(show(15.0), 269);
         assert_eq!(show(20.0), 319);
 
         let about = |seconds: f64| {
             let page = Page {
-                about: vec![vec!["x".repeat(9); 150]],
+                about: text_of(&[9; 150]),
                 ..page(0, plain_notes(0..1))
             };
-            length(&entries(&page, Some(&sung_at(&[seconds])), None)[0])
+            length(&entries(&page, Some(&sung_at(&[seconds])), None)[0].text)
         };
-        assert_eq!(about(5.0), 299);
+        assert_eq!(about(16.7), 299);
         assert_eq!(about(25.0), 449);
         assert_eq!(about(60.0), 559);
     }
@@ -647,8 +649,8 @@ mod tests {
             let mut page = page(0, plain_notes(0..1));
             page.about = words(count);
             page.notes[0].text = words(count);
-            let entries = entries(&page, Some(&sung_at(&[5.0])), None);
-            let length = |e: &Entry| e.text.concat().concat().chars().count();
+            let entries = entries(&page, Some(&sung_at(&[40.0])), None);
+            let length = |e: &Entry| length(&e.text);
             (length(&entries[0]), length(&entries[1]))
         };
         // 84 words have 419 characters, 112 have 559.
@@ -669,35 +671,55 @@ mod tests {
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             (z ^ (z >> 31)) % limit
         }
+
+        /// Lengths of `count` sentences, some of them of up to `longest` characters.
+        fn lengths(&mut self, count: u64, longest: u64) -> Vec<usize> {
+            let mut length = || {
+                let limit = [150, 150, 150, 150, longest][self.below(5) as usize];
+                10 + self.below(limit - 9) as usize
+            };
+            (0..count).map(|_| length()).collect()
+        }
+    }
+
+    /// The seconds it takes to read `text`.
+    fn time_to_read(text: &[Paragraph]) -> f64 {
+        (length(text) as f64 / 18.0).max(5.0)
     }
 
     /// The worth of the best choice of notes, found by trying all of them.
-    fn best_worth(notes: &[(Duration, &Note)], end: Duration) -> (usize, usize, i64) {
+    fn best_worth(notes: &[Timed], end: f64) -> (usize, usize, i64) {
+        let from = |timed: &Timed| timed.from.as_secs_f64();
+        let read = |timed: &Timed| {
+            let (shortest, _) = text::excerpt(&timed.note.text, 0, 140, 420);
+            from(timed) + time_to_read(&shortest) - 1e-7
+        };
         let worth = |choice: u32| {
             let picked: Vec<_> = (0..notes.len())
                 .filter(|i| choice & (1 << i) != 0)
                 .map(|i| notes[i])
                 .collect();
-            let fits = picked.windows(2).all(|w| w[0].0 + MIN_STAY <= w[1].0)
-                && picked.last().is_none_or(|n| n.0 + MIN_STAY <= end);
+            let fits = picked.windows(2).all(|w| read(&w[0]) <= from(&w[1]))
+                && picked.last().is_none_or(|n| read(n) <= end);
             fits.then(|| worth_of(&picked))
         };
         (0..1 << notes.len()).filter_map(worth).max().unwrap()
     }
 
-    fn worth_of(notes: &[(Duration, &Note)]) -> (usize, usize, i64) {
+    fn worth_of(notes: &[Timed]) -> (usize, usize, i64) {
         (
             notes.len(),
-            notes.iter().filter(|n| n.1.verified).count(),
-            notes.iter().map(|n| n.1.votes.max(0)).sum(),
+            notes.iter().filter(|n| n.note.verified).count(),
+            notes.iter().map(|n| n.note.votes.max(0)).sum(),
         )
     }
 
     #[test]
     fn entries_of_generated_songs_are_in_order() {
         let mut random = Random(7);
-        let mut kinds = [0, 0];
-        for round in 0..200 {
+        // Entries with a note, with the opening About text, and with a later piece of it.
+        let mut kinds = [0; 3];
+        for round in 0..400 {
             let mut time = 0;
             let mut lines = Vec::new();
             for _ in 0..random.below(40) {
@@ -713,7 +735,12 @@ mod tests {
             let mut notes: Vec<Note> = (0..random.below(11))
                 .map(|_| {
                     let votes = random.below(30) as i64 - 5;
-                    note(random.below(30) as usize, random.below(4) == 0, votes)
+                    let count = 1 + random.below(4);
+                    let lengths = random.lengths(count, 500);
+                    Note {
+                        text: text_of(&lengths),
+                        ..note(random.below(30) as usize, random.below(4) == 0, votes)
+                    }
                 })
                 .collect();
             notes.sort_by_key(|n| n.line);
@@ -721,22 +748,35 @@ mod tests {
                 0 => None,
                 _ => Some((time + random.below(30_000)) as f64 / 1000.0 + 0.1),
             };
-            let page = page(random.below(25) as usize, notes);
+            let count = random.below(25);
+            let about = random.lengths(count, 700);
+            let page = Page {
+                about: text_of(&about),
+                ..page(0, notes)
+            };
             let entries = entries(&page, Some(&lyrics), duration);
 
             for pair in entries.windows(2) {
-                assert!(pair[0].until <= pair[1].from, "song {round}: {pair:?}");
+                assert_eq!(pair[0].until, pair[1].from, "song {round}: {pair:?}");
             }
             for (i, entry) in entries.iter().enumerate() {
-                assert!(entry.from < entry.until, "song {round}: {entry:?}");
                 assert!(!entry.text.is_empty(), "song {round}: {entry:?}");
                 assert_eq!(entry.until == END, i + 1 == entries.len(), "song {round}");
-                let stay = if entry.kind == Kind::About { 4.0 } else { 5.0 };
+                // The song can end while its opening is being read, but not later texts.
+                let is_opening = i == 0 && entry.kind == Kind::About;
+                let until = match duration {
+                    Some(end) if !is_opening => entry.until.min(end),
+                    _ => entry.until,
+                };
                 assert!(
-                    entry.until - entry.from > stay - 1e-6,
+                    until - entry.from > time_to_read(&entry.text) - 1e-6,
                     "song {round}: {entry:?}"
                 );
-                kinds[usize::from(entry.kind == Kind::About)] += 1;
+                kinds[match entry.kind {
+                    Kind::Note { .. } => 0,
+                    Kind::About if is_opening => 1,
+                    Kind::About => 2,
+                }] += 1;
             }
             // Every piece of the About text goes on from the one before.
             let about = entries.iter().filter(|e| e.kind == Kind::About);
@@ -747,11 +787,15 @@ mod tests {
             let timed: Vec<_> = page
                 .notes
                 .iter()
-                .filter_map(|n| Some((sung.get(n.line)?.0?, n)))
+                .filter_map(|n| Some(Timed::new(sung.get(n.line)?.0?, n)))
                 .collect();
             let end = duration.map_or(NEVER, Duration::from_secs_f64);
             let chosen = choose(&timed, end);
-            assert_eq!(worth_of(&chosen), best_worth(&timed, end), "song {round}");
+            assert_eq!(
+                worth_of(&chosen),
+                best_worth(&timed, seconds(end)),
+                "song {round}"
+            );
         }
         assert!(kinds.iter().all(|&k| k > 100), "{kinds:?}");
     }

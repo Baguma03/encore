@@ -15,10 +15,10 @@ The file is read once, when Encore starts, so adding, changing or removing it ta
 ## Where the notes show
 The notes are on the right half of the window, in the Handwritten layout, in windows wider than 1.2 times their height, while a song is playing or paused. [Exported clips](export.md) do not have them.
 
-- An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next note or the About text takes its place. With an enlarged [Up next card](configuration.md#up-next-card) it can start lower than the line, because the card's place stays free. It is headed by the first line of the words it explains that is, at least by half, in the lyrics line it stands beside, or else by their first line, and credited "Genius".
-- The **About** text, headed "About this song", shows until the first annotation, when that one comes at least 4 seconds into the song, or all through a song without annotations. It can go on, where it stopped, in an instrumental break of 10 seconds or more. Without synced lyrics, or with lyrics hidden (`y`), it is the only note.
+- An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next one, or until it has been read and the About text goes on. With an enlarged [Up next card](configuration.md#up-next-card) it can start lower than the line, because the card's place stays free. It is headed by the first line of the words it explains that is, at least by half, in the lyrics line it stands beside, or else by their first line, and credited "Genius".
+- The **About** text, headed "About this song", opens the song and stays until the first annotation that comes after there was time to read it, or all through a song without annotations. It goes on, where it stopped, when an annotation has been read, if at least 8 seconds are left until the next one or the end of the song and its next sentence can be read in them. Without synced lyrics, or with lyrics hidden (`y`), it is the only note.
 
-A long text is cut after a sentence, or shortened, and set a little smaller if needed. In a window with too little room for it, nothing is shown.
+Every text stays for as long as it takes to read, at 18 characters a second and for 5 seconds at least, unless the song ends before. A text for which there is more time shows more sentences, up to a limit. A long text is cut after a sentence, or shortened, and set a little smaller if needed. In a window with too little room for it, nothing is shown.
 
 ## Which annotations are used
 Only annotations that the artist wrote or confirmed, or that Genius marks as accepted, are used, one for each annotated passage. Web addresses, picture captions and quotations introduced by a colon are left out of the texts.
@@ -26,7 +26,8 @@ Only annotations that the artist wrote or confirmed, or that Genius marks as acc
 Each annotation is placed by finding the words it explains in the song's [synced lyrics](lyrics.md). An annotation can be missing because:
 - The lyrics differ from those on Genius. A passage of five words or fewer has to be there word for word (one slip of spelling is allowed from four words on); a longer one may differ in a quarter of its words.
 - A passage of five words or fewer occurs in lines that read differently, so it is not clear which one is meant.
-- It comes too close to another one. Each gets at least 5 seconds, before the next note and before the end of the song; where they compete, Encore shows as many as fit, preferring the artist's own and then the ones with more votes.
+- Its line is sung while the opening About text is being read, which takes 5 to about 31 seconds.
+- It comes too close to another one or to the end of the song. Each gets the time it takes to read its first sentences, 5 to about 23 seconds, before the next annotation and before the end of the song; where they compete, Encore shows as many as fit, preferring the artist's own and then the ones with more votes.
 
 A passage that is sung more than once, such as a chorus, has its annotation at one of those places only, usually the first.
 
