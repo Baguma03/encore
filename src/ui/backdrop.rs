@@ -193,7 +193,8 @@ pub fn paint_export_grain(painter: &Painter, rect: Rect, view: &View) {
     }
 }
 
-fn paint_grain(painter: &Painter, rect: Rect) {
+/// Adds faint static grain over `rect`, breaking up the 8-bit steps of soft gradients.
+pub fn paint_grain(painter: &Painter, rect: Rect) {
     let ctx = painter.ctx();
     let id = Id::unique("backdrop-grain");
     let texture = ctx

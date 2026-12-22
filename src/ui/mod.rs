@@ -1,8 +1,11 @@
 pub mod backdrop;
+pub mod blend;
 pub mod classic;
 pub mod encore_classic;
 pub mod export_panel;
+pub mod flowing_lyrics;
 pub mod fonts;
+pub mod handwritten;
 pub mod icons;
 pub mod lyrics_column;
 pub mod lyrics_panel;
@@ -24,7 +27,7 @@ use egui::{Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Vec2};
 use encore::lyrics::LyricsState;
 
 use crate::art::{ArtTextures, Thumb, ART_FADE};
-use crate::config::{LyricsAlign, LyricsFlow, TextSizes};
+use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting, TextSizes};
 use crate::player::PlayerState;
 use scheme::{Ink, Scheme};
 
@@ -127,10 +130,12 @@ pub struct View<'a> {
     pub tint: bool,
     /// Previous and next buttons at the ends of the Encore Classic layout's progress bar.
     pub skip_buttons: bool,
-    /// Alignment of the Encore Classic layout's lyrics.
+    /// Alignment of the lyrics in the layouts that follow it.
     pub lyrics_align: LyricsAlign,
-    /// How the Encore Classic layout's synced lyrics move.
+    /// How synced lyrics move in the layouts that follow it.
     pub lyrics_flow: LyricsFlow,
+    /// When lines are written in the layouts that write their lyrics out.
+    pub lyrics_writing: LyricsWriting,
     /// Multipliers of the text sizes, from the display font's list entry.
     pub sizes: TextSizes,
     /// Multiplier of the Up next card's text size.
@@ -287,6 +292,8 @@ mod tests {
                 cover: image(),
                 backdrop: image(),
                 motion: image(),
+                field: image(),
+                field_tone: crate::art::Tone::default(),
                 artist_bg: artist.map(|_| image()),
                 artist_brightness: 0.5,
                 artist_scheme: artist,
@@ -454,12 +461,15 @@ mod tests {
 
     /// Renders a layout to the PNG named by `ENCORE_LAYOUT_SNAPSHOT`, or `layout.png` in the temp
     /// folder, late in a song so the Up next card shows, in `ENCORE_LAYOUT_SNAPSHOT_STYLE`
-    /// (`classic`, `vibrant` or `encore-classic`, the default) at `ENCORE_LAYOUT_SNAPSHOT_FRAME`
+    /// (a layout's id, `encore-classic` by default) at `ENCORE_LAYOUT_SNAPSHOT_FRAME`
     /// (`<width>x<height>`, default `1920x1080`). `ENCORE_LAYOUT_SNAPSHOT_FLOW` sets the lyrics
     /// flow, `ENCORE_LAYOUT_SNAPSHOT_LYRICS=plain` shows plain lyrics, and
     /// `ENCORE_LAYOUT_SNAPSHOT_TITLE`, `_ARTIST` and `_ALBUM` replace the song's tags. The text
     /// follows `ENCORE_LAYOUT_SNAPSHOT_FONT`, `_UP_NEXT_FONT` (font list entries), `_TITLE_SIZE`,
     /// `_ARTIST_SIZE`, `_LYRICS_SIZE`, `_CLOCK_SIZE` and `_UP_NEXT_SIZE` (multipliers).
+    /// `_COVER` and `_PREVIOUS_COVER` name image files to use as the album art, the latter half faded
+    /// out; `_CAPTURE=1` draws the frame as in an export, `_TINT=1` uses the album colours and
+    /// `_LYRICS=off` hides the lyrics.
     #[test]
     #[ignore = "needs a GPU"]
     fn layout_snapshot() {
@@ -532,8 +542,17 @@ mod tests {
 
         let mut r = Renderer::new([w, h]).expect("renderer");
         look.install(r.ctx());
+        let load = |name: &str| {
+            env(name).map(|path| {
+                let cover = image::open(path).expect("cover");
+                crate::art::upload(r.ctx(), "x.flac", crate::art::cover_images(cover, None))
+            })
+        };
+        let (cover, previous) = (load("COVER"), load("PREVIOUS_COVER"));
         let art = ArtView {
-            fade: 1.0,
+            current: cover.as_ref(),
+            fade: if previous.is_some() { 0.5 } else { 1.0 },
+            previous: previous.as_ref(),
             ..Default::default()
         };
         let now = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 3, 14, 12, 34, 0)
@@ -547,16 +566,17 @@ mod tests {
                         player: &player,
                         art,
                         next_cover: None,
-                        show_clock: true,
-                        lyrics_enabled: true,
+                        show_clock: env("CAPTURE").is_none(),
+                        lyrics_enabled: env("LYRICS").as_deref() != Some("off"),
                         lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
                         now,
-                        capture: false,
+                        capture: env("CAPTURE").is_some(),
                         motion: false,
                         artist_bg: false,
-                        tint: false,
+                        tint: env("TINT").is_some(),
                         skip_buttons: true,
-                        lyrics_align: LyricsAlign::Right,
+                        lyrics_align: layout.lyrics_align,
+                        lyrics_writing: LyricsWriting::Ahead,
                         lyrics_flow: match env("FLOW").as_deref() {
                             Some("classic") => LyricsFlow::Classic,
                             Some("scrolling") => LyricsFlow::Scrolling,

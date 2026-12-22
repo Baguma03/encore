@@ -32,6 +32,19 @@ const BACKDROP_BLUR_SIGMA: f32 = 7.0;
 const BACKDROP_BRIGHTNESS: f32 = 0.55;
 const MOTION_BLUR_SIGMA: f32 = 2.0;
 const MOTION_SATURATION: f32 = 1.45;
+/// Side of the colour field; its colours change slowly enough to be enlarged to any screen.
+const FIELD_SIZE: u32 = 128;
+/// Blur of the colour field relative to its side.
+const FIELD_BLUR_SIGMA: f32 = 0.12;
+/// Mirrored border the field is blurred with, relative to its side.
+const FIELD_BORDER: f32 = 0.36;
+const FIELD_SATURATION: f32 = 1.25;
+/// Mean and lowest luma from which a field stays bright behind dark text.
+const FIELD_LIGHT_MEAN: f32 = 165.0;
+const FIELD_LIGHT_LOW: f32 = 120.0;
+/// Mean and highest luma a field is darkened to behind light text.
+const FIELD_DARK_MEAN: f32 = 88.0;
+const FIELD_DARK_HIGH: f32 = 135.0;
 const DOMINANT_SATURATION: f32 = 1.25;
 const PALETTE_SAMPLE: u32 = 32;
 const PALETTE_SIZE: usize = 5;
@@ -53,6 +66,10 @@ pub struct ArtTextures {
     pub backdrop: TextureHandle,
     /// Soft, full-brightness copy of the cover for the animated backdrop.
     pub motion: TextureHandle,
+    /// The colour field around the cover in the Blend layout: a heavily blurred, slightly more
+    /// saturated square crop of the cover that continues past its edges when mirrored.
+    pub field: TextureHandle,
+    pub field_tone: Tone,
     pub artist_bg: Option<TextureHandle>,
     /// Mean relative luminance of the artist image, `0.0..=1.0`; 0.5 without one.
     pub artist_brightness: f32,
@@ -75,6 +92,10 @@ pub struct ArtImages {
     pub backdrop: ColorImage,
     /// Blurred, slightly more saturated square crop of the cover at full brightness.
     pub motion: ColorImage,
+    /// The colour field around the cover in the Blend layout: a heavily blurred, slightly more
+    /// saturated square crop of the cover that continues past its edges when mirrored.
+    pub field: ColorImage,
+    pub field_tone: Tone,
     pub artist_bg: Option<ColorImage>,
     /// Mean relative luminance of the artist image, `0.0..=1.0`; 0.5 without one.
     pub artist_brightness: f32,
@@ -87,6 +108,40 @@ pub struct ArtImages {
     pub brightness: f32,
     /// Colours adapted to the cover.
     pub scheme: Scheme,
+}
+
+/// How text goes over a colour field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tone {
+    /// The field is bright enough for dark text.
+    pub light: bool,
+    /// Brightness the field is scaled to behind light text; 1.0 on a light field.
+    pub dim: f32,
+}
+
+impl Default for Tone {
+    fn default() -> Self {
+        Self {
+            light: false,
+            dim: 1.0,
+        }
+    }
+}
+
+impl Tone {
+    /// The tone of a field whose luma, in `0.0..=255.0`, is `mean` on average and between `low`
+    /// and `high` everywhere.
+    fn of(mean: f32, low: f32, high: f32) -> Self {
+        let light = mean > FIELD_LIGHT_MEAN && low > FIELD_LIGHT_LOW;
+        let dim = if light {
+            1.0
+        } else {
+            (FIELD_DARK_MEAN / mean.max(1.0))
+                .min(FIELD_DARK_HIGH / high.max(1.0))
+                .min(1.0)
+        };
+        Self { light, dim }
+    }
 }
 
 impl ArtTextures {
@@ -107,7 +162,7 @@ pub fn pick_scheme(cover: Scheme, artist: Option<Scheme>, artist_bg: bool) -> Sc
 }
 
 /// An artist image decoded for display, with what is derived from it.
-struct ArtistImage {
+pub struct ArtistImage {
     image: ColorImage,
     /// Mean relative luminance, `0.0..=1.0`.
     brightness: f32,
@@ -367,6 +422,12 @@ pub fn upload(ctx: &egui::Context, song_file: &str, images: ArtImages) -> ArtTex
             images.motion,
             TextureOptions::LINEAR_MIRRORED_REPEAT,
         ),
+        field: ctx.load_texture(
+            format!("field:{song_file}"),
+            images.field,
+            TextureOptions::LINEAR_MIRRORED_REPEAT,
+        ),
+        field_tone: images.field_tone,
         artist_bg: images.artist_bg.map(|img| load("artist", img)),
         artist_brightness: images.artist_brightness,
         artist_scheme: images.artist_scheme,
@@ -394,6 +455,32 @@ pub fn load_art_images(cfg: &Config, song: &SongInfo) -> ArtImages {
 /// Loads the cover thumbnail of `song` synchronously.
 pub fn load_thumb_image(cfg: &Config, song: &SongInfo) -> ColorImage {
     Worker::new(cfg).thumb(song)
+}
+
+/// What the layouts draw for a song with this `cover` and artist image.
+pub fn cover_images(cover: DynamicImage, artist: Option<ArtistImage>) -> ArtImages {
+    let cover = if cover.width().max(cover.height()) > COVER_MAX {
+        cover.resize(COVER_MAX, COVER_MAX, FilterType::Triangle)
+    } else {
+        cover
+    };
+    let small = cover.thumbnail(BACKDROP_SMALL, BACKDROP_SMALL).to_rgba8();
+    let (field, field_tone) = field(&cover);
+
+    ArtImages {
+        artist_brightness: artist.as_ref().map_or(0.5, |a| a.brightness),
+        artist_scheme: artist.as_ref().map(|a| a.scheme),
+        artist_bg: artist.map(|a| a.image),
+        backdrop: to_color_image(&backdrop(&small)),
+        motion: to_color_image(&motion(&small)),
+        field: to_color_image(&field),
+        field_tone,
+        dominant: dominant_color(&small),
+        brightness: brightness(&small),
+        scheme: Scheme::from_art(average_color(&small)),
+        palette: palette(&imageops::thumbnail(&small, PALETTE_SAMPLE, PALETTE_SAMPLE)),
+        cover: to_color_image(&cover.to_rgba8()),
+    }
 }
 
 struct Worker {
@@ -433,27 +520,7 @@ impl Worker {
     }
 
     fn load(&self, song: &SongInfo) -> ArtImages {
-        let cover = self.cover(song);
-        let cover = if cover.width().max(cover.height()) > COVER_MAX {
-            cover.resize(COVER_MAX, COVER_MAX, FilterType::Triangle)
-        } else {
-            cover
-        };
-        let small = cover.thumbnail(BACKDROP_SMALL, BACKDROP_SMALL).to_rgba8();
-        let artist = artist_image(&song.artist);
-
-        ArtImages {
-            artist_brightness: artist.as_ref().map_or(0.5, |a| a.brightness),
-            artist_scheme: artist.as_ref().map(|a| a.scheme),
-            artist_bg: artist.map(|a| a.image),
-            backdrop: to_color_image(&backdrop(&small)),
-            motion: to_color_image(&motion(&small)),
-            dominant: dominant_color(&small),
-            brightness: brightness(&small),
-            scheme: Scheme::from_art(average_color(&small)),
-            palette: palette(&imageops::thumbnail(&small, PALETTE_SAMPLE, PALETTE_SAMPLE)),
-            cover: to_color_image(&cover.to_rgba8()),
-        }
+        cover_images(self.cover(song), artist_image(&song.artist))
     }
 
     /// The image an MPRIS `mpris:artUrl` points to: a `file://` path, an `http(s)://` address
@@ -576,6 +643,48 @@ fn load_file(path: &Path) -> Option<DynamicImage> {
     image::load_from_memory(&bytes)
         .map_err(|e| warn!("failed to decode {}: {e}", path.display()))
         .ok()
+}
+
+/// The colour field of `cover` and how text goes over it. The blur reaches into mirrored copies
+/// around the central square, so mirrored tiles of the field join without a seam.
+fn field(cover: &DynamicImage) -> (RgbaImage, Tone) {
+    let side = cover.width().min(cover.height()).max(1);
+    let (x, y) = ((cover.width() - side) / 2, (cover.height() - side) / 2);
+    let square = cover
+        .crop_imm(x, y, side, side)
+        .resize_exact(FIELD_SIZE, FIELD_SIZE, FilterType::Triangle)
+        .to_rgba8();
+    let border = (FIELD_SIZE as f32 * FIELD_BORDER) as u32;
+    let mirrored = |v: u32| {
+        let v = (v + FIELD_SIZE - border) % (2 * FIELD_SIZE);
+        if v < FIELD_SIZE {
+            FIELD_SIZE - 1 - v
+        } else {
+            v - FIELD_SIZE
+        }
+    };
+    let padded = RgbaImage::from_fn(FIELD_SIZE + 2 * border, FIELD_SIZE + 2 * border, |x, y| {
+        // Transparent covers sit on black, as in the picture itself.
+        let [r, g, b, a] = square.get_pixel(mirrored(x), mirrored(y)).0;
+        let over = |c: u8| (u32::from(c) * u32::from(a) / 255) as u8;
+        [over(r), over(g), over(b), 255].into()
+    });
+    let blurred = imageops::blur(&padded, FIELD_SIZE as f32 * FIELD_BLUR_SIGMA);
+    let mut field = imageops::crop_imm(&blurred, border, border, FIELD_SIZE, FIELD_SIZE).to_image();
+
+    let (mut sum, mut low, mut high) = (0.0f32, 255.0f32, 0.0f32);
+    for px in field.pixels_mut() {
+        let rgb = [px.0[0], px.0[1], px.0[2]].map(f32::from);
+        let gray = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+        let [r, g, b] = rgb.map(|v| (gray + (v - gray) * FIELD_SATURATION).clamp(0.0, 255.0));
+        px.0 = [r.round() as u8, g.round() as u8, b.round() as u8, 255];
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        sum += luma;
+        low = low.min(luma);
+        high = high.max(luma);
+    }
+    let mean = sum / (FIELD_SIZE * FIELD_SIZE) as f32;
+    (field, Tone::of(mean, low, high))
 }
 
 fn motion(small: &RgbaImage) -> RgbaImage {
@@ -890,6 +999,50 @@ mod tests {
             assert!(spread < 10, "{c:?}");
         }
         assert!(!palette(&RgbaImage::new(4, 4)).is_empty());
+    }
+
+    /// A cover split into a left half of `left` and a right half of `right`.
+    fn split_cover(left: u8, right: u8, w: u32, h: u32) -> DynamicImage {
+        DynamicImage::ImageRgba8(RgbaImage::from_fn(w, h, |x, _| {
+            let v = if x < w / 2 { left } else { right };
+            [v, v, v, 255].into()
+        }))
+    }
+
+    #[test]
+    fn field_is_soft_and_joins_its_mirror_images() {
+        let (field, _) = field(&split_cover(20, 220, 600, 400));
+        assert_eq!(field.dimensions(), (FIELD_SIZE, FIELD_SIZE));
+        let row: Vec<i32> = (0..FIELD_SIZE)
+            .map(|x| i32::from(field.get_pixel(x, 40).0[0]))
+            .collect();
+        // The halves blend into one another without a visible step, and level out towards the
+        // edges, where a mirrored copy follows.
+        assert!(row.windows(2).all(|w| (w[1] - w[0]).abs() <= 6), "{row:?}");
+        assert!((row[1] - row[0]).abs() <= 1 && (row[127] - row[126]).abs() <= 1);
+        assert!(row[0] < 60 && row[127] > 180, "{row:?}");
+    }
+
+    #[test]
+    fn field_tone_keeps_text_readable() {
+        let tone = |l, r| field(&split_cover(l, r, 64, 64)).1;
+        // Dark covers stay as they are, bright ones keep a bright field.
+        assert_eq!(tone(40, 40), Tone::default());
+        assert_eq!(
+            tone(230, 230),
+            Tone {
+                light: true,
+                dim: 1.0
+            }
+        );
+        // A bright cover with a dark half can't carry dark text, so it is darkened.
+        let mixed = tone(255, 90);
+        assert!(!mixed.light && mixed.dim * 255.0 <= FIELD_DARK_HIGH * 1.1);
+        // Without a cover the field is one plain colour.
+        let one = DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, [80, 80, 80, 255].into()));
+        let (plain, tone) = field(&one);
+        assert!(plain.pixels().all(|p| p.0 == [80, 80, 80, 255]));
+        assert_eq!(tone, Tone::default());
     }
 
     #[test]

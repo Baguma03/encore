@@ -4,7 +4,7 @@ use egui::ColorImage;
 
 use super::{ExportRequest, FrameInputs};
 use crate::art::{self, ArtImages, ArtTextures, Thumb};
-use crate::config::{Config, LyricsAlign, LyricsFlow};
+use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting};
 use crate::layout::Layout;
 use crate::player::{PlayState, PlayerState, SongInfo};
 use crate::ui::fonts::TextLook;
@@ -40,6 +40,7 @@ pub struct LayoutScene {
     skip_buttons: bool,
     lyrics_align: LyricsAlign,
     lyrics_flow: LyricsFlow,
+    lyrics_writing: LyricsWriting,
     text: TextLook,
     images: Option<ArtImages>,
     art: Option<ArtTextures>,
@@ -61,6 +62,7 @@ impl LayoutScene {
             skip_buttons: req.skip_buttons,
             lyrics_align: req.lyrics_align,
             lyrics_flow: req.lyrics_flow,
+            lyrics_writing: req.lyrics_writing,
             text: req.text.clone(),
             images: None,
             art: None,
@@ -113,6 +115,7 @@ impl Scene for LayoutScene {
             skip_buttons: self.skip_buttons,
             lyrics_align: self.lyrics_align,
             lyrics_flow: self.lyrics_flow,
+            lyrics_writing: self.lyrics_writing,
             sizes: self.text.sizes,
             up_next_size: self.text.up_next_size,
         };
@@ -167,6 +170,7 @@ mod tests {
             skip_buttons: true,
             lyrics_align: LyricsAlign::Right,
             lyrics_flow: LyricsFlow::Stacked,
+            lyrics_writing: LyricsWriting::Ahead,
             text,
             quality: Quality::default(),
         };

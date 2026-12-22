@@ -13,7 +13,7 @@ const DEFAULT_PORT: u16 = 6600;
 /// Largest multiplier a text size setting takes.
 const MAX_TEXT_SIZE: f32 = 4.0;
 
-/// Horizontal alignment of the Encore Classic layout's lyrics.
+/// Horizontal alignment of the lyrics in the layouts that follow it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum LyricsAlign {
     /// Left edge on the title's left edge.
@@ -56,7 +56,7 @@ impl LyricsAlign {
     }
 }
 
-/// How the Encore Classic layout's synced lyrics move.
+/// How synced lyrics move in the layouts that follow it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum LyricsFlow {
     /// Three lines: the previous one above the active one and the next one below.
@@ -94,6 +94,52 @@ impl LyricsFlow {
     }
 }
 
+/// When lines are written in the layouts that write their lyrics out.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum LyricsWriting {
+    /// One line ahead of the song, in fainter ink that brightens as the line is sung.
+    #[default]
+    Ahead,
+    /// One line ahead of the song, with a highlighter drawn over the line being sung.
+    Highlight,
+    /// Each line as it is sung.
+    Live,
+}
+
+impl LyricsWriting {
+    pub const ALL: [LyricsWriting; 3] = [
+        LyricsWriting::Ahead,
+        LyricsWriting::Highlight,
+        LyricsWriting::Live,
+    ];
+
+    /// The one after this in the cycle Ahead → Highlight → Live.
+    pub fn next(self) -> Self {
+        match self {
+            LyricsWriting::Ahead => LyricsWriting::Highlight,
+            LyricsWriting::Highlight => LyricsWriting::Live,
+            LyricsWriting::Live => LyricsWriting::Ahead,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            LyricsWriting::Ahead => "Ahead",
+            LyricsWriting::Highlight => "Highlight",
+            LyricsWriting::Live => "Live",
+        }
+    }
+
+    /// What it does, for a notification.
+    pub fn description(self) -> &'static str {
+        match self {
+            LyricsWriting::Ahead => "Written one line ahead",
+            LyricsWriting::Highlight => "Highlighted as they are sung",
+            LyricsWriting::Live => "Written as they are sung",
+        }
+    }
+}
+
 /// Where playback state comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Source {
@@ -106,9 +152,16 @@ pub enum Source {
 
 impl Config {
     /// Whether `layout` starts with the artist image as its background:
-    /// `ENCORE_ARTIST_BG` or `artist_bg` when set, else the layout's own default.
+    /// `ENCORE_ARTIST_BG` or `artist_bg` when set, else the layout's own default. Never for a
+    /// layout that has no use for the image.
     pub fn artist_bg(&self, layout: Layout) -> bool {
-        self.artist_bg.unwrap_or(layout.artist_bg)
+        layout.artist_image && self.artist_bg.unwrap_or(layout.artist_bg)
+    }
+
+    /// Alignment `layout` starts its lyrics with: `ENCORE_LYRICS_ALIGN` or `lyrics_align` when
+    /// set, else the layout's own default.
+    pub fn lyrics_align(&self, layout: Layout) -> LyricsAlign {
+        self.lyrics_align.unwrap_or(layout.lyrics_align)
     }
 }
 
@@ -188,8 +241,10 @@ pub struct Config {
     pub tint: bool,
     /// Previous and next buttons at the ends of the Encore Classic layout's progress bar.
     pub skip_buttons: bool,
-    pub lyrics_align: LyricsAlign,
+    /// `ENCORE_LYRICS_ALIGN` or `lyrics_align` for every layout; see [`Config::lyrics_align`].
+    pub lyrics_align: Option<LyricsAlign>,
     pub lyrics_flow: LyricsFlow,
+    pub lyrics_writing: LyricsWriting,
     /// Date and clock overlay shown at startup.
     pub clock: bool,
     /// Display font at startup: `ENCORE_DISPLAY_FONT` or `display_font`, else the first of
@@ -300,14 +355,15 @@ impl Config {
             .map(|v| v.to_lowercase())
             .as_deref()
         {
-            Some("left") => LyricsAlign::Left,
-            Some("center" | "centre") => LyricsAlign::Center,
-            Some("right") | None => LyricsAlign::Right,
-            Some("right-left") => LyricsAlign::RightColumnLeftText,
+            Some("left") => Some(LyricsAlign::Left),
+            Some("center" | "centre") => Some(LyricsAlign::Center),
+            Some("right") => Some(LyricsAlign::Right),
+            Some("right-left") => Some(LyricsAlign::RightColumnLeftText),
             Some(other) => {
-                warn!("unknown ENCORE_LYRICS_ALIGN {other:?}, using right");
-                LyricsAlign::Right
+                warn!("unknown ENCORE_LYRICS_ALIGN {other:?}, using each layout's default");
+                None
             }
+            None => None,
         };
 
         let lyrics_flow = match get("ENCORE_LYRICS_FLOW")
@@ -320,6 +376,19 @@ impl Config {
             Some(other) => {
                 warn!("unknown ENCORE_LYRICS_FLOW {other:?}, using stacked");
                 LyricsFlow::Stacked
+            }
+        };
+
+        let lyrics_writing = match get("ENCORE_LYRICS_WRITING")
+            .map(|v| v.to_lowercase())
+            .as_deref()
+        {
+            Some("ahead") | None => LyricsWriting::Ahead,
+            Some("highlight") => LyricsWriting::Highlight,
+            Some("live") => LyricsWriting::Live,
+            Some(other) => {
+                warn!("unknown ENCORE_LYRICS_WRITING {other:?}, using ahead");
+                LyricsWriting::Ahead
             }
         };
 
@@ -371,6 +440,7 @@ impl Config {
             skip_buttons: get("ENCORE_SKIP_BUTTONS").is_none_or(|v| !is_off(&v)),
             lyrics_align,
             lyrics_flow,
+            lyrics_writing,
             clock: get("ENCORE_CLOCK").is_none_or(|v| !is_off(&v)),
             display_font,
             display_fonts,
@@ -600,8 +670,10 @@ mod tests {
         assert!(cfg.motion);
         assert!(cfg.tint);
         assert!(cfg.skip_buttons);
-        assert_eq!(cfg.lyrics_align, LyricsAlign::Right);
+        assert_eq!(cfg.lyrics_align, None);
+        assert!(Layout::all().all(|l| cfg.lyrics_align(l) == l.lyrics_align));
         assert_eq!(cfg.lyrics_flow, LyricsFlow::Stacked);
+        assert_eq!(cfg.lyrics_writing, LyricsWriting::Ahead);
         assert!(cfg.clock);
     }
 
@@ -907,8 +979,31 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_writing() {
+        let writing = |v| parse(&[("ENCORE_LYRICS_WRITING", v)]).lyrics_writing;
+        assert_eq!(writing(" Live "), LyricsWriting::Live);
+        assert_eq!(writing("Highlight"), LyricsWriting::Highlight);
+        assert_eq!(writing("ahead"), LyricsWriting::Ahead);
+        assert_eq!(writing("backwards"), LyricsWriting::Ahead);
+        // The cycle goes through all of them in order.
+        let [ahead, highlight, live] = LyricsWriting::ALL;
+        assert_eq!(
+            [ahead, highlight, live].map(LyricsWriting::next),
+            [highlight, live, ahead]
+        );
+    }
+
+    #[test]
     fn lyrics_alignment() {
-        let align = |v| parse(&[("ENCORE_LYRICS_ALIGN", v)]).lyrics_align;
+        let align = |v| {
+            let cfg = parse(&[("ENCORE_LYRICS_ALIGN", v)]);
+            // A configured alignment applies to every layout.
+            let align = cfg.lyrics_align(Layout::default());
+            assert!(
+                cfg.lyrics_align.is_none() || Layout::all().all(|l| cfg.lyrics_align(l) == align)
+            );
+            align
+        };
         assert_eq!(align("left"), LyricsAlign::Left);
         assert_eq!(align(" Center "), LyricsAlign::Center);
         assert_eq!(align("centre"), LyricsAlign::Center);
@@ -1003,7 +1098,7 @@ mod tests {
         assert!(!cfg.artist_bg(named("vibrant")));
 
         let on = parse(&[("ENCORE_ARTIST_BG", "on")]);
-        assert!(Layout::all().all(|l| on.artist_bg(l)));
+        assert!(Layout::all().all(|l| on.artist_bg(l) == l.artist_image));
         let off = parse(&[("ENCORE_ARTIST_BG", "OFF")]);
         assert!(Layout::all().all(|l| !off.artist_bg(l)));
     }

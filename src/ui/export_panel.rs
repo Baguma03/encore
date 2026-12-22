@@ -15,7 +15,7 @@ use super::fonts::TextLook;
 use super::panel_theme::PanelTheme;
 use super::{font_bold, font_light, with_alpha};
 use crate::art;
-use crate::config::{LyricsAlign, LyricsFlow};
+use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting};
 use crate::export::{Aspect, ExportRequest, Quality};
 use crate::layout::{Layout, LayoutSpec};
 use crate::player::SongInfo;
@@ -266,10 +266,12 @@ pub struct LiveLook {
     pub motion: bool,
     /// The artist background setting of each layout.
     pub artist_bg: HashMap<Layout, bool>,
+    /// The lyric alignment of each layout.
+    pub lyrics_align: HashMap<Layout, LyricsAlign>,
     pub tint: bool,
     pub skip_buttons: bool,
-    pub lyrics_align: LyricsAlign,
     pub lyrics_flow: LyricsFlow,
+    pub lyrics_writing: LyricsWriting,
     /// The fonts and text sizes the clip's text is set in.
     pub text: TextLook,
 }
@@ -289,6 +291,11 @@ fn styles_only(has: fn(&LayoutSpec) -> bool) -> String {
     format!("{} style only", names.join(", "))
 }
 
+/// The alignment of `layout` in `live`, else the layout's own default.
+fn align_of(live: &HashMap<Layout, LyricsAlign>, layout: Layout) -> LyricsAlign {
+    live.get(&layout).copied().unwrap_or(layout.lyrics_align)
+}
+
 pub struct ExportPanel {
     song: SongInfo,
     next: Option<SongInfo>,
@@ -305,12 +312,15 @@ pub struct ExportPanel {
     motion: bool,
     /// The live artist background setting of each layout, applied when a style is picked.
     artist_bg_live: HashMap<Layout, bool>,
+    /// The live lyric alignment of each layout, applied when a style is picked.
+    lyrics_align_live: HashMap<Layout, LyricsAlign>,
     artist_bg: bool,
     has_artist_image: bool,
     tint: bool,
     skip_buttons: bool,
     lyrics_align: LyricsAlign,
     lyrics_flow: LyricsFlow,
+    lyrics_writing: LyricsWriting,
     text: TextLook,
     scroll_to: Option<usize>,
     /// Colours of the frame being drawn.
@@ -348,8 +358,10 @@ impl ExportPanel {
             motion: live.motion,
             tint: live.tint,
             skip_buttons: live.skip_buttons,
-            lyrics_align: live.lyrics_align,
+            lyrics_align: align_of(&live.lyrics_align, live.layout),
+            lyrics_align_live: live.lyrics_align,
             lyrics_flow: live.lyrics_flow,
+            lyrics_writing: live.lyrics_writing,
             text: live.text,
             scroll_to: None,
             theme: PanelTheme::PLAIN,
@@ -438,14 +450,20 @@ impl ExportPanel {
             fps: EXPORT_FPS,
             layout: self.layout,
             motion: self.motion,
-            artist_bg: self.artist_bg && self.has_artist_image,
+            artist_bg: self.artist_bg && self.can_use_artist_image(),
             tint: self.tint,
             skip_buttons: self.skip_buttons,
             lyrics_align: self.lyrics_align,
             lyrics_flow: self.lyrics_flow,
+            lyrics_writing: self.lyrics_writing,
             text: self.text.clone(),
             quality,
         }
+    }
+
+    /// Whether the chosen style can have the artist image as its background.
+    fn can_use_artist_image(&self) -> bool {
+        self.layout.artist_image && self.has_artist_image
     }
 
     /// Rough size of all files the export writes at `quality`.
@@ -611,6 +629,7 @@ impl ExportPanel {
                     if chip(ui, &t, layout.name, self.layout == layout, true).clicked() {
                         self.layout = layout;
                         self.artist_bg = self.artist_bg_live.get(&layout).copied().unwrap_or(false);
+                        self.lyrics_align = align_of(&self.lyrics_align_live, layout);
                     }
                 }
             });
@@ -648,7 +667,18 @@ impl ExportPanel {
                     }
                 }
             });
+            // A style whose lyrics are written out has their timing in place of the flow.
             ui.horizontal(|ui| {
+                if self.layout.writes_lyrics {
+                    row_label(ui, &t, "Writing");
+                    for writing in LyricsWriting::ALL {
+                        let on = self.lyrics_writing == writing;
+                        if chip(ui, &t, writing.display_name(), on, true).clicked() {
+                            self.lyrics_writing = writing;
+                        }
+                    }
+                    return;
+                }
                 row_label(ui, &t, "Flow");
                 let enabled = self.layout.flows_lyrics;
                 for flow in LyricsFlow::ALL {
@@ -670,10 +700,9 @@ impl ExportPanel {
                 if switch_cell(ui, &t, "Motion", self.motion, true, cell).clicked() {
                     self.motion = !self.motion;
                 }
-                let on = self.artist_bg && self.has_artist_image;
-                if switch_cell(ui, &t, "Artist background", on, self.has_artist_image, cell)
-                    .clicked()
-                {
+                let can = self.can_use_artist_image();
+                let on = self.artist_bg && can;
+                if switch_cell(ui, &t, "Artist background", on, can, cell).clicked() {
                     self.artist_bg = !self.artist_bg;
                 }
             });
@@ -730,7 +759,7 @@ impl ExportPanel {
                     aspect.display_name(),
                 ));
             }
-            if !self.has_artist_image {
+            if self.layout.artist_image && !self.has_artist_image {
                 notes.push("No artist image for this artist.".to_owned());
             }
             if self.with_audio && !self.audio_found {
@@ -1601,8 +1630,9 @@ mod snapshot {
                 artist_bg: HashMap::new(),
                 tint: true,
                 skip_buttons: true,
-                lyrics_align: LyricsAlign::Right,
+                lyrics_align: HashMap::new(),
                 lyrics_flow: LyricsFlow::Stacked,
+                lyrics_writing: LyricsWriting::Ahead,
                 text: TextLook::default(),
             },
         );
@@ -1681,6 +1711,7 @@ mod snapshot {
                         skip_buttons: true,
                         lyrics_align: LyricsAlign::Right,
                         lyrics_flow: LyricsFlow::Stacked,
+                        lyrics_writing: LyricsWriting::Ahead,
                         sizes: Default::default(),
                         up_next_size: 1.0,
                     };

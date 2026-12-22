@@ -2,7 +2,8 @@
 //! notifications and every other piece of egui chrome. The display font sets the now playing
 //! display and exported clips; it defaults to the bundled Figtree and can be any installed font
 //! family or font file, switched while running, each with its own text sizes. The Up next font
-//! sets the Up next card: the display font unless a font of its own is configured.
+//! sets the Up next card: the display font unless a font of its own is configured. Beside them,
+//! the bundled Caveat writes the Handwritten layout's lyrics.
 //!
 //! Each role has its own egui font families, so switching the display font only replaces the
 //! font data of the display families and, while it has no font of its own, the Up next family.
@@ -32,6 +33,8 @@ pub const DISPLAY_REGULAR: &str = "display";
 pub const DISPLAY_BOLD: &str = "display-bold";
 /// Font data and family name of the Up next card's bold face.
 pub const UP_NEXT_BOLD: &str = "up-next-bold";
+/// Font data and family name of the bundled Caveat, the Handwritten layout's writing.
+pub const HANDWRITING: &str = "handwriting";
 
 /// Name of the bundled display font, which needs no lookup.
 pub const BUNDLED_NAME: &str = "Figtree";
@@ -153,6 +156,13 @@ pub fn definitions(display: &DisplayFont, up_next: Option<&DisplayFont>) -> Font
         (DISPLAY_REGULAR, Arc::clone(&display.regular)),
         (DISPLAY_BOLD, Arc::clone(&display.bold)),
         (UP_NEXT_BOLD, Arc::clone(&up_next.unwrap_or(display).bold)),
+        (
+            HANDWRITING,
+            Arc::new(with_weight(
+                FontData::from_static(include_bytes!("../../assets/font/Caveat.ttf")),
+                BOLD_WEIGHT,
+            )),
+        ),
     ];
     for (name, data) in data {
         fonts.font_data.insert(name.to_owned(), data);
@@ -171,6 +181,11 @@ pub fn definitions(display: &DisplayFont, up_next: Option<&DisplayFont>) -> Font
         (FontFamily::Name(DISPLAY_REGULAR.into()), &[DISPLAY_REGULAR]),
         (FontFamily::Name(DISPLAY_BOLD.into()), &[DISPLAY_BOLD]),
         (FontFamily::Name(UP_NEXT_BOLD.into()), &[UP_NEXT_BOLD]),
+        // Letters Caveat lacks come from the display font.
+        (
+            FontFamily::Name(HANDWRITING.into()),
+            &[HANDWRITING, DISPLAY_BOLD],
+        ),
     ];
     for (family, faces) in families {
         let mut chain: Vec<String> = faces.iter().map(|f| (*f).to_owned()).collect();

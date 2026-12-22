@@ -179,6 +179,12 @@ impl UpNext {
         )
     }
 
+    /// Puts the card's right edge at `right`.
+    pub fn aligned_to(mut self, right: f32) -> Self {
+        self.corner.x = right;
+        self
+    }
+
     /// Moves the card `gap` below `area` when they would meet, as far as `shown` asks: 0 leaves
     /// it where it is, 1 moves it all the way.
     pub fn clear_of(mut self, area: Rect, gap: f32, shown: f32) -> Self {

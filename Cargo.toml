@@ -56,6 +56,7 @@ assets = [
     ["encore.desktop", "usr/share/applications/", "644"],
     ["README.md", "usr/share/doc/encore/", "644"],
     ["LICENSE", "usr/share/doc/encore/", "644"],
+    ["assets/font/OFL-Caveat.txt", "usr/share/doc/encore/", "644"],
     ["assets/font/OFL-Figtree.txt", "usr/share/doc/encore/", "644"],
     ["assets/font/OFL-LexendDeca.txt", "usr/share/doc/encore/", "644"],
 ]

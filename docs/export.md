@@ -1,5 +1,5 @@
 # Exporting lyric clips
-Renders a share-ready MP4 of the Encore Classic, Classic or Vibrant layout (lyrics, album art, title and progress bar) for a chosen part of the current song. Rendering happens offline in the background on the GPU while the display keeps running; with the CPU encoding at the same time, a clip with the moving backdrop takes a few times its own length to export. Requires `ffmpeg` with libx264 and aac (see [Installation](../README.md#installation)).
+Renders a share-ready MP4 of the Encore Classic, Classic, Vibrant, Blend or Handwritten layout (lyrics, album art, title and progress bar) for a chosen part of the current song. Rendering happens offline in the background on the GPU while the display keeps running; with the CPU encoding at the same time, a clip with the moving backdrop takes a few times its own length to export. Requires `ffmpeg` with libx264 and aac (see [Installation](../README.md#installation)).
 
 ## Formats
 | Format | Resolution |
@@ -14,10 +14,10 @@ Pick one or several with the **Size** chips; each becomes its own file. Portrait
 Press `e` to open the export panel. It has two columns: **Clip** on the left for the range, and **Look** and **Output** on the right, with Cancel and Export below them. Narrow windows stack the columns.
 
 ## Look
-The **Style** chips (**Encore Classic**, **Classic** and **Vibrant**) choose the look of the clip: the Encore Classic layout (with the next song in the corner when the clip reaches the last 10% of the song), the dark Classic layout over blurred art, or the colourful Vibrant layout. The panel starts on the style of the layout on screen. Everything else in the section starts at the display's current setting:
-- **Lyrics** (**Left**, **Center**, **Right**) and **Flow** (**Classic**, **Stacked**): the Encore Classic style's lyric alignment and flow; disabled for the other styles.
-- **Motion**: the moving backdrop, or a still one when off.
-- **Artist background**: the artist image as the background; it starts at the live setting of the chosen style's layout and is disabled, with a note, when the [artists folder](artist-backgrounds.md) has no image for the song's artist.
+The **Style** chips (**Encore Classic**, **Classic**, **Vibrant**, **Blend** and **Handwritten**) choose the look of the clip: the Encore Classic layout (with the next song in the corner when the clip reaches the last 10% of the song), the dark Classic layout over blurred art, the colourful Vibrant layout, the Blend layout with the cover dissolving into its own colours, or the Handwritten layout with the lyrics as a page of handwriting. The panel starts on the style of the layout on screen. Everything else in the section starts at the display's current setting:
+- **Lyrics** (**Left**, **Center**, **Right**) and **Flow** (**Classic**, **Stacked**): the lyric alignment and flow of the Encore Classic and Blend styles; the alignment starts at the live setting of the chosen style's layout. Disabled for the other styles. The Handwritten style has **Writing** (**Ahead**, **Highlight**, **Live**) in place of the flow: whether each line is written while the one before it is sung, likewise with a highlighter drawn over the line being sung, or written as it is sung itself.
+- **Motion**: the moving backdrop, or a still one when off. The Blend style is always still. In the Handwritten style the switch sets whether lines are written out or fade in whole.
+- **Artist background**: the artist image as the background; it starts at the live setting of the chosen style's layout and is disabled for the Blend and Handwritten styles, which have no artist background, and, with a note, when the [artists folder](artist-backgrounds.md) has no image for the song's artist.
 - **Album colours**: [album colours](layouts.md#album-colours), taken from the artist image when it is the clip's background and from the cover otherwise, or the plain look when off.
 
 Encore Classic clips also follow the display's skip-button setting (`s`), and every clip sets its text as the display does when the panel opens: in the [display font](layouts.md#display-font) with its [text sizes](configuration.md#text-sizes), and with the [Up next card's](configuration.md#up-next-card) font and size. Sizes are multipliers, so they look the same at every format's resolution.

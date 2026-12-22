@@ -94,7 +94,7 @@ jobs:
           strip "${stage}/encore"
           install -m 644 encore.desktop README.md LICENSE "${stage}/"
           install -m 755 packaging/install.sh "${stage}/install.sh"
-          install -m 644 assets/font/OFL-Figtree.txt assets/font/OFL-LexendDeca.txt "${stage}/licenses/"
+          install -m 644 assets/font/OFL-Caveat.txt assets/font/OFL-Figtree.txt assets/font/OFL-LexendDeca.txt "${stage}/licenses/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           rm -rf "${stage}"
           tar -tzvf "dist/${name}.tar.gz"

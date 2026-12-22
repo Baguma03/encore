@@ -51,18 +51,23 @@ const STARTER: &str = r#"# Encore configuration.
 # artists folder.
 # artists_online = true
 
-# Encore Classic layout lyrics alignment: "left", "center", "right" or "right-left" (the right-hand
-# column with left-aligned lines).
+# Lyrics alignment in the Encore Classic and Blend layouts: "left", "center", "right" or "right-left"
+# (the right-hand column with left-aligned lines).
 # lyrics_align = "right"
 
-# How the Encore Classic layout's synced lyrics move: "classic", "stacked" or "scrolling".
+# How synced lyrics move in the Encore Classic and Blend layouts: "classic", "stacked" or "scrolling".
 # lyrics_flow = "stacked"
+
+# When the Handwritten layout writes each line: "ahead" (while the line before it is sung),
+# "highlight" (likewise, with a highlighter drawn over the line being sung) or "live" (as it is
+# sung itself).
+# lyrics_writing = "ahead"
 
 # Moving album art backdrop.
 # motion = true
 
-# Artist image as the background in every layout. Left unset, it is on for the Encore Classic layout
-# and off for the others.
+# Artist image as the background in every layout that can show it. Left unset, it is on for the
+# Encore Classic layout and off for the others.
 # artist_bg = true
 
 # Text, icons and bars take their colours from the album art.
@@ -184,6 +189,11 @@ const TOP_KEYS: &[(&str, &str, Kind)] = &[
         "lyrics_flow",
         "ENCORE_LYRICS_FLOW",
         Kind::Choice(&["classic", "stacked", "scrolling"]),
+    ),
+    (
+        "lyrics_writing",
+        "ENCORE_LYRICS_WRITING",
+        Kind::Choice(&["ahead", "highlight", "live"]),
     ),
     ("motion", "ENCORE_MOTION", Kind::Bool),
     ("artist_bg", "ENCORE_ARTIST_BG", Kind::Bool),
@@ -364,6 +374,7 @@ mod tests {
             artists_online = false
             lyrics_align = "right-left"
             lyrics_flow = "scrolling"
+            lyrics_writing = "live"
             motion = false
             artist_bg = true
             tint = false
@@ -391,6 +402,7 @@ mod tests {
             ("ENCORE_ARTISTS_ONLINE", "off"),
             ("ENCORE_LYRICS_ALIGN", "right-left"),
             ("ENCORE_LYRICS_FLOW", "scrolling"),
+            ("ENCORE_LYRICS_WRITING", "live"),
             ("ENCORE_MOTION", "off"),
             ("ENCORE_ARTIST_BG", "on"),
             ("ENCORE_TINT", "off"),

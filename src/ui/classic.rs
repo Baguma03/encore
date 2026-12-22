@@ -20,7 +20,7 @@ use super::{
     FULL_UV,
 };
 use crate::art::ArtTextures;
-use crate::config::TextSizes;
+use crate::config::{LyricsAlign, TextSizes};
 use crate::export::Aspect;
 use crate::layout::LayoutSpec;
 use crate::player::{Command, PlayState, SongInfo};
@@ -31,8 +31,11 @@ pub static LAYOUT: LayoutSpec = LayoutSpec {
     draw,
     aspects: &Aspect::ALL,
     artist_bg: false,
+    artist_image: true,
     aligns_lyrics: false,
+    lyrics_align: LyricsAlign::Right,
     flows_lyrics: false,
+    writes_lyrics: false,
     animated_backdrop: true,
 };
 

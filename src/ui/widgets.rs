@@ -3,11 +3,13 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
-use egui::epaint::{Mesh, PathStroke};
+use egui::epaint::{Mesh, PathStroke, TextShape};
 use egui::{
-    Color32, CursorIcon, Galley, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2,
+    Color32, CursorIcon, FontId, Galley, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    Vec2,
 };
 
+use super::fit_text;
 use super::scheme::Ink;
 
 /// Cubic ease-in-out of `t` in `0.0..=1.0`.
@@ -92,6 +94,82 @@ pub fn paint_blurred_galley(
     }
 }
 
+/// Length of the fade at the end of a cut [`Heading`], relative to its font size.
+const CUT_FADE: f32 = 2.5;
+
+/// A title or artist on one line, which shrinks to fit down to a smallest size. What is still
+/// too long then fades out at the end.
+pub struct Heading {
+    pub galley: Arc<Galley>,
+    /// Font size it came out at.
+    pub size: f32,
+    /// Widest it may show. A longer text has faded out by there.
+    width: f32,
+}
+
+impl Heading {
+    /// Lays out `text` at `size`, shrunk to fit `width` but not below `min`.
+    pub fn new(
+        painter: &Painter,
+        text: &str,
+        font: fn(f32) -> FontId,
+        [size, min]: [f32; 2],
+        width: f32,
+        color: Color32,
+    ) -> Self {
+        let galley = fit_text(painter, text, font, size, width, color);
+        let fitted = galley.job.sections.first();
+        let fitted = fitted.map_or(size, |s| s.format.font_id.size);
+        if fitted >= min {
+            return Self {
+                galley,
+                size: fitted,
+                width,
+            };
+        }
+        let mut galley = painter.layout_no_wrap(text.to_owned(), font(min), color);
+        if galley.size().x > width {
+            fade_end(Arc::make_mut(&mut galley), width, min * CUT_FADE);
+        }
+        Self {
+            galley,
+            size: min,
+            width,
+        }
+    }
+
+    pub fn is_cut(&self) -> bool {
+        self.galley.size().x > self.width
+    }
+
+    pub fn shown_width(&self) -> f32 {
+        self.galley.size().x.min(self.width)
+    }
+
+    /// Paints it from its top left at opacity `alpha`.
+    pub fn paint(&self, painter: &Painter, pos: Pos2, alpha: f32) {
+        let mut clip = painter.clip_rect();
+        if self.is_cut() {
+            clip.max.x = clip.max.x.min(pos.x + self.width);
+        }
+        let shape = TextShape::new(pos, Arc::clone(&self.galley), Color32::WHITE);
+        painter
+            .with_clip_rect(clip)
+            .add(shape.with_opacity_factor(alpha));
+    }
+}
+
+/// Fades the letters of a one-row galley out over the last `soft` before `end`.
+fn fade_end(galley: &mut Galley, end: f32, soft: f32) {
+    for placed in &mut galley.rows {
+        let offset = placed.pos.x;
+        for vertex in &mut Arc::make_mut(&mut placed.row).visuals.mesh.vertices {
+            let left = end - (offset + vertex.pos.x);
+            vertex.color = vertex.color.gamma_multiply((left / soft).clamp(0.0, 1.0));
+        }
+    }
+}
+
 /// Paints a galley laid out in white, tinted by `color`, smeared vertically over `length` as
 /// if moving fast; sharp when `length` is below half a point.
 pub fn paint_smeared_galley(
@@ -126,11 +204,23 @@ pub fn paint_text_shadow(
     alpha: f32,
     radius: f32,
 ) {
+    paint_text_halo(painter, pos, galley, Color32::BLACK, alpha, radius);
+}
+
+/// [`paint_text_shadow`] in any `color`, for example a light one behind dark text.
+pub fn paint_text_halo(
+    painter: &Painter,
+    pos: Pos2,
+    galley: &Arc<Galley>,
+    color: Color32,
+    alpha: f32,
+    radius: f32,
+) {
     const TAPS: usize = 8;
     if alpha <= 0.0 {
         return;
     }
-    let tap = Color32::BLACK.gamma_multiply((alpha / TAPS as f32).clamp(0.0, 1.0));
+    let tap = color.gamma_multiply((alpha / TAPS as f32).clamp(0.0, 1.0));
     for ring in [0.5, 1.0] {
         for k in 0..TAPS {
             let angle = TAU * (k as f32 + ring) / TAPS as f32;
@@ -415,6 +505,41 @@ pub fn paint_seek_bar(painter: &Painter, track: Rect, shown: f32, hover: f32, in
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::display_bold;
+
+    #[test]
+    fn long_headings_stop_shrinking_and_fade_out() {
+        let color = Color32::from_rgb(28, 28, 32);
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let new = |text: &str| {
+                Heading::new(
+                    ui.painter(),
+                    text,
+                    display_bold,
+                    [100.0, 50.0],
+                    800.0,
+                    color,
+                )
+            };
+            let short = new("Hello");
+            assert_eq!((short.size, short.is_cut()), (100.0, false));
+            let shrunk = new("Sweet Dreams Are Made of");
+            assert!(shrunk.size < 100.0 && shrunk.size >= 50.0 && !shrunk.is_cut());
+            let long = new("Money Trees (feat. Jay Rock) [Remastered Edition]");
+            assert_eq!((long.size, long.is_cut()), (50.0, true));
+            let row = &long.galley.rows[0].row;
+            for v in &row.visuals.mesh.vertices {
+                if v.pos.x >= 800.0 {
+                    assert_eq!(v.color.a(), 0);
+                } else if v.pos.x < 800.0 - 50.0 * CUT_FADE {
+                    assert_eq!(v.color, color);
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn ease_endpoints_and_midpoint() {

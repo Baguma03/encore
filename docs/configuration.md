@@ -4,12 +4,13 @@
 Startup settings live in `~/.config/encore/config.toml` (`$XDG_CONFIG_HOME/encore/config.toml` when `XDG_CONFIG_HOME` is set). On first launch Encore writes a starter file there with every setting commented out at its default; an existing file is never overwritten. Every key is optional:
 
 ```toml
-layout = "encore-classic"   # encore-classic | classic | vibrant
+layout = "encore-classic"   # encore-classic | classic | vibrant | blend | handwritten
 lyrics = true
 lyrics_online = true        # LRCLIB and KuGou lookups
 artists_online = true       # TheAudioDB and Deezer artist image lookups
 lyrics_align = "right-left" # left | center | right | right-left
 lyrics_flow = "scrolling"   # classic | stacked | scrolling
+lyrics_writing = "live"     # ahead | highlight | live
 motion = true
 artist_bg = true            # unset: on for Encore Classic, off for the others
 tint = true
@@ -40,14 +41,15 @@ Environment variables override the [configuration file](#configuration-file). Th
 | `MPD_PORT` | MPD server port. Defaults to `6600`. |
 | `MPD_MUSIC_DIR` | The MPD music directory. Enables sidecar lyrics files next to the audio files and audio in exported clips. If unset, `music_directory` is read from `$XDG_CONFIG_HOME/mpd/mpd.conf` (`~/.config/mpd/mpd.conf` when unset), `~/.mpdconf`, or `/etc/mpd.conf`, whichever exists first. |
 | `ENCORE_EXPORT_DIR` | Output folder for exported clips. Defaults to `~/Videos/encore`. |
-| `ENCORE_LAYOUT` | `encore-classic`, `classic` or `vibrant`. Defaults to `encore-classic`. |
+| `ENCORE_LAYOUT` | `encore-classic`, `classic`, `vibrant`, `blend` or `handwritten`. Defaults to `encore-classic`. |
 | `ENCORE_LYRICS` | `on` or `off`. Defaults to `on`. |
-| `ENCORE_MOTION` | `on` or `off`: the moving backdrop. Defaults to `on`. |
-| `ENCORE_ARTIST_BG` | `on` or `off`: the artist background in every layout. Defaults to on for the Encore Classic layout and off for the others. |
+| `ENCORE_LYRICS_WRITING` | `ahead`, `highlight` or `live`: whether the Handwritten layout writes each line while the one before it is sung, does so and draws a highlighter over the line being sung, or writes each line as it is sung itself. Defaults to `ahead`. |
+| `ENCORE_MOTION` | `on` or `off`: the moving backdrop, and the writing of the Handwritten layout's lyrics. Defaults to `on`. |
+| `ENCORE_ARTIST_BG` | `on` or `off`: the artist background in every layout that can show it (Blend and Handwritten always use the cover). Defaults to on for the Encore Classic layout and off for the others. |
 | `ENCORE_TINT` | `on` or `off`: [album colours](layouts.md#album-colours) for text, icons and bars. Defaults to `on`. |
 | `ENCORE_SKIP_BUTTONS` | `on` or `off`: previous/next buttons beside the Encore Classic layout's progress bar. Defaults to `on`. |
-| `ENCORE_LYRICS_ALIGN` | `left`, `center`, `right` or `right-left` (the right-hand column with left-aligned lines): alignment of the Encore Classic layout's lyrics. Defaults to `right`. |
-| `ENCORE_LYRICS_FLOW` | `classic`, `stacked` or `scrolling`: how the Encore Classic layout's synced lyrics move. Defaults to `stacked`. |
+| `ENCORE_LYRICS_ALIGN` | `left`, `center`, `right` or `right-left` (the right-hand column with left-aligned lines): alignment of the lyrics in the Encore Classic and Blend layouts. Defaults to `right` in both. |
+| `ENCORE_LYRICS_FLOW` | `classic`, `stacked` or `scrolling`: how synced lyrics move in the Encore Classic and Blend layouts. Defaults to `stacked`. |
 | `ENCORE_ARTISTS_ONLINE` | Set to `0`, `off`, `false` or `no` to disable online [artist image](artist-backgrounds.md) lookups (TheAudioDB and Deezer). Enabled by default. |
 | `ENCORE_LYRICS_ONLINE` | Set to `0`, `off`, `false` or `no` to disable online lookups (LRCLIB and KuGou) and the lyrics manager's search. Enabled by default. |
 | `ENCORE_SOURCE` | `auto`, `mpd` or `mpris` (case-insensitive): [where playback is read from](players.md#source). Defaults to `auto`. |

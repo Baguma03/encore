@@ -1,0 +1,2799 @@
+//! Layout that looks like a page of handwriting: one muted colour from the cover with a trace of
+//! paper grain, a small cover with the title and artist at the top, and the lyrics below it in
+//! Caveat, written out letter by letter. The pen works one line ahead: the line being sung stays
+//! in one place, larger and brightest, with the one before it above and the next one written
+//! below it, and the three move up a line at a time. Alternatively each line is written as it is
+//! sung, and a full page clears for the next. What shows depends only on the playback position,
+//! so a pause stops the pen, a seek lands on the lines as written by then, and exported clips
+//! match the display. In wide windows everything keeps to the left half.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::sync::Arc;
+
+use egui::emath::TSTransform;
+use egui::epaint::text::{Glyph, PlacedRow};
+use egui::epaint::{Galley, Mesh, TextShape, Vertex};
+use egui::{
+    Color32, ColorImage, FontFamily, FontId, Id, Painter, Pos2, Rect, Sense, TextureHandle,
+    TextureOptions, Vec2,
+};
+use encore::lyrics::{Lyrics, LyricsState};
+
+use super::backdrop::grain;
+use super::classic;
+use super::flowing_lyrics::{trio_scale, SIDE_SCALE, STACK_SCROLL};
+use super::fonts::HANDWRITING;
+use super::scheme::{contrast, from_hsl, mix, to_hsl, Ink};
+use super::up_next::{self, UpNext};
+use super::widgets::{ease, lerp, Heading};
+use super::{display_bold, display_light, fit_text, with_alpha, View};
+use crate::art::ArtTextures;
+use crate::config::{LyricsAlign, LyricsWriting};
+use crate::export::Aspect;
+use crate::layout::LayoutSpec;
+use crate::player::{Command, PlayState, SongInfo};
+
+pub static LAYOUT: LayoutSpec = LayoutSpec {
+    id: "handwritten",
+    name: "Handwritten",
+    draw,
+    aspects: &Aspect::ALL,
+    artist_bg: false,
+    artist_image: false,
+    aligns_lyrics: false,
+    lyrics_align: LyricsAlign::Left,
+    flows_lyrics: false,
+    writes_lyrics: true,
+    animated_backdrop: false,
+};
+
+/// Colour of the writing.
+const INK: Color32 = Color32::from_rgb(0xf8, 0xf3, 0xe9);
+/// Page colour without album colours or art.
+const PLAIN_PAPER: Color32 = Color32::from_rgb(0x5b, 0x54, 0x4b);
+/// Contrast the ink keeps against the page, which leaves the fainter lines readable.
+const INK_CONTRAST: f32 = 6.0;
+/// HSL lightness range and highest saturation of the page.
+const PAPER_LIGHTNESS: [f32; 2] = [0.25, 0.37];
+const PAPER_SATURATION: f32 = 0.4;
+
+/// Title and artist sizes beside the cover, relative to the window's shorter side.
+const TITLE_SIZE: f32 = 0.036;
+const ARTIST_SIZE: f32 = 0.029;
+/// The artist's name signed under the lyrics, relative to the window's shorter side, and the
+/// largest it gets.
+const SIGNATURE_SIZE: f32 = 0.05;
+const MAX_SIGNATURE: f32 = 0.08;
+/// The date and time, relative to the window's shorter side.
+const CLOCK_SIZE: f32 = 0.024;
+/// Smallest a long title, artist or signature shrinks, relative to its set size.
+const MIN_HEADING: f32 = 0.75;
+/// Distance from the header to the page.
+const PAGE_GAP: f32 = 0.07;
+/// Distance from the cover to the title and artist.
+const HEADER_GAP: f32 = 0.025;
+
+/// Largest lyrics, relative to the window's shorter side, at the default size setting.
+const LYRICS_SIZE: f32 = 0.079;
+/// Right edge of everything on the page in wide windows, relative to the window.
+const LEFT_HALF: f32 = 0.48;
+/// Smallest title on the page of a song without lyrics before it wraps, relative to the
+/// window's shorter side.
+const MIN_TITLE: f32 = 0.055;
+
+/// Room above the line being sung when the pen works ahead, relative to the largest lyrics, and
+/// the most of the page's height it takes.
+const ABOVE: f32 = 2.5;
+const ABOVE_SHARE: f32 = 0.36;
+/// Largest share of a line's time the lines take to move up, and the share of that after which
+/// the pen starts on the next one.
+const GLIDE_SHARE: f64 = 0.45;
+const PEN_WAIT: f64 = 0.4;
+/// Height over which lines dissolve above the page's top edge and at its bottom one, relative to
+/// the font size, and the most of the space under the header it takes.
+const TOP_EDGE: f32 = 0.6;
+const EDGE: f32 = 0.2;
+const TOP_EDGE_SHARE: f32 = 0.8;
+
+/// The highlighter: seconds a stroke as wide as the page takes, the shortest stroke, the lift
+/// between two rows, and the largest share of a line's time until it is done.
+const MARK_TIME: f64 = 0.55;
+const MIN_MARK: f64 = 0.16;
+const MARK_LIFT: f64 = 0.05;
+const MARK_SHARE: f64 = 0.4;
+/// Reach of a stroke above and below the baseline and past the text, relative to the font size.
+const MARK_ABOVE: f32 = 0.67;
+const MARK_BELOW: f32 = 0.18;
+const MARK_REACH: f32 = 0.14;
+/// Opacity of a stroke, and of its denser ends.
+const MARK_ALPHA: f32 = 0.88;
+const MARK_DENSE: f32 = 0.98;
+/// Writing on a stroke.
+const MARKED_INK: Color32 = Color32::from_rgb(0x24, 0x20, 0x1c);
+/// HSL of the stroke without album colours or for a grey cover, and the lightness and range of
+/// saturation of others.
+const PLAIN_MARK: [f32; 3] = [70.0, 0.55, 0.74];
+const MARK_LIGHTNESS: f32 = 0.74;
+const MARK_SATURATION: [f32; 2] = [0.42, 0.68];
+
+/// Most steps on a page: lines, or groups of lines sung together.
+const PAGE_STEPS: usize = 4;
+/// Distance between the rows of a wrapped line, and the space between lines on top of that,
+/// relative to the font size.
+const ROW_PITCH: f32 = 0.98;
+const LINE_GAP: f32 = 0.46;
+/// Smallest writing relative to the largest, before pages are broken up instead.
+const MIN_SIZE: f32 = 0.62;
+/// Font size words are measured at.
+const MEASURE_SIZE: f32 = 64.0;
+
+/// Letters written a second when there is no hurry.
+const PEN_SPEED: f64 = 11.0;
+/// Largest share of a line's time spent writing the next one.
+const WRITING_SHARE: f64 = 0.7;
+/// For lines written as they are sung: the seconds they start early, the shortest time to write
+/// one, and the share of its time that may take.
+const LIVE_LEAD: f64 = 0.15;
+const MIN_WRITING: f64 = 0.3;
+const MAX_LIVE_SHARE: f64 = 0.78;
+/// Seconds the first line is finished ahead of its time, and a line after a gap or a line held
+/// for more than [`LONG_LINE`] seconds, which would otherwise wait for long.
+const FIRST_AHEAD: f64 = 1.0;
+const GAP_AHEAD: f64 = 1.75;
+const LONG_LINE: f64 = 8.0;
+/// Longest time in seconds lines take to clear off the page, and the most of a line's time.
+const CLEAR: f64 = 0.25;
+const CLEAR_SHARE: f64 = 0.2;
+/// Longest time in seconds for a line to fade once sung.
+const FADE: f64 = 0.35;
+/// Seconds for a line to appear without motion.
+const STILL_FADE: f64 = 0.25;
+/// Opacity of the lines still to come and of those already sung.
+const UPCOMING_ALPHA: f32 = 0.66;
+const SUNG_ALPHA: f32 = 0.36;
+/// Seconds between the title and the artist being written.
+const TITLE_REST: f64 = 0.3;
+
+/// Width of the soft edge at the pen, how far letters may reach past their own space, and the
+/// lean of the edge, which follows the script's. The first two are relative to the font size.
+const PEN_SOFTNESS: f32 = 0.4;
+const OVERHANG: f32 = 0.3;
+const SLANT: f32 = 0.2;
+
+/// Seconds for the title to move between the header and the page.
+const TITLE_MOVE: f32 = 0.35;
+/// Opacity of the artist, the date and the time.
+const QUIET_ALPHA: f32 = 0.75;
+
+fn handwriting(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(HANDWRITING.into()))
+}
+
+/// Draws the layout and returns the command a click asked for, if any.
+pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
+    let screen = ui.max_rect();
+    let id = Id::unique("handwritten-layout");
+    let background = (!view.capture).then(|| ui.interact(screen, id, Sense::click()));
+    let background_click = || {
+        background
+            .as_ref()
+            .is_some_and(|r| r.clicked())
+            .then_some(Command::TogglePause)
+    };
+    let painter = ui.painter_at(screen);
+    let unit = screen.width().min(screen.height());
+
+    painter.rect_filled(screen, 0.0, page_colour(view));
+    paint_paper_grain(&painter, screen);
+
+    let ink = Ink {
+        text: INK,
+        soft: INK,
+        track: with_alpha(INK, 0.16),
+    };
+    let up_next = UpNext::new(ui, screen, view);
+    let sheet = Sheet::new(&painter, screen, &up_next, view);
+
+    let show_clock = view.show_clock && !view.capture;
+    let clock_t = ease(
+        ui.ctx()
+            .animate_bool_with_time(id.with("clock"), show_clock, 0.4),
+    );
+    paint_clock(&painter, &sheet, unit, view, clock_t);
+
+    let Some(song) = view.player.current.as_ref() else {
+        let text = if view.player.connected {
+            "Nothing playing"
+        } else {
+            view.player.waiting_text()
+        };
+        let size = unit * LYRICS_SIZE;
+        let width = sheet.page.width();
+        let galley = fit_text(&painter, text, handwriting, size, width, INK);
+        let pos = Pos2::new(
+            sheet.page.left(),
+            sheet.page.center().y - galley.size().y / 2.0,
+        );
+        painter.galley(pos, galley, INK);
+        return background_click();
+    };
+
+    // Without lyrics the title moves from beside the cover onto the page.
+    let written = ease(ui.ctx().animate_bool_with_time(
+        id.with("title-page"),
+        !has_lyrics(view),
+        TITLE_MOVE,
+    ));
+    paint_header(&painter, &sheet, unit, view, 1.0 - written);
+    if written > 0.0 {
+        paint_title_page(&painter, &sheet, unit, view, song, written);
+    }
+    if written < 1.0 {
+        paint_lyrics(&painter, &sheet, unit, view, song, 1.0 - written);
+        if matches!(view.lyrics, LyricsState::Found(_)) {
+            paint_signature(&painter, &sheet, &song.artist, 1.0 - written);
+        }
+    }
+    up_next.paint(
+        &painter,
+        view,
+        &up_next::Colors::from_ink(&ink, QUIET_ALPHA, 0.0),
+    );
+
+    background_click()
+}
+
+/// Whether the page shows lyrics, or is waiting for them, rather than the title.
+fn has_lyrics(view: &View) -> bool {
+    view.lyrics_enabled
+        && match &view.lyrics {
+            LyricsState::Loading => true,
+            LyricsState::NotFound => false,
+            LyricsState::Found(lyrics) => match lyrics.as_ref() {
+                Lyrics::Synced(lines) => lines.iter().any(|l| !l.text.trim().is_empty()),
+                Lyrics::Plain(lines) => lines.iter().any(|l| !l.trim().is_empty()),
+            },
+        }
+}
+
+/// Where the parts of the page go.
+struct Sheet {
+    /// Right edge of the clock.
+    right: f32,
+    cover: Rect,
+    /// The title and artist beside the cover.
+    header: Option<[Heading; 2]>,
+    /// The page under the header, where the lyrics are written.
+    page: Rect,
+    /// Baseline of the signature under the page, and its font size.
+    signature: f32,
+    signature_size: f32,
+    /// Baseline of the clock, and its largest width.
+    footer: f32,
+    clock_width: f32,
+}
+
+impl Sheet {
+    /// In wide windows everything but the clock and the Up next card keeps to the left half. In
+    /// tall and square ones, or with a card enlarged into the left half, the header moves down
+    /// below the card while it shows. The lyrics keep clear of the card and the header's lower
+    /// place throughout, so the writing holds still.
+    fn new(painter: &Painter, screen: Rect, up_next: &UpNext, view: &View) -> Self {
+        let (w, h) = (screen.width(), screen.height());
+        let unit = w.min(h);
+        let wide = w > h * 1.2;
+        let side = if wide { w * 0.065 } else { w * 0.08 };
+        let left = screen.left() + side;
+        let right = screen.right() - side;
+        let page_right = if wide {
+            screen.left() + w * LEFT_HALF
+        } else {
+            right
+        };
+        let cover = unit * if wide { 0.125 } else { 0.14 };
+        let top = screen.top() + if wide { h * 0.07 } else { unit * 0.075 };
+        let card = up_next.rect();
+        let gap = unit * 0.035;
+        let (header_top, lowest) = if wide && card.left() - gap >= page_right {
+            (top, top)
+        } else {
+            let lowest = top.max(card.bottom() + gap);
+            (up_next.clear_below(top, gap), lowest)
+        };
+        let cover = Rect::from_min_size(Pos2::new(left, header_top), Vec2::splat(cover));
+
+        let width = page_right - cover.right() - unit * HEADER_GAP;
+        let header = view.player.current.as_ref().map(|song| {
+            let fit = |text: &str, font: fn(f32) -> FontId, size: f32| {
+                let sizes = [size, size * MIN_HEADING];
+                Heading::new(painter, text, font, sizes, width, INK)
+            };
+            let title_size = unit * TITLE_SIZE * view.sizes.title;
+            let title = fit(&song.title, display_bold, title_size);
+            // The artist shrinks along with a long title, to stay the smaller of the two.
+            let artist_size = unit * ARTIST_SIZE * view.sizes.artist * title.size / title_size;
+            [title, fit(&song.artist, display_light, artist_size)]
+        });
+        let text: f32 = header.iter().flatten().map(|h| h.galley.size().y).sum();
+        let page_top = lowest + cover.height().max(text + unit * 0.004) + unit * PAGE_GAP;
+        // As far from the bottom edge as the cover is from the top one.
+        let footer = screen.bottom() - (top - screen.top());
+        let signature_size = unit * (SIGNATURE_SIZE * view.sizes.artist).min(MAX_SIGNATURE);
+        // On the clock's line in wide windows, which have the clock on the other side, and above
+        // it in others.
+        let signature = if wide {
+            footer
+        } else {
+            footer - unit * (0.02 + CLOCK_SIZE * view.sizes.clock) - signature_size * 0.3
+        };
+        let bottom = signature - signature_size * 1.1;
+        Self {
+            right,
+            cover,
+            header,
+            page: Rect::from_min_max(Pos2::new(left, page_top), Pos2::new(page_right, bottom)),
+            signature,
+            signature_size,
+            footer,
+            clock_width: right - if wide { page_right + gap } else { left },
+        }
+    }
+}
+
+/// The page's colour: the cover's, or plain paper with album colours off, cross-fading between
+/// songs.
+fn page_colour(view: &View) -> Color32 {
+    let of = |art: Option<&ArtTextures>| match art.filter(|_| view.tint) {
+        Some(art) => paper(art.dominant, most_vivid(&art.palette)),
+        None => PLAIN_PAPER,
+    };
+    let current = of(view.art.current);
+    match view.art.previous.filter(|_| view.art.fade < 1.0) {
+        Some(previous) => mix(current, of(Some(previous)), view.art.fade),
+        None => current,
+    }
+}
+
+/// The palette's most colourful entry, with some preference for the more prominent ones, which
+/// come first.
+fn most_vivid(palette: &[Color32]) -> Option<Color32> {
+    let score = |i: usize, c: Color32| {
+        let [_, s, l] = to_hsl(c);
+        s * (1.0 - (2.0 * l - 1.0).abs()) / (1.0 + 0.25 * i as f32)
+    };
+    let scored = palette.iter().enumerate().map(|(i, c)| (score(i, *c), *c));
+    scored.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c)| c)
+}
+
+/// A muted shade for the page, dark enough for the ink: the hue of the cover's most vivid
+/// colour, at a strength and lightness halfway between it and the cover's average. Mixing the
+/// two as colours could give a hue the cover doesn't have.
+fn paper(average: Color32, vivid: Option<Color32>) -> Color32 {
+    let [_, average_s, average_l] = to_hsl(average);
+    let [h, vivid_s, vivid_l] = to_hsl(vivid.unwrap_or(average));
+    let (s, l) = ((average_s + vivid_s) / 2.0, (average_l + vivid_l) / 2.0);
+    let [low, high] = PAPER_LIGHTNESS;
+    let paper = from_hsl([h, s.min(PAPER_SATURATION), l.clamp(low, high)]);
+    (0..=20)
+        .map(|step| mix(Color32::BLACK, paper, step as f32 / 20.0))
+        .find(|c| contrast(INK, *c) >= INK_CONTRAST)
+        .unwrap_or(Color32::BLACK)
+}
+
+/// The highlighter's colour, cross-fading between songs like the page.
+fn mark_colour(view: &View) -> Color32 {
+    let of = |art: Option<&ArtTextures>| marker(art.filter(|_| view.tint).map(|a| &a.palette[..]));
+    let current = of(view.art.current);
+    match view.art.previous.filter(|_| view.art.fade < 1.0) {
+        Some(previous) => mix(current, of(Some(previous)), view.art.fade),
+        None => current,
+    }
+}
+
+/// A soft marker shade: a second hue of the cover's when it has one that differs clearly from
+/// the page's, else the page's own, much lighter than the page.
+fn marker(palette: Option<&[Color32]>) -> Color32 {
+    let vivid = palette.and_then(most_vivid).map(to_hsl);
+    let Some([hue, saturation, _]) = vivid.filter(|[_, s, _]| *s >= 0.15) else {
+        return from_hsl(PLAIN_MARK);
+    };
+    let apart = |h: f32| {
+        let d = (h - hue).rem_euclid(360.0);
+        d.min(360.0 - d)
+    };
+    let second = palette.unwrap_or_default().iter().map(|c| to_hsl(*c));
+    let second = second
+        .filter(|[h, s, l]| apart(*h) >= 40.0 && *s >= 0.3 && (0.2..0.9).contains(l))
+        .max_by(|a, b| a[1].total_cmp(&b[1]));
+    let [hue, saturation, _] = second.unwrap_or([hue, saturation, 0.0]);
+    let [low, high] = MARK_SATURATION;
+    from_hsl([hue, saturation.clamp(low, high), MARK_LIGHTNESS])
+}
+
+/// Side of the tiled paper texture in pixels.
+const PAPER_TILE: usize = 256;
+
+/// Lightness of the paper texture at a texel, in 8-bit levels around zero: fine grain over
+/// broad, soft unevenness.
+fn paper_texel(x: usize, y: usize) -> i32 {
+    const CELL: usize = 8;
+    let coarse = |cx: usize, cy: usize| {
+        let cells = PAPER_TILE / CELL;
+        f32::from(grain(
+            (cx % cells) as u32 + 7919,
+            (cy % cells) as u32 + 104_729,
+        )) - 1.0
+    };
+    let (cx, cy) = (x / CELL, y / CELL);
+    let (tx, ty) = (
+        (x % CELL) as f32 / CELL as f32,
+        (y % CELL) as f32 / CELL as f32,
+    );
+    let row = |cy| coarse(cx, cy) * (1.0 - tx) + coarse(cx + 1, cy) * tx;
+    let soft = row(cy) * (1.0 - ty) + row(cy + 1) * ty;
+    let fine = f32::from(grain(x as u32, y as u32)) - 1.0;
+    (fine * 2.0 + soft).round() as i32
+}
+
+fn paint_paper_grain(painter: &Painter, rect: Rect) {
+    let ctx = painter.ctx();
+    let id = Id::unique("handwritten-paper");
+    let texture = ctx
+        .data_mut(|d| d.get_temp::<TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let pixels = (0..PAPER_TILE * PAPER_TILE)
+                .map(|i| {
+                    let v = paper_texel(i % PAPER_TILE, i / PAPER_TILE);
+                    let level = v.unsigned_abs() as u8;
+                    if v > 0 {
+                        // Zero alpha in premultiplied colour blends additively.
+                        Color32::from_rgba_premultiplied(level, level, level, 0)
+                    } else {
+                        Color32::from_black_alpha(level * 2)
+                    }
+                })
+                .collect();
+            let image = ColorImage::new([PAPER_TILE; 2], pixels);
+            let options = TextureOptions::NEAREST_REPEAT;
+            let texture = ctx.load_texture("handwritten-paper", image, options);
+            ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+            texture
+        });
+    // One texel per physical pixel.
+    let scale = ctx.pixels_per_point() / PAPER_TILE as f32;
+    let uv = Rect::from_min_max(
+        (rect.min.to_vec2() * scale).to_pos2(),
+        (rect.max.to_vec2() * scale).to_pos2(),
+    );
+    painter.image(texture.id(), rect, uv, Color32::WHITE);
+}
+
+/// The cover with the title and artist beside it, the text at opacity `alpha`.
+fn paint_header(painter: &Painter, sheet: &Sheet, unit: f32, view: &View, alpha: f32) {
+    classic::paint_art(painter, sheet.cover, view, 0.08);
+    let Some([title, artist]) = sheet.header.as_ref().filter(|_| alpha > 0.0) else {
+        return;
+    };
+    let x = sheet.cover.right() + unit * HEADER_GAP;
+    let gap = unit * 0.004;
+    // Large text runs past the cover downwards only.
+    let height = title.galley.size().y + gap + artist.galley.size().y;
+    let top = (sheet.cover.center().y - height / 2.0).max(sheet.cover.top());
+    let artist_top = top + title.galley.size().y + gap;
+    title.paint(painter, Pos2::new(x, top), alpha);
+    artist.paint(painter, Pos2::new(x, artist_top), alpha * QUIET_ALPHA);
+}
+
+/// Distance from a one-line galley's top to its baseline.
+fn baseline(galley: &Galley) -> f32 {
+    let row = galley.rows.first();
+    let glyph = row.and_then(|r| Some((r, r.glyphs.first()?)));
+    glyph.map_or(galley.size().y, |(r, g)| r.pos.y + g.pos.y)
+}
+
+/// The artist's name signed at the page's bottom right at opacity `alpha`.
+fn paint_signature(painter: &Painter, sheet: &Sheet, artist: &str, alpha: f32) {
+    if artist.trim().is_empty() {
+        return;
+    }
+    let text = format!("— {artist}");
+    let width = sheet.page.width();
+    let sizes = [sheet.signature_size, sheet.signature_size * MIN_HEADING];
+    let name = Heading::new(painter, &text, handwriting, sizes, width, INK);
+    let x = sheet.page.right() - name.shown_width();
+    let pos = Pos2::new(x, sheet.signature - baseline(&name.galley));
+    name.paint(painter, pos, QUIET_ALPHA * alpha);
+}
+
+/// The date and time at the bottom right at opacity `alpha`.
+fn paint_clock(painter: &Painter, sheet: &Sheet, unit: f32, view: &View, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let text = view.now.format("%a %-d %b  %H:%M").to_string();
+    let size = unit * CLOCK_SIZE * view.sizes.clock;
+    let galley = fit_text(painter, &text, display_light, size, sheet.clock_width, INK);
+    let x = sheet.right - galley.size().x;
+    let pos = Pos2::new(x, sheet.footer - baseline(&galley));
+    painter.galley_with_override_text_color(pos, galley, with_alpha(INK, QUIET_ALPHA * alpha));
+}
+
+/// The title and artist written large as the song starts, for a song without lyrics.
+fn paint_title_page(
+    painter: &Painter,
+    sheet: &Sheet,
+    unit: f32,
+    view: &View,
+    song: &SongInfo,
+    alpha: f32,
+) {
+    let area = sheet.page;
+    let words = Words::measure(painter, &song.title);
+    let artist_size = |title: f32| (unit * 0.08 * view.sizes.artist).min(title * 0.75);
+    // On one line down to the smallest size, and only then wrapped.
+    let whole = words.row_width(&(0..words.words.len())) / MEASURE_SIZE + OVERHANG;
+    let mut size = (unit * 0.19 * view.sizes.title)
+        .min(area.width() / whole)
+        .max(unit * MIN_TITLE);
+    let rows = loop {
+        let rows = words.wrap((area.width() / size - OVERHANG) * MEASURE_SIZE);
+        let wide = (words.widest(&rows) / MEASURE_SIZE + OVERHANG) * size > area.width();
+        if (!wide
+            && rows.len() as f32 * size * ROW_PITCH + artist_size(size) * 1.3 <= area.height())
+            || size < 8.0
+        {
+            break rows;
+        }
+        size *= 0.95;
+    };
+    let artist_size = artist_size(size);
+    let artist = fit_text(
+        painter,
+        &song.artist,
+        handwriting,
+        artist_size,
+        area.width(),
+        INK,
+    );
+    let mut y = area.top();
+    let title: Vec<Arc<Galley>> = rows
+        .iter()
+        .map(|row| lay_out(painter, &words.text(row), size))
+        .collect();
+    let by = |line: &[Arc<Galley>]| strokes(line) as f64 / PEN_SPEED;
+    let artist = [artist];
+    let title_time = Timing::new(0.0, by(&title));
+    let artist_time = Timing::new(title_time.written + TITLE_REST, by(&artist));
+    let now = view.player.elapsed().as_secs_f64();
+    paint_line(
+        painter,
+        Pos2::new(area.left(), y),
+        &title,
+        size,
+        view.motion,
+        now,
+        title_time,
+        alpha,
+    );
+    y += title.len() as f32 * size * ROW_PITCH;
+    let artist_size = artist[0].rows.first().map_or(size, |r| r.height()) / 1.26;
+    let pos = Pos2::new(area.left(), y);
+    paint_line(
+        painter,
+        pos,
+        &artist,
+        artist_size,
+        view.motion,
+        now,
+        artist_time,
+        alpha * QUIET_ALPHA,
+    );
+    if now < artist_time.written {
+        keep_writing(painter, view);
+    }
+}
+
+/// Asks for the next frame at once while the pen moves.
+fn keep_writing(painter: &Painter, view: &View) {
+    if view.player.state == PlayState::Playing {
+        painter.ctx().request_repaint();
+    }
+}
+
+fn lay_out(painter: &Painter, text: &str, size: f32) -> Arc<Galley> {
+    painter.layout_no_wrap(text.to_owned(), handwriting(size), INK)
+}
+
+/// Paints one row whose line box, one [`ROW_PITCH`] tall, starts at `pos`.
+fn paint_row(painter: &Painter, pos: Pos2, galley: Arc<Galley>, size: f32, alpha: f32) {
+    // Caveat's own line box is taller than the pitch.
+    let lift = (galley.size().y - size * ROW_PITCH) / 2.0;
+    let shape = TextShape::new(pos - Vec2::new(0.0, lift), galley, INK);
+    painter.add(shape.with_opacity_factor(alpha));
+}
+
+/// Paints a line of `rows` from `pos` down as far as it is written at `now`, or whole and
+/// fading in when nothing should move.
+#[allow(clippy::too_many_arguments)]
+fn paint_line(
+    painter: &Painter,
+    pos: Pos2,
+    rows: &[Arc<Galley>],
+    size: f32,
+    motion: bool,
+    now: f64,
+    time: Timing,
+    alpha: f32,
+) {
+    let mut alpha = alpha * time.strength(now);
+    if !motion {
+        alpha *= time.still_fade(now);
+    }
+    if alpha <= 0.0 {
+        return;
+    }
+    let progress = if motion { time.progress(now) } else { 1.0 };
+    for (i, galley) in written_rows(rows, progress, size).into_iter().enumerate() {
+        let down = i as f32 * size * ROW_PITCH;
+        paint_row(painter, pos + Vec2::new(0.0, down), galley, size, alpha);
+    }
+}
+
+/// The rows of a line as far as the share `progress` of it is written.
+fn written_rows(rows: &[Arc<Galley>], progress: f32, size: f32) -> Vec<Arc<Galley>> {
+    if progress >= 1.0 {
+        return rows.to_vec();
+    }
+    let mut left = progress * strokes(rows);
+    let mut out = Vec::with_capacity(rows.len());
+    for galley in rows {
+        if left <= 0.0 {
+            break;
+        }
+        let row_strokes = strokes(std::slice::from_ref(galley));
+        out.push(if left < row_strokes {
+            Arc::new(partly_written(galley, left / row_strokes, size))
+        } else {
+            Arc::clone(galley)
+        });
+        left -= row_strokes;
+    }
+    out
+}
+
+/// Time the pen spends on a letter, about 1 for an average one: wide letters take longer, and
+/// it rests a little between words and after punctuation. `advance` is relative to the font size.
+fn stroke(chr: char, advance: f32) -> f32 {
+    match chr {
+        c if c.is_whitespace() => 0.8,
+        ',' | '.' | ';' | ':' | '!' | '?' | '…' => 1.3,
+        _ => 0.55 + advance * 1.1,
+    }
+}
+
+fn glyph_stroke(glyph: &Glyph) -> f32 {
+    stroke(
+        glyph.chr,
+        glyph.advance_width / glyph.font_height.max(1.0) * 1.26,
+    )
+}
+
+/// Strokes it takes to write rows laid out one per galley, with the moves to the next row.
+fn strokes(rows: &[Arc<Galley>]) -> f32 {
+    rows.iter()
+        .flat_map(|g| g.rows.iter())
+        .map(|r| 0.5 + r.glyphs.iter().map(glyph_stroke).sum::<f32>())
+        .sum()
+}
+
+/// Where the pen is along a row after the share `progress` of its strokes. `glyphs` holds each
+/// letter's strokes and the positions it starts and ends at.
+fn pen_position(glyphs: &[(f32, f32, f32)], progress: f32) -> f32 {
+    let mut left = glyphs.iter().map(|g| g.0).sum::<f32>() * progress.clamp(0.0, 1.0);
+    for &(strokes, start, end) in glyphs {
+        if left < strokes {
+            return lerp(start, end, left / strokes);
+        }
+        left -= strokes;
+    }
+    glyphs.last().map_or(0.0, |g| g.2)
+}
+
+/// A one-row galley with the letters written so far. Whole letters keep their shapes, so
+/// nothing that reaches past a letter's own space is cut off; those at the pen fade out along
+/// a slanted edge.
+fn partly_written(galley: &Galley, progress: f32, size: f32) -> Galley {
+    let mut out = galley.clone();
+    for PlacedRow { row, .. } in &mut out.rows {
+        let row = Arc::make_mut(row);
+        let timed: Vec<_> = row
+            .glyphs
+            .iter()
+            .map(|g| (glyph_stroke(g), g.pos.x, g.pos.x + g.advance_width))
+            .collect();
+        // The edge starts before the row's first ink and ends past its last.
+        let edge = pen_position(&timed, progress)
+            + size * lerp(-OVERHANG, OVERHANG + PEN_SOFTNESS, progress);
+        let soft = size * PEN_SOFTNESS;
+        let whole = std::mem::take(&mut row.visuals.mesh);
+        let mut mesh = Mesh::with_texture(whole.texture_id);
+        for glyph in &mut row.glyphs {
+            let first = glyph.first_vertex as usize;
+            glyph.first_vertex = mesh.vertices.len() as u32;
+            if glyph.uv_rect.is_nothing() {
+                continue;
+            }
+            let Some(quad) = whole.vertices.get(first..first + 4) else {
+                continue;
+            };
+            let baseline = glyph.pos.y;
+            let written = |pos: Pos2| {
+                let along = pos.x - SLANT * (baseline - pos.y);
+                ((edge - along) / soft).clamp(0.0, 1.0)
+            };
+            add_quad(&mut mesh, quad, [8, 1], |v| {
+                v.color.gamma_multiply(written(v.pos))
+            });
+        }
+        row.visuals.glyph_index_start = 0;
+        row.visuals.glyph_vertex_range = 0..mesh.vertices.len();
+        row.visuals.mesh = mesh;
+    }
+    out.num_vertices = out.rows.iter().map(|r| r.visuals.mesh.vertices.len()).sum();
+    out.num_indices = out.rows.iter().map(|r| r.visuals.mesh.indices.len()).sum();
+    out
+}
+
+/// Adds a letter's quad (top left, top right, bottom left, bottom right) in the colours
+/// `colour` gives, cut into columns and rows where they differ. A clear one is left out.
+fn add_quad(
+    mesh: &mut Mesh,
+    quad: &[Vertex],
+    [columns, rows]: [u32; 2],
+    colour: impl Fn(&Vertex) -> Color32,
+) {
+    let corners: Vec<Color32> = quad.iter().map(&colour).collect();
+    let even = corners.iter().all(|c| *c == corners[0]);
+    let clear = corners.iter().all(|c| *c == Color32::TRANSPARENT);
+    if clear && rows == 1 {
+        return;
+    }
+    let (columns, rows) = if even && rows == 1 {
+        (1, 1)
+    } else {
+        (columns, rows)
+    };
+    let between = |a: &Vertex, b: &Vertex, t: f32| Vertex {
+        pos: a.pos.lerp(b.pos, t),
+        uv: a.uv.lerp(b.uv, t),
+        color: a.color,
+    };
+    let base = mesh.vertices.len() as u32;
+    for i in 0..=columns {
+        let t = i as f32 / columns as f32;
+        let (top, bottom) = (
+            between(&quad[0], &quad[1], t),
+            between(&quad[2], &quad[3], t),
+        );
+        for j in 0..=rows {
+            let mut vertex = between(&top, &bottom, j as f32 / rows as f32);
+            vertex.color = colour(&vertex);
+            mesh.vertices.push(vertex);
+        }
+    }
+    add_grid(mesh, base, columns, rows);
+}
+
+/// Adds the triangles of a grid of vertices from `base` on, stored column by column.
+fn add_grid(mesh: &mut Mesh, base: u32, columns: u32, rows: u32) {
+    for i in 0..columns {
+        for j in 0..rows {
+            let v = base + i * (rows + 1) + j;
+            let right = v + rows + 1;
+            mesh.add_triangle(v, right, v + 1);
+            mesh.add_triangle(right, right + 1, v + 1);
+        }
+    }
+}
+
+/// A row's galley with the ink `ink` gives at each point.
+fn recoloured(galley: &Galley, ink: impl Fn(Pos2) -> Color32) -> Galley {
+    let mut out = galley.clone();
+    for PlacedRow { row, .. } in &mut out.rows {
+        let row = Arc::make_mut(row);
+        let whole = std::mem::take(&mut row.visuals.mesh);
+        let mut mesh = Mesh::with_texture(whole.texture_id);
+        for glyph in &mut row.glyphs {
+            let first = glyph.first_vertex as usize;
+            glyph.first_vertex = mesh.vertices.len() as u32;
+            if glyph.uv_rect.is_nothing() {
+                continue;
+            }
+            if let Some(quad) = whole.vertices.get(first..first + 4) {
+                add_quad(&mut mesh, quad, [8, 10], |v| ink(v.pos));
+            }
+        }
+        row.visuals.glyph_index_start = 0;
+        row.visuals.glyph_vertex_range = 0..mesh.vertices.len();
+        row.visuals.mesh = mesh;
+    }
+    out.num_vertices = out.rows.iter().map(|r| r.visuals.mesh.vertices.len()).sum();
+    out.num_indices = out.rows.iter().map(|r| r.visuals.mesh.indices.len()).sum();
+    out
+}
+
+/// A pseudo-random number from -1 to 1, the same for the same arguments.
+fn noise(seed: u32, i: i32) -> f32 {
+    let mut h = seed ^ (i as u32).wrapping_mul(0x9E37_79B1);
+    h = (h ^ (h >> 15)).wrapping_mul(0x85EB_CA77);
+    h = (h ^ (h >> 13)).wrapping_mul(0xC2B2_AE3D);
+    ((h ^ (h >> 16)) & 0xFFFF) as f32 / 32767.5 - 1.0
+}
+
+/// [`noise`] changing smoothly along `t`.
+fn wobble(seed: u32, t: f32) -> f32 {
+    let i = t.floor();
+    let f = t - i;
+    let f = f * f * (3.0 - 2.0 * f);
+    lerp(noise(seed, i as i32), noise(seed, i as i32 + 1), f)
+}
+
+/// One row's highlighter stroke, uneven like one drawn by hand. Positions are relative to the
+/// start of the row's baseline and in units of the font size.
+#[derive(Clone, Copy, Debug)]
+struct Stroke {
+    /// Decides the unevenness.
+    seed: u32,
+    /// Where the marker is.
+    end: f32,
+}
+
+impl Stroke {
+    /// The stroke along a row `width` long with the share `progress` drawn.
+    fn new(seed: u32, width: f32, progress: f32) -> Self {
+        // Quick off the mark, slowing towards the end.
+        let drawn = 1.0 - (1.0 - progress.clamp(0.0, 1.0)).powf(1.5);
+        Self {
+            seed,
+            end: lerp(-MARK_REACH, width + MARK_REACH, drawn),
+        }
+    }
+
+    /// Top and bottom at `x`.
+    fn edges(self, x: f32) -> [f32; 2] {
+        let tilt = noise(self.seed, 1) * 0.006 * (x - 4.0).clamp(-4.0, 6.0);
+        let edge = |salt: u32, by: f32| wobble(self.seed ^ salt, x * 0.7) * by;
+        [
+            -MARK_ABOVE + tilt + edge(0x51, 0.02),
+            MARK_BELOW + tilt + edge(0xA7, 0.016),
+        ]
+    }
+
+    /// Left and right end at the share `v` of the way down.
+    fn ends(self, v: f32) -> [f32; 2] {
+        let round = (2.0 * v - 1.0).abs().powi(5) * 0.05;
+        let ragged = |salt: u32| wobble(self.seed ^ salt, v * 4.0) * 0.025 + round;
+        let left = -MARK_REACH + ragged(0x3D);
+        [left, (self.end - ragged(0xE3)).max(left)]
+    }
+
+    /// How much of the stroke is at a point, from 0 outside it to 1.
+    fn cover(self, at: Vec2) -> f32 {
+        const SOFT: f32 = 0.03;
+        let [top, bottom] = self.edges(at.x);
+        let v = ((at.y - top) / (bottom - top)).clamp(0.0, 1.0);
+        let [left, right] = self.ends(v);
+        let inside = (at.x - left)
+            .min(right - at.x)
+            .min(at.y - top)
+            .min(bottom - at.y);
+        (inside / SOFT + 0.5).clamp(0.0, 1.0)
+    }
+
+    /// The stroke in `colour` for a row whose baseline starts at `origin`, at `size`. The
+    /// marker leaves more ink where it stops and starts, and faint streaks along the stroke.
+    fn mesh(self, origin: Pos2, size: f32, colour: Color32, alpha: f32, pixel: f32) -> Mesh {
+        const ROWS: u32 = 9;
+        let mut mesh = Mesh::default();
+        let columns = ((self.end + MARK_REACH) / 0.12).ceil().max(4.0) as u32 + 2;
+        // The outermost vertices are clear and a pixel out, for a smooth edge.
+        let soft = pixel.max(size * 0.012) / size;
+        for i in 0..=columns {
+            for j in 0..=ROWS {
+                let v = (j as f32 - 1.0).clamp(0.0, (ROWS - 2) as f32) / (ROWS - 2) as f32;
+                let u = (i as f32 - 1.0).clamp(0.0, (columns - 2) as f32) / (columns - 2) as f32;
+                let [left, right] = self.ends(v);
+                let mut x = lerp(left, right, u);
+                let [top, bottom] = self.edges(x);
+                let mut y = lerp(top, bottom, v);
+                x += match i {
+                    0 => -soft,
+                    i if i == columns => soft,
+                    _ => 0.0,
+                };
+                y += match j {
+                    0 => -soft,
+                    ROWS => soft,
+                    _ => 0.0,
+                };
+                let edge = i == 0 || i == columns || j == 0 || j == ROWS;
+                let near = (x - left).min(right - x).max(0.0);
+                let dense = (1.0 - near / 0.22).clamp(0.0, 1.0).powi(2);
+                let streak = 0.025 * wobble(self.seed ^ 0x77, v * 7.0);
+                let ink = lerp(MARK_ALPHA + streak, MARK_DENSE, dense);
+                let ink = if edge { 0.0 } else { ink * alpha };
+                mesh.colored_vertex(origin + Vec2::new(x, y) * size, with_alpha(colour, ink));
+            }
+        }
+        add_grid(&mut mesh, 0, columns, ROWS);
+        mesh
+    }
+}
+
+/// How far a change of `seconds` starting at `from` has come at `now`, eased from 0 to 1.
+fn ramp(now: f64, from: f64, seconds: f64) -> f32 {
+    if now < from {
+        0.0
+    } else if now >= from + seconds {
+        1.0
+    } else {
+        ease(((now - from) / seconds) as f32)
+    }
+}
+
+/// What happens to a line when, in seconds into the song. Changes that never come are at
+/// infinity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Timing {
+    start: f64,
+    written: f64,
+    /// When the next line is sung, and how long this one takes to fade.
+    over: f64,
+    fade: f64,
+    /// When it clears off the page, and how long that takes.
+    leaves: f64,
+    clear: f64,
+}
+
+impl Timing {
+    fn new(start: f64, seconds: f64) -> Self {
+        Self {
+            start,
+            written: start + seconds,
+            over: f64::INFINITY,
+            fade: FADE,
+            leaves: f64::INFINITY,
+            clear: CLEAR,
+        }
+    }
+
+    /// Share of the line written at `now`.
+    fn progress(self, now: f64) -> f32 {
+        if now >= self.written {
+            return 1.0;
+        }
+        ((now - self.start) / (self.written - self.start)).clamp(0.0, 1.0) as f32
+    }
+
+    /// Opacity of the ink.
+    fn strength(self, now: f64) -> f32 {
+        if now < self.start {
+            return 0.0;
+        }
+        let level = lerp(1.0, SUNG_ALPHA, ramp(now, self.over, self.fade));
+        level * (1.0 - ramp(now, self.leaves, self.clear))
+    }
+
+    /// Opacity of the line while it appears whole, without motion.
+    fn still_fade(self, now: f64) -> f32 {
+        let fade = (self.written - self.start).min(STILL_FADE);
+        ramp(now, self.start, fade)
+    }
+
+    /// Whether anything about the line changes at `now`.
+    fn moving(self, now: f64) -> bool {
+        [
+            (self.start, self.written - self.start),
+            (self.over, self.fade),
+            (self.leaves, self.clear),
+        ]
+        .iter()
+        .any(|&(from, seconds)| (from..from + seconds).contains(&now))
+    }
+}
+
+/// Seconds lines take to clear when the next step comes `room` seconds later.
+fn clear_time(room: f64) -> f64 {
+    (room * CLEAR_SHARE).min(CLEAR)
+}
+
+/// Schedules every line of synced lyrics to be written as it is sung, a touch early. A page
+/// clears just before the next one's first line.
+fn live_timings(steps: &[Step], pages: &[Range<usize>], strokes: &[f64]) -> Vec<Timing> {
+    let start = |k: usize| {
+        steps
+            .get(k)
+            .map_or(f64::INFINITY, |s| (s.time - LIVE_LEAD).max(0.0))
+    };
+    let mut timings = Vec::with_capacity(strokes.len());
+    for page in pages {
+        let last = page.end - 1;
+        let next = start(last + 1);
+        let clear = clear_time(next - start(last));
+        for k in page.clone() {
+            let total: f64 = strokes[steps[k].lines.clone()].iter().sum();
+            let room = steps[k].over - LIVE_LEAD - start(k);
+            let seconds = (total / PEN_SPEED)
+                .min(room * WRITING_SHARE)
+                .max(MIN_WRITING)
+                .min(room * MAX_LIVE_SHARE)
+                .max(0.0);
+            let mut at = start(k);
+            for i in steps[k].lines.clone() {
+                let share = seconds * strokes[i] / total.max(f64::EPSILON);
+                timings.push(Timing {
+                    over: start(k + 1),
+                    fade: ((start(k + 2) - start(k + 1)) * 0.4).min(FADE),
+                    leaves: next - clear,
+                    clear,
+                    ..Timing::new(at, share)
+                });
+                at += share;
+            }
+        }
+    }
+    timings
+}
+
+/// Schedules unsynced lyrics, one line a step: the pages share out the song by their lines, and
+/// each is written from top to bottom as it starts. Without a duration only the first page is.
+fn plain_timings(pages: &[Range<usize>], strokes: &[f64], duration: Option<f64>) -> Vec<Timing> {
+    let lines = strokes.len().max(1) as f64;
+    let at = |line: usize| match duration {
+        Some(duration) => duration * line as f64 / lines,
+        None if line == 0 => 0.0,
+        None => f64::INFINITY,
+    };
+    let mut timings = Vec::with_capacity(strokes.len());
+    for page in pages {
+        let total: f64 = strokes[page.clone()].iter().sum();
+        let mut start = at(page.start);
+        let end = at(page.end);
+        let clear = clear_time(end - start);
+        let seconds = (total / PEN_SPEED).min((end - start) * WRITING_SHARE);
+        for i in page.clone() {
+            let mut timing = Timing::new(start, seconds * strokes[i] / total.max(f64::EPSILON));
+            start = timing.written;
+            if page.end < strokes.len() {
+                timing.leaves = end - clear;
+                timing.clear = clear;
+            }
+            timings.push(timing);
+        }
+    }
+    timings
+}
+
+/// A piece of text that stays on one row.
+#[derive(Clone, Debug, PartialEq)]
+struct Word {
+    text: String,
+    /// Width at [`MEASURE_SIZE`].
+    width: f32,
+    /// Whether a space separates it from the word before.
+    spaced: bool,
+}
+
+/// A line of text measured for wrapping. Widths are at [`MEASURE_SIZE`] throughout.
+#[derive(Clone, Debug, PartialEq)]
+struct Words {
+    words: Vec<Word>,
+    space: f32,
+}
+
+impl Words {
+    fn measure(painter: &Painter, text: &str) -> Self {
+        let font = handwriting(MEASURE_SIZE);
+        Self::new(text, |t| {
+            painter
+                .layout_no_wrap(t.to_owned(), font.clone(), INK)
+                .size()
+                .x
+        })
+    }
+
+    fn new(text: &str, width: impl Fn(&str) -> f32) -> Self {
+        let words = split_words(text)
+            .into_iter()
+            .map(|(text, spaced)| Word {
+                width: width(&text),
+                text,
+                spaced,
+            })
+            .collect();
+        Self {
+            words,
+            space: (width("n n") - width("nn")).max(0.0),
+        }
+    }
+
+    fn row_width(&self, row: &Range<usize>) -> f32 {
+        self.words[row.clone()]
+            .iter()
+            .enumerate()
+            .map(|(i, w)| w.width + if i > 0 && w.spaced { self.space } else { 0.0 })
+            .sum()
+    }
+
+    fn widest(&self, rows: &[Range<usize>]) -> f32 {
+        rows.iter().map(|r| self.row_width(r)).fold(0.0, f32::max)
+    }
+
+    fn text(&self, row: &Range<usize>) -> String {
+        let mut out = String::new();
+        for (i, word) in self.words[row.clone()].iter().enumerate() {
+            if i > 0 && word.spaced {
+                out.push(' ');
+            }
+            out.push_str(&word.text);
+        }
+        out
+    }
+
+    /// Fills rows up to `width`; a word wider than that gets a row of its own.
+    fn fill(&self, width: f32) -> Vec<Range<usize>> {
+        let mut rows = Vec::new();
+        let mut start = 0;
+        for i in 1..self.words.len() {
+            if self.row_width(&(start..i + 1)) > width {
+                rows.push(start..i);
+                start = i;
+            }
+        }
+        if !self.words.is_empty() {
+            rows.push(start..self.words.len());
+        }
+        rows
+    }
+
+    /// Wraps into as few rows as `width` allows, of lengths as even as they can be, so no word
+    /// is left alone on the last one.
+    fn wrap(&self, width: f32) -> Vec<Range<usize>> {
+        let filled = self.fill(width);
+        let (count, n) = (filled.len(), self.words.len());
+        if count < 2 {
+            return filled;
+        }
+        // For each number of rows, the least sum of squared widths that lays out the first
+        // `end` words, and where the last of those rows starts.
+        let mut best = vec![vec![(f32::INFINITY, 0); n + 1]; count + 1];
+        best[0][0].0 = 0.0;
+        for rows in 1..=count {
+            for end in rows..=n {
+                for start in (rows - 1..end).rev() {
+                    let row = self.row_width(&(start..end));
+                    if row > width && end - start > 1 {
+                        break;
+                    }
+                    let cost = best[rows - 1][start].0 + row * row;
+                    if cost < best[rows][end].0 {
+                        best[rows][end] = (cost, start);
+                    }
+                }
+            }
+        }
+        let mut end = n;
+        let mut rows: Vec<_> = (1..=count)
+            .rev()
+            .map(|row| {
+                let start = best[row][end].1;
+                let range = start..end;
+                end = start;
+                range
+            })
+            .collect();
+        rows.reverse();
+        rows
+    }
+}
+
+/// Splits text at spaces, and between the characters of scripts written without them.
+fn split_words(text: &str) -> Vec<(String, bool)> {
+    let unspaced = |c: char| {
+        matches!(c as u32,
+            0x2E80..=0x2FFF | 0x3040..=0x30FF | 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF)
+    };
+    let mut words: Vec<(String, bool)> = Vec::new();
+    for part in text.split_whitespace() {
+        let mut spaced = true;
+        let mut previous_unspaced = false;
+        for c in part.chars() {
+            let own = unspaced(c);
+            // Closing punctuation stays with the character before it.
+            if spaced || own || (previous_unspaced && c.is_alphanumeric()) {
+                words.push((c.to_string(), spaced));
+            } else if let Some((word, _)) = words.last_mut() {
+                word.push(c);
+            }
+            previous_unspaced = own;
+            spaced = false;
+        }
+    }
+    words
+}
+
+/// Lines sung together: one, or several sharing a time, such as a line and its translation.
+#[derive(Clone, Debug, PartialEq)]
+struct Step {
+    lines: Range<usize>,
+    /// When it is sung, and when that ends: at the next step, or before it at a gap.
+    time: f64,
+    over: f64,
+    /// Whether it begins a stanza.
+    opens: bool,
+}
+
+/// The lines with words and the steps they make, from source lines with their times. Without
+/// times every line is a step of its own.
+fn read_steps<'a>(
+    source: impl Iterator<Item = (Option<f64>, &'a str)>,
+) -> (Vec<String>, Vec<Step>) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
+    let mut opens = true;
+    for (time, text) in source {
+        let at = time.unwrap_or(0.0);
+        if let Some(last) = steps.last_mut() {
+            last.over = last
+                .over
+                .min(if at > last.time { at } else { f64::INFINITY });
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            opens = true;
+            continue;
+        }
+        let i = lines.len();
+        lines.push(text.to_owned());
+        match steps
+            .last_mut()
+            .filter(|s| time.is_some_and(|t| t <= s.time))
+        {
+            Some(step) => step.lines.end = i + 1,
+            None => steps.push(Step {
+                lines: i..i + 1,
+                time: at,
+                over: f64::INFINITY,
+                opens,
+            }),
+        }
+        opens = false;
+    }
+    (lines, steps)
+}
+
+/// Height of a line of `rows` rows with the space after it, relative to the font size.
+fn line_height(rows: usize) -> f32 {
+    rows as f32 * ROW_PITCH + LINE_GAP
+}
+
+/// Breaks steps of these `heights` into pages no taller than `room`, unless a single step is.
+/// Pages end with stanzas and hold several steps where they can. With `clear_of_last` they break
+/// where the next page's first step stays above the place of the last step, where the eye is.
+/// Also returns how far from ideal the pages are, on a scale that grows with their number.
+fn paginate(
+    heights: &[f32],
+    opens: &[bool],
+    room: f32,
+    clear_of_last: bool,
+) -> (Vec<Range<usize>>, f32) {
+    let n = heights.len();
+    let clears =
+        |from: usize, to: usize| heights[to] <= heights[from..to - 1].iter().sum::<f32>() + 0.01;
+    // The least cost of the first `to` steps, and where their last page starts.
+    let mut best = vec![(f32::INFINITY, 0); n + 1];
+    best[0].0 = 0.0;
+    for to in 1..=n {
+        for from in to.saturating_sub(PAGE_STEPS)..to {
+            let steps = to - from;
+            if steps > 1 && heights[from..to].iter().sum::<f32>() > room {
+                continue;
+            }
+            let mut cost = 1.0 + 0.1 * (PAGE_STEPS - steps).pow(2) as f32;
+            cost += 0.8 * opens[from + 1..to].iter().filter(|o| **o).count() as f32;
+            if to < n && !opens[to] {
+                cost += 0.6;
+            }
+            if steps == 1 {
+                cost += 1.5;
+            }
+            if clear_of_last && to < n && !clears(from, to) {
+                cost += 10.0;
+            }
+            // On a tie the earlier page is the fuller one.
+            if best[from].0 + cost <= best[to].0 {
+                best[to] = (best[from].0 + cost, from);
+            }
+        }
+    }
+    let mut pages = Vec::new();
+    let mut to = n;
+    while to > 0 {
+        let from = best[to].1;
+        pages.push(from..to);
+        to = from;
+    }
+    pages.reverse();
+    (pages, best[n].0)
+}
+
+/// A step's lines wrapped at one font size.
+#[derive(Clone, Debug)]
+struct Setting {
+    rows: Vec<Vec<Range<usize>>>,
+    size: f32,
+}
+
+impl Setting {
+    /// Wraps the lines of a step at `size`, or smaller when they would be taller than `room` or
+    /// a word wider. Lines keep clear of the right edge by the reach of their letters.
+    fn new(words: &[Words], room: Vec2, mut size: f32) -> Self {
+        loop {
+            let width = (room.x / size - OVERHANG) * MEASURE_SIZE;
+            let rows: Vec<_> = words.iter().map(|w| w.wrap(width)).collect();
+            let set = Self { rows, size };
+            let lines = words.iter().zip(&set.rows);
+            let widest = lines.map(|(w, r)| w.widest(r)).fold(0.0, f32::max);
+            let fits = (widest / MEASURE_SIZE + OVERHANG) * size <= room.x + 0.01;
+            if (fits && set.height() - LINE_GAP * size <= room.y) || size < 1.0 {
+                return set;
+            }
+            size *= 0.95;
+        }
+    }
+
+    /// Height with the space after it.
+    fn height(&self) -> f32 {
+        let lines = self.rows.iter().map(|r| line_height(r.len()));
+        lines.sum::<f32>() * self.size
+    }
+}
+
+/// The font sizes to choose from for a song.
+fn sizes(largest: f32) -> impl Iterator<Item = f32> {
+    std::iter::successors(Some(largest), |s| Some(s * 0.96))
+        .take_while(move |s| *s >= largest * MIN_SIZE)
+}
+
+/// The lyrics laid out over pages at one font size for the whole song.
+#[derive(Clone, Debug)]
+struct Book {
+    /// The rows of each line, and its own font size when it is too long for the common one.
+    rows: Vec<(Vec<String>, f32)>,
+    pages: Vec<Range<usize>>,
+    /// Distance of each line from the top of its page.
+    offsets: Vec<f32>,
+    timings: Vec<Timing>,
+}
+
+impl Book {
+    /// Chooses the font size from `largest` down to [`MIN_SIZE`] of it by the best trade of
+    /// size for full pages.
+    fn new(steps: &[Step], words: &[Words], area: Vec2, largest: f32, synced: bool) -> Self {
+        let opens: Vec<bool> = steps.iter().map(|s| s.opens).collect();
+        let lay = |size: f32| {
+            let set: Vec<_> = steps
+                .iter()
+                .map(|s| Setting::new(&words[s.lines.clone()], area, size))
+                .collect();
+            let heights: Vec<f32> = set.iter().map(Setting::height).collect();
+            let (pages, cost) = paginate(&heights, &opens, area.y + LINE_GAP * size, synced);
+            (set, pages, cost)
+        };
+        let (_, (set, pages, _)) = sizes(largest)
+            .map(|size| {
+                let laid = lay(size);
+                (size.powf(1.5) / laid.2.max(0.1), laid)
+            })
+            .reduce(|best, next| if next.0 > best.0 { next } else { best })
+            .unwrap_or_else(|| (0.0, lay(largest)));
+
+        let mut rows = Vec::with_capacity(words.len());
+        let mut offsets = Vec::with_capacity(words.len());
+        for page in &pages {
+            let mut y = 0.0;
+            for k in page.clone() {
+                let Setting {
+                    rows: wrapped,
+                    size,
+                } = &set[k];
+                for (i, line) in steps[k].lines.clone().zip(wrapped) {
+                    offsets.push(y);
+                    y += line_height(line.len()) * size;
+                    rows.push((line.iter().map(|r| words[i].text(r)).collect(), *size));
+                }
+            }
+        }
+        Self {
+            rows,
+            pages,
+            offsets,
+            timings: Vec::new(),
+        }
+    }
+}
+
+/// A step laid out for the flow, at its size while sung.
+#[derive(Clone, Debug)]
+struct Block {
+    /// The rows of each of its lines.
+    lines: Vec<Vec<String>>,
+    size: f32,
+    height: f32,
+    /// Whether there is room for it above the line being sung.
+    stays: bool,
+    /// When it is sung, and how long the lines then take to move up.
+    time: f64,
+    glide: f64,
+    /// When each of its lines is written.
+    pens: Vec<Timing>,
+    /// When each of its rows is highlighted.
+    marks: Vec<Timing>,
+}
+
+/// Synced lyrics with the step being sung at a fixed height, the one before it above and the
+/// next one below, written while this one is sung.
+#[derive(Clone, Debug)]
+struct Flow {
+    blocks: Vec<Block>,
+    /// Common font size of the steps, and the space between them.
+    size: f32,
+    gap: f32,
+    /// Distance from the top of the page to the top of the step being sung.
+    anchor: f32,
+    /// Whether the step being sung stands out by a highlighter instead of its size.
+    highlight: bool,
+}
+
+/// Where a step is in the flow: its top from the top of the page, its scale and its opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Placed {
+    step: usize,
+    /// Steps below the fixed height, negative above it.
+    distance: f32,
+    top: f32,
+    scale: f32,
+    ink: f32,
+}
+
+impl Flow {
+    /// Chooses the font size from `largest` down to [`MIN_SIZE`] of it by the best trade of
+    /// size for lines that fit around the one being sung. Steps too tall for that at the common
+    /// size get a smaller one of their own.
+    fn new(
+        steps: &[Step],
+        words: &[Words],
+        strokes: &[f64],
+        area: Vec2,
+        largest: f32,
+        highlight: bool,
+    ) -> Self {
+        let side = if highlight { 1.0 } else { SIDE_SCALE };
+        let anchor = (largest * ABOVE).min(area.y * ABOVE_SHARE);
+        // A row at the least fits everywhere at this size.
+        let rows = ROW_PITCH * (1.0 + side) + LINE_GAP + EDGE;
+        let roomy = largest
+            .min((area.y - anchor) / rows)
+            .min(anchor / (ROW_PITCH * side + LINE_GAP));
+        // Room for the step being sung and the next one, without the space between them.
+        let below = |size: f32| area.y - anchor - (EDGE + LINE_GAP) * size;
+        let set = |step: &Step, size: f32| {
+            Setting::new(
+                &words[step.lines.clone()],
+                Vec2::new(area.x, f32::MAX),
+                size,
+            )
+        };
+        let height = |s: &Setting| s.height() - LINE_GAP * s.size;
+        let above = |s: &Setting, size: f32| side * height(s) + LINE_GAP * size <= anchor;
+        let lay = |size: f32| -> Vec<Setting> { steps.iter().map(|s| set(s, size)).collect() };
+        let (_, size, mut set_steps) = sizes(roomy)
+            .map(|size| {
+                let laid = lay(size);
+                let tight = (0..laid.len())
+                    .filter(|&k| {
+                        let next = laid.get(k + 1).map_or(0.0, |s| side * height(s));
+                        !above(&laid[k], size) || height(&laid[k]) + next > below(size)
+                    })
+                    .count();
+                let share = tight as f32 / laid.len().max(1) as f32;
+                (size.powf(1.5) / (1.0 + 3.0 * share), size, laid)
+            })
+            .reduce(|best, next| if next.0 > best.0 { next } else { best })
+            .unwrap_or_else(|| (0.0, roomy, lay(roomy)));
+
+        // The first step waits below an empty row.
+        let smaller = |k: usize, s: &Setting| set(&steps[k], s.size * 0.95);
+        if let Some(first) = set_steps.first_mut() {
+            while ROW_PITCH * size + side * height(first) > below(size) && first.size > 1.0 {
+                *first = smaller(0, first);
+            }
+        }
+        for k in 0..set_steps.len() {
+            loop {
+                let own = height(&set_steps[k]);
+                let next = set_steps.get(k + 1).map_or(0.0, |s| side * height(s));
+                let taller = if next > own { k + 1 } else { k };
+                if own + next <= below(size) || set_steps[taller].size < 1.0 {
+                    break;
+                }
+                set_steps[taller] = smaller(taller, &set_steps[taller]);
+            }
+        }
+
+        let glides: Vec<f64> = (0..steps.len()).map(|k| glide_time(steps, k)).collect();
+        let blocks = set_steps
+            .iter()
+            .enumerate()
+            .map(|(k, set)| {
+                let lines = words[steps[k].lines.clone()].iter().zip(&set.rows);
+                Block {
+                    lines: lines
+                        .map(|(w, rows)| rows.iter().map(|r| w.text(r)).collect())
+                        .collect(),
+                    size: set.size,
+                    height: height(set),
+                    stays: above(set, size),
+                    time: steps[k].time,
+                    glide: glides[k],
+                    marks: if highlight {
+                        let rows = words[steps[k].lines.clone()].iter().zip(&set.rows);
+                        let widths = rows.flat_map(|(w, rows)| rows.iter().map(|r| w.row_width(r)));
+                        let share = set.size / MEASURE_SIZE / area.x;
+                        marks(steps, k, widths.map(|w| f64::from(w * share)).collect())
+                    } else {
+                        Vec::new()
+                    },
+                    pens: pens(steps, k, &strokes[steps[k].lines.clone()]),
+                }
+            })
+            .collect();
+        Self {
+            blocks,
+            size,
+            gap: LINE_GAP * size,
+            anchor,
+            highlight,
+        }
+    }
+
+    /// The step being sung at `now`, or -1 before the first.
+    fn current(&self, now: f64) -> isize {
+        self.blocks.partition_point(|b| b.time <= now) as isize - 1
+    }
+
+    /// The step at the fixed height at `now`, with a fraction while the lines move up to it.
+    fn position(&self, now: f64) -> f32 {
+        let current = self.current(now);
+        match usize::try_from(current) {
+            Ok(k) => {
+                let block = &self.blocks[k];
+                current as f32 - 1.0 + ramp(now, block.time, block.glide)
+            }
+            Err(_) => -1.0,
+        }
+    }
+
+    /// The steps around `position`, from the top down.
+    fn place(&self, position: f32) -> Vec<Placed> {
+        let base = position.floor() as isize;
+        let block = |k: isize| usize::try_from(k).ok().and_then(|k| self.blocks.get(k));
+        let scale = |k: isize| {
+            if self.highlight {
+                1.0
+            } else {
+                trio_scale(k as f32 - position)
+            }
+        };
+        let height = |k: isize| match block(k) {
+            Some(block) => block.height * scale(k),
+            // An empty row stands in for a line before the first.
+            None => ROW_PITCH * self.size * scale(k),
+        };
+        let step = height(base) + self.gap;
+        let top = self.anchor - step * (position - base as f32);
+        let tops = [
+            top - self.gap - height(base - 1),
+            top,
+            top + step,
+            top + step + height(base + 1) + self.gap,
+        ];
+        (base - 1..)
+            .zip(tops)
+            .filter_map(|(k, top)| {
+                let placed = Placed {
+                    step: usize::try_from(k).ok()?,
+                    top,
+                    distance: k as f32 - position,
+                    scale: scale(k),
+                    ink: flow_ink(k as f32 - position, block(k)?.stays),
+                };
+                (placed.ink > 0.0).then_some(placed)
+            })
+            .collect()
+    }
+
+    /// Whether anything changes at `now`.
+    fn moving(&self, now: f64) -> bool {
+        self.blocks.iter().any(|b| {
+            (b.time..b.time + b.glide.max(STILL_FADE)).contains(&now)
+                || b.pens.iter().chain(&b.marks).any(|p| p.moving(now))
+        })
+    }
+}
+
+/// Opacity of a step `distance` steps below the fixed height, negative above it. One that
+/// doesn't have room above is gone when it gets there.
+fn flow_ink(distance: f32, stays: bool) -> f32 {
+    let sung = if stays { SUNG_ALPHA } else { 0.0 };
+    match distance {
+        d if d >= 2.0 => 0.0,
+        d if d >= 0.0 => lerp(1.0, UPCOMING_ALPHA, d.min(1.0)),
+        d if d >= -1.0 => lerp(1.0, sung, -d),
+        d => lerp(sung, 0.0, (-d - 1.0).min(1.0)),
+    }
+}
+
+/// Seconds the lines take to move up to step `k`.
+fn glide_time(steps: &[Step], k: usize) -> f64 {
+    let room = steps
+        .get(k + 1)
+        .map_or(f64::INFINITY, |next| next.time - steps[k].time);
+    (room * GLIDE_SHARE).min(STACK_SCROLL)
+}
+
+/// When each line of step `k` is written: while the step before it is sung, from when it nears
+/// its place, or during the intro. `strokes` holds the strokes of each.
+fn pens(steps: &[Step], k: usize, strokes: &[f64]) -> Vec<Timing> {
+    let sung = steps[k].time;
+    let total: f64 = strokes.iter().sum();
+    let easy = total / PEN_SPEED;
+    let (mut at, seconds) = match k.checked_sub(1) {
+        None => {
+            let seconds = easy.min(sung * WRITING_SHARE);
+            ((sung - FIRST_AHEAD - seconds).max(0.0), seconds)
+        }
+        Some(before) => {
+            let from = steps[before].time;
+            let room = sung - from;
+            let wait = glide_time(steps, before) * PEN_WAIT;
+            let seconds = easy.min(room * WRITING_SHARE - wait);
+            let waits = steps[before].over < sung || room > LONG_LINE;
+            let late = if waits {
+                sung - GAP_AHEAD - seconds
+            } else {
+                f64::NEG_INFINITY
+            };
+            (late.max(from + wait), seconds)
+        }
+    };
+    strokes
+        .iter()
+        .map(|s| {
+            let pen = Timing::new(at, seconds * s / total.max(f64::EPSILON));
+            at = pen.written;
+            pen
+        })
+        .collect()
+}
+
+/// When the rows of step `k` are highlighted, one after another as it arrives, for rows of these
+/// `widths` relative to the page's.
+fn marks(steps: &[Step], k: usize, widths: Vec<f64>) -> Vec<Timing> {
+    let glide = glide_time(steps, k);
+    let mut at = steps[k].time + glide * PEN_WAIT;
+    let room = steps
+        .get(k + 1)
+        .map_or(f64::INFINITY, |next| next.time - steps[k].time);
+    let natural = |w: &f64| (MARK_TIME * w).max(MIN_MARK);
+    let total: f64 = widths.iter().map(|w| natural(w) + MARK_LIFT).sum();
+    let hurry = ((room * MARK_SHARE - glide * PEN_WAIT) / total).min(1.0);
+    widths
+        .iter()
+        .map(|w| {
+            let mark = Timing::new(at, natural(w) * hurry);
+            at = mark.written + MARK_LIFT * hurry;
+            mark
+        })
+        .collect()
+}
+
+/// Paints the flow in `area` at opacity `alpha`. Without motion the lines take their next
+/// places at once and fade in there.
+fn paint_flow(painter: &Painter, area: Rect, unit: f32, view: &View, flow: &Flow, alpha: f32) {
+    let now = view.player.elapsed().as_secs_f64();
+    if flow.moving(now) {
+        keep_writing(painter, view);
+    }
+    let current = flow.current(now);
+    let mut settled = 1.0;
+    let position = if view.motion {
+        flow.position(now)
+    } else {
+        if let Some(block) = usize::try_from(current).ok().map(|k| &flow.blocks[k]) {
+            settled = ramp(now, block.time, block.glide.min(STILL_FADE));
+        }
+        current as f32
+    };
+    let ppp = painter.pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let (left, page_top) = (snap(area.left()), area.top());
+    let edge = flow.size * EDGE;
+    let top_edge = (flow.size * TOP_EDGE).min(unit * PAGE_GAP * TOP_EDGE_SHARE);
+    let marker = mark_colour(view);
+    for placed in flow.place(position) {
+        let block = &flow.blocks[placed.step];
+        let size = block.size;
+        // The line being sung comes to rest on whole pixels.
+        let rest = snap(page_top + flow.anchor);
+        let top = rest + placed.top - flow.anchor;
+        let mut y = 0.0;
+        let mut marks = block.marks.iter().enumerate();
+        // The highlighter is gone halfway up, so the writing soon has its own ink again.
+        let marked = (1.0 + 2.0 * placed.distance).clamp(0.0, 1.0);
+        for (line, pen) in block.lines.iter().zip(&block.pens) {
+            let line_top = y;
+            y += line_height(line.len()) * size;
+            if now < pen.start {
+                continue;
+            }
+            let rows: Vec<_> = line.iter().map(|r| lay_out(painter, r, size)).collect();
+            let (progress, shown) = if view.motion {
+                (pen.progress(now), 1.0)
+            } else {
+                (1.0, pen.still_fade(now).min(settled))
+            };
+            for (i, galley) in written_rows(&rows, progress, size).into_iter().enumerate() {
+                let row = line_top + i as f32 * size * ROW_PITCH;
+                let row_top = top + row * placed.scale;
+                let row_bottom = row_top + size * ROW_PITCH * placed.scale;
+                let clear = ((row_top - page_top) / top_edge + 1.0)
+                    .min((area.bottom() - row_bottom) / edge)
+                    .clamp(0.0, 1.0);
+                let lift = (galley.size().y - size * ROW_PITCH) / 2.0;
+                let down = snap(rest + row - lift) - rest;
+                let pos = Pos2::new(left, top + down * placed.scale);
+                let ink = placed.ink * clear * shown * alpha;
+                let mark = marks.next().filter(|(_, m)| now >= m.start && marked > 0.0);
+                if let Some((n, mark)) = mark {
+                    let (drawn, fade) = if view.motion {
+                        (mark.progress(now), marked)
+                    } else {
+                        (1.0, if placed.distance < 0.0 { 0.0 } else { settled })
+                    };
+                    let base = baseline(&galley);
+                    let seed = (placed.step * 31 + n) as u32;
+                    let stroke = Stroke::new(seed, galley.size().x / size, drawn);
+                    let origin = pos + Vec2::new(0.0, base);
+                    let mesh = stroke.mesh(origin, size, marker, fade * clear * alpha, 1.0 / ppp);
+                    painter.add(mesh);
+                    let inked = recoloured(&galley, |at| {
+                        let cover = stroke.cover(Vec2::new(at.x, at.y - base) / size);
+                        mix(MARKED_INK, INK, cover * fade)
+                    });
+                    paint_scaled(painter, pos, Arc::new(inked), placed.scale, ink);
+                    continue;
+                }
+                paint_scaled(painter, pos, galley, placed.scale, ink);
+            }
+        }
+    }
+}
+
+/// Paints a galley scaled from its top left at `pos`, which may lie between pixels. Its letters
+/// keep their one size in the font texture, so they change smoothly.
+fn paint_scaled(painter: &Painter, pos: Pos2, galley: Arc<Galley>, scale: f32, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let mut shape = TextShape::new(Pos2::ZERO, galley, INK).with_opacity_factor(alpha);
+    if scale != 1.0 {
+        shape.transform(TSTransform::from_scaling(scale));
+    }
+    // Text is painted from whole pixels, so the rest goes into the rows.
+    let ppp = painter.pixels_per_point();
+    let whole = (pos * ppp).round() / ppp;
+    let rest = pos - whole;
+    if rest != Vec2::ZERO {
+        for row in &mut Arc::make_mut(&mut shape.galley).rows {
+            row.pos += rest;
+        }
+    }
+    shape.pos = whole;
+    painter.add(shape);
+}
+
+fn paint_lyrics(
+    painter: &Painter,
+    sheet: &Sheet,
+    unit: f32,
+    view: &View,
+    song: &SongInfo,
+    alpha: f32,
+) {
+    let area = sheet.page;
+    let lyrics = match &view.lyrics {
+        LyricsState::Found(lyrics) => lyrics,
+        LyricsState::Loading => {
+            let size = unit * LYRICS_SIZE * 0.8;
+            let pos = area.left_top();
+            let galley = lay_out(painter, "Searching lyrics…", size);
+            paint_row(painter, pos, galley, size, alpha * 0.4);
+            return;
+        }
+        LyricsState::NotFound => return,
+    };
+    if area.width() <= 0.0 || area.height() <= 0.0 {
+        return;
+    }
+    let largest = unit * LYRICS_SIZE * view.sizes.lyrics;
+    let key = layout_key(painter, view, song, lyrics, area.size(), largest);
+    if lyrics.is_synced() && view.lyrics_writing != LyricsWriting::Live {
+        let highlight = view.lyrics_writing == LyricsWriting::Highlight;
+        let flow = kept(painter, "handwritten-flow", key, || {
+            let (steps, words, strokes) = measured(painter, lyrics);
+            let size = area.size();
+            Flow::new(&steps, &words, &strokes, size, largest, highlight)
+        });
+        paint_flow(painter, area, unit, view, &flow, alpha);
+        return;
+    }
+    let book = kept(painter, "handwritten-book", key, || {
+        let (steps, words, strokes) = measured(painter, lyrics);
+        let synced = lyrics.is_synced();
+        let mut book = Book::new(&steps, &words, area.size(), largest, synced);
+        book.timings = if synced {
+            live_timings(&steps, &book.pages, &strokes)
+        } else {
+            let duration = song.duration.map(|d| d.as_secs_f64());
+            plain_timings(&book.pages, &strokes, duration)
+        };
+        book
+    });
+    let now = view.player.elapsed().as_secs_f64();
+    if book.timings.iter().any(|t| t.moving(now)) {
+        keep_writing(painter, view);
+    }
+
+    for (i, time) in book.timings.iter().enumerate() {
+        if time.strength(now) <= 0.0 {
+            continue;
+        }
+        let (rows, size) = &book.rows[i];
+        let rows: Vec<_> = rows.iter().map(|r| lay_out(painter, r, *size)).collect();
+        let pos = Pos2::new(area.left(), area.top() + book.offsets[i]);
+        paint_line(painter, pos, &rows, *size, view.motion, now, *time, alpha);
+    }
+}
+
+/// Identifies the song's lyrics laid out for an area of this size.
+fn layout_key(
+    painter: &Painter,
+    view: &View,
+    song: &SongInfo,
+    lyrics: &Lyrics,
+    area: Vec2,
+    largest: f32,
+) -> u64 {
+    // The size of letters from the fallback font tells a change of display font.
+    let fallback = lay_out(painter, "Ŋŋ漢", MEASURE_SIZE).size();
+    let mut hasher = DefaultHasher::new();
+    (&song.file, song.duration, view.lyrics_writing).hash(&mut hasher);
+    [area.x, area.y, largest, fallback.x, fallback.y]
+        .map(f32::to_bits)
+        .hash(&mut hasher);
+    match lyrics {
+        Lyrics::Synced(lines) => lines
+            .iter()
+            .for_each(|l| (l.time, &l.text).hash(&mut hasher)),
+        Lyrics::Plain(lines) => lines.hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+/// What `make` returned for `key`, kept under `name` until the key changes.
+fn kept<T: Send + Sync + 'static>(
+    painter: &Painter,
+    name: &str,
+    key: u64,
+    make: impl FnOnce() -> T,
+) -> Arc<T> {
+    let slot = Id::unique(name);
+    let found = painter.ctx().data(|d| d.get_temp::<(u64, Arc<T>)>(slot));
+    if let Some((_, value)) = found.filter(|(k, _)| *k == key) {
+        return value;
+    }
+    let value = Arc::new(make());
+    painter
+        .ctx()
+        .data_mut(|d| d.insert_temp(slot, (key, Arc::clone(&value))));
+    value
+}
+
+/// The steps of the lyrics, with each line measured and the strokes it takes.
+fn measured(painter: &Painter, lyrics: &Lyrics) -> (Vec<Step>, Vec<Words>, Vec<f64>) {
+    let (lines, steps) = match lyrics {
+        Lyrics::Synced(lines) => read_steps(
+            lines
+                .iter()
+                .map(|l| (Some(l.time.as_secs_f64()), l.text.as_str())),
+        ),
+        Lyrics::Plain(lines) => read_steps(lines.iter().map(|l| (None, l.as_str()))),
+    };
+    let words = lines.iter().map(|l| Words::measure(painter, l)).collect();
+    let strokes = lines
+        .iter()
+        .map(|l| f64::from(strokes(&[lay_out(painter, l, MEASURE_SIZE)])))
+        .collect();
+    (steps, words, strokes)
+}
+
+#[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
+mod tests {
+    use super::*;
+    use crate::config::TextSizes;
+
+    /// Every character ten wide.
+    fn words(text: &str) -> Words {
+        Words::new(text, |t| t.chars().count() as f32 * 10.0)
+    }
+
+    fn rows(text: &str, width: f32) -> Vec<String> {
+        let w = words(text);
+        w.wrap(width).iter().map(|r| w.text(r)).collect()
+    }
+
+    #[test]
+    fn wrapping_balances_rows() {
+        assert_eq!(rows("one two", 100.0), ["one two"]);
+        // Filling the first row would leave "five" alone.
+        assert_eq!(
+            rows("one two three four five", 190.0),
+            ["one two three", "four five"]
+        );
+        assert_eq!(
+            rows("Quiet nights and miles of rain", 130.0),
+            ["Quiet nights", "and miles", "of rain"]
+        );
+        assert_eq!(rows("extraordinary day", 50.0), ["extraordinary", "day"]);
+        assert!(rows("", 100.0).is_empty());
+    }
+
+    #[test]
+    fn scripts_without_spaces_wrap_between_characters() {
+        assert_eq!(rows("今夜、你可否", 30.0), ["今夜、", "你可否"]);
+        assert_eq!(rows("don't stop", 60.0), ["don't", "stop"]);
+    }
+
+    #[test]
+    fn steps_keep_stanzas_gaps_and_shared_times() {
+        let source = [(1.0, "a"), (2.0, "b"), (2.0, "b2"), (4.0, " "), (9.0, "c")];
+        let (lines, steps) = read_steps(source.iter().map(|(t, l)| (Some(*t), *l)));
+        assert_eq!(lines, ["a", "b", "b2", "c"]);
+        let seen: Vec<_> = steps
+            .iter()
+            .map(|s| (s.lines.clone(), s.time, s.over, s.opens))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (0..1, 1.0, 2.0, true),
+                (1..3, 2.0, 4.0, false),
+                (3..4, 9.0, f64::INFINITY, true)
+            ]
+        );
+        let (_, steps) = read_steps(["", "a", "b", "", "c"].iter().map(|l| (None, *l)));
+        let opens: Vec<bool> = steps.iter().map(|s| s.opens).collect();
+        assert_eq!(opens, [true, false, true]);
+    }
+
+    fn page_lengths(heights: &[f32], stanzas: &[usize], room: f32) -> Vec<usize> {
+        let mut opens = vec![false; heights.len()];
+        stanzas.iter().for_each(|&i| opens[i] = true);
+        let (pages, _) = paginate(heights, &opens, room, true);
+        pages.iter().map(|p| p.len()).collect()
+    }
+
+    #[test]
+    fn pages_follow_stanzas_and_stay_balanced() {
+        assert_eq!(page_lengths(&[1.0; 8], &[0, 4], 9.0), [4, 4]);
+        assert_eq!(page_lengths(&[1.0; 5], &[0], 9.0), [3, 2]);
+        assert_eq!(page_lengths(&[1.0; 7], &[0, 3], 9.0), [3, 4]);
+        // A stanza of one line joins another.
+        assert_eq!(page_lengths(&[1.0; 4], &[0, 3], 9.0), [4]);
+        assert_eq!(page_lengths(&[1.0; 6], &[0], 2.5), [2, 2, 2]);
+    }
+
+    #[test]
+    fn pages_break_where_the_next_line_stays_above_the_last() {
+        // A line of three rows needs three above the last one.
+        let heights = [1.0, 1.0, 3.0, 1.0, 1.0, 1.0];
+        let (pages, _) = paginate(&heights, &[false; 6], 9.0, true);
+        for pair in pages.windows(2) {
+            let above = heights[pair[0].start..pair[0].end - 1].iter().sum::<f32>();
+            assert!(heights[pair[1].start] <= above, "{pages:?}");
+        }
+    }
+
+    /// Steps, words and strokes of lines sung at these times, blank ones standing for gaps.
+    fn read(source: &[(f64, &str)]) -> (Vec<Step>, Vec<Words>, Vec<f64>) {
+        let (lines, steps) = read_steps(source.iter().map(|(t, l)| (Some(*t), *l)));
+        let words = lines.iter().map(|l| words(l)).collect();
+        let strokes = lines.iter().map(|l| l.chars().count() as f64).collect();
+        (steps, words, strokes)
+    }
+
+    fn book_at(source: &[(f64, &str)], area: Vec2, largest: f32) -> (Vec<Step>, Book) {
+        let (steps, words, strokes) = read(source);
+        let mut book = Book::new(&steps, &words, area, largest, true);
+        book.timings = live_timings(&steps, &book.pages, &strokes);
+        (steps, book)
+    }
+
+    fn flow_at(source: &[(f64, &str)], area: Vec2, largest: f32) -> Flow {
+        flow_with(source, area, largest, false)
+    }
+
+    fn flow_with(source: &[(f64, &str)], area: Vec2, largest: f32, highlight: bool) -> Flow {
+        let (steps, words, strokes) = read(source);
+        Flow::new(&steps, &words, &strokes, area, largest, highlight)
+    }
+
+    /// `count` short lines, `interval` seconds apart from 0:10 on.
+    fn even_source(count: u32, interval: f64) -> Vec<(f64, &'static str)> {
+        (0..count)
+            .map(|i| (10.0 + interval * f64::from(i), "some words"))
+            .collect()
+    }
+
+    const AREAS: [(Vec2, f32); 4] = [
+        (Vec2::new(800.0, 640.0), 85.0),
+        (Vec2::new(500.0, 420.0), 170.0),
+        (Vec2::new(900.0, 1400.0), 85.0),
+        (Vec2::new(300.0, 200.0), 60.0),
+    ];
+
+    /// Lines of varied lengths at varied paces, with gaps and shared times.
+    fn varied_source(seed: u64) -> Vec<(f64, String)> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut time = next(8) as f64;
+        (0..40)
+            .map(|_| {
+                let words = 1 + next(4) * next(5);
+                let text = match next(9) {
+                    0 => String::new(),
+                    _ => (0..words)
+                        .map(|_| "w".repeat(1 + next(9) as usize) + " ")
+                        .collect(),
+                };
+                let at = time;
+                time += [0.0, 0.5, 0.5, 1.0, 2.0, 3.5, 6.0, 20.0][next(8) as usize];
+                (at, text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pages_hold_their_lines_and_never_overlap() {
+        for seed in 1..30 {
+            let source = varied_source(seed);
+            let source: Vec<(f64, &str)> = source.iter().map(|(t, l)| (*t, l.as_str())).collect();
+            for (area, largest) in AREAS {
+                let (_, book) = book_at(&source, area, largest);
+                for ((rows, size), top) in book.rows.iter().zip(&book.offsets) {
+                    let height = (line_height(rows.len()) - LINE_GAP) * size;
+                    assert!(top + height <= area.y + 0.1);
+                }
+                for (rows, size) in &book.rows {
+                    for row in rows {
+                        let width = words(row).widest(&[0..words(row).words.len()]);
+                        let reach = (width / MEASURE_SIZE + OVERHANG) * size;
+                        assert!(reach <= area.x + 0.1, "{reach} of {}", area.x);
+                    }
+                }
+                let end = source.last().map_or(0.0, |s| s.0) + 5.0;
+                for now in (0..(end * 12.0) as usize).map(|i| i as f64 / 12.0) {
+                    let mut seen: Vec<(f32, f32)> = (0..book.rows.len())
+                        .filter(|&i| book.timings[i].strength(now) > 0.0)
+                        .map(|i| {
+                            let (rows, size) = &book.rows[i];
+                            let top = book.offsets[i];
+                            (top, top + line_height(rows.len()) * size)
+                        })
+                        .collect();
+                    seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    assert!(
+                        seen.windows(2).all(|w| w[0].1 <= w[1].0 + 0.1),
+                        "{seed} at {now}: {seen:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Runs `check` on the flow of varied lyrics in windows of several shapes.
+    fn each_flow(check: impl Fn(&Flow, Vec2, f64)) {
+        for seed in 1..30 {
+            let source = varied_source(seed);
+            let source: Vec<(f64, &str)> = source.iter().map(|(t, l)| (*t, l.as_str())).collect();
+            let end = source[source.len() - 1].0 + 5.0;
+            for (area, largest) in AREAS {
+                for highlight in [false, true] {
+                    check(&flow_with(&source, area, largest, highlight), area, end);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_line_is_written_before_it_is_sung() {
+        each_flow(|flow, _, _| {
+            for (k, block) in flow.blocks.iter().enumerate() {
+                for pen in &block.pens {
+                    assert!(pen.start <= pen.written && pen.written <= block.time);
+                }
+                if k > 0 {
+                    let before = flow.blocks[k - 1].time;
+                    assert!(block.pens[0].start >= before);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn lines_in_the_flow_never_overlap() {
+        each_flow(|flow, area, end| {
+            for now in (0..(end * 12.0) as usize).map(|i| i as f64 / 12.0) {
+                let placed = flow.place(flow.position(now));
+                let bottom = |p: &Placed| p.top + flow.blocks[p.step].height * p.scale;
+                for pair in placed.windows(2) {
+                    assert!(bottom(&pair[0]) + flow.gap * 0.99 <= pair[1].top);
+                }
+                let current = flow.current(now);
+                let settled = usize::try_from(current)
+                    .is_ok_and(|k| now >= flow.blocks[k].time + flow.blocks[k].glide);
+                if settled || current < 0 {
+                    assert!(placed.len() <= 3);
+                    let last = placed.last().map_or(0.0, bottom);
+                    // Clear of the edge the lines dissolve at.
+                    assert!(
+                        last <= area.y - EDGE * flow.size + 0.1,
+                        "{last} {area} {} {placed:?} {current}",
+                        flow.size
+                    );
+                    assert!(placed.iter().all(|p| p.top >= -0.1));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn the_line_being_sung_stays_in_place() {
+        let mut anchors = Vec::new();
+        for seed in 1..30 {
+            let source = varied_source(seed);
+            let source: Vec<(f64, &str)> = source.iter().map(|(t, l)| (*t, l.as_str())).collect();
+            let flow = flow_at(&source, AREAS[0].0, AREAS[0].1);
+            for (k, block) in flow.blocks.iter().enumerate() {
+                let end = flow.blocks.get(k + 1).map_or(1e9, |b| b.time) - 1e-3;
+                for now in [block.time + block.glide, end] {
+                    let placed = flow.place(flow.position(now));
+                    let sung = placed.iter().find(|p| p.step == k).expect("current line");
+                    assert_eq!((sung.scale, sung.ink), (1.0, 1.0));
+                    anchors.push(sung.top);
+                    for side in placed.iter().filter(|p| p.step != k) {
+                        assert_eq!(side.scale, SIDE_SCALE);
+                    }
+                }
+            }
+        }
+        assert!(anchors.iter().all(|a| *a == anchors[0]));
+    }
+
+    #[test]
+    fn highlighted_lines_keep_their_size() {
+        let flow = flow_with(&even_source(6, 3.0), AREAS[0].0, AREAS[0].1, true);
+        for now in (0..300).map(|i| f64::from(i) * 0.1) {
+            let placed = flow.place(flow.position(now));
+            assert!(placed.iter().all(|p| p.scale == 1.0));
+        }
+        let plain = flow_at(&even_source(6, 3.0), AREAS[0].0, AREAS[0].1);
+        assert_eq!(flow.anchor, plain.anchor);
+    }
+
+    #[test]
+    fn strokes_are_drawn_early_in_a_lines_time() {
+        each_flow(|flow, _, _| {
+            for (k, block) in flow.blocks.iter().enumerate() {
+                let rows = block.lines.iter().map(Vec::len).sum();
+                assert_eq!(block.marks.len(), if flow.highlight { rows } else { 0 });
+                let next = flow.blocks.get(k + 1).map_or(f64::INFINITY, |b| b.time);
+                for mark in &block.marks {
+                    assert!(mark.start >= block.time && mark.written > mark.start);
+                    let end = block.time + (next - block.time) * MARK_SHARE;
+                    assert!(mark.written <= end + 1e-6);
+                    assert!(mark.written - mark.start <= MARK_TIME + 1e-6);
+                }
+                assert!(block.marks.windows(2).all(|m| m[0].written <= m[1].start));
+            }
+        });
+    }
+
+    #[test]
+    fn strokes_keep_to_their_row() {
+        for seed in 0..300 {
+            let whole = Stroke::new(seed, 9.0, 1.0);
+            for i in 0..=100 {
+                let t = i as f32 / 100.0;
+                let [top, bottom] = whole.edges(lerp(-0.2, 9.2, t));
+                // Clear of the stroke on the row above, and of the next line.
+                assert!(top > MARK_BELOW + 0.05 - ROW_PITCH && bottom < LINE_GAP * 0.6);
+                assert!(bottom - top < ROW_PITCH);
+                let [left, right] = whole.ends(t);
+                // Inside the room lines keep for letters that reach far.
+                assert!(left > -OVERHANG && right < 9.0 + OVERHANG - 0.05);
+            }
+            assert_eq!(whole.cover(Vec2::new(4.0, -0.2)), 1.0);
+            assert_eq!(whole.cover(Vec2::new(4.0, 0.5)), 0.0);
+            let half = Stroke::new(seed, 9.0, 0.3);
+            assert_eq!(half.cover(Vec2::new(0.5, -0.2)), 1.0);
+            assert_eq!(half.cover(Vec2::new(8.0, -0.2)), 0.0);
+            let [start, _] = [Stroke::new(seed, 9.0, 0.0), whole];
+            assert_eq!(start.cover(Vec2::new(0.5, -0.2)), 0.0);
+        }
+    }
+
+    #[test]
+    fn writing_on_the_highlighter_is_readable() {
+        let check = |average: Color32, palette: &[Color32]| {
+            let page = paper(average, most_vivid(palette));
+            let mark = marker(Some(palette));
+            for alpha in [MARK_ALPHA - 0.03, MARK_DENSE] {
+                let seen = mix(mark, page, alpha);
+                assert!(contrast(MARKED_INK, seen) >= 4.5, "{seen:?}");
+                assert!(contrast(page, seen) >= 2.0, "{page:?} {seen:?}");
+            }
+        };
+        for hue in (0..360).step_by(15) {
+            for saturation in [0.0, 0.2, 0.6, 1.0] {
+                for lightness in [0.05, 0.3, 0.5, 0.8] {
+                    let c = from_hsl([hue as f32, saturation, lightness]);
+                    let other = from_hsl([hue as f32 + 150.0, 0.7, 0.5]);
+                    check(c, &[c]);
+                    check(c, &[c, other]);
+                }
+            }
+        }
+        check(Color32::GRAY, &[]);
+        assert_eq!(marker(None), from_hsl(PLAIN_MARK));
+        assert_eq!(marker(Some(&[Color32::GRAY])), from_hsl(PLAIN_MARK));
+    }
+
+    #[test]
+    fn lines_move_up_without_jumps() {
+        let flow = flow_at(&even_source(4, 3.0), AREAS[0].0, AREAS[0].1);
+        let at = |now: f64| flow.place(flow.position(now));
+        let time = flow.blocks[1].time;
+        let mut before = at(time);
+        for i in 1..=400 {
+            let after = at(time + STACK_SCROLL * f64::from(i) / 400.0);
+            for a in &after {
+                if let Some(b) = before.iter().find(|b| b.step == a.step) {
+                    assert!(a.top <= b.top + 1e-3 && b.top - a.top < 3.0, "{b:?} {a:?}");
+                    assert!((a.scale - b.scale).abs() < 0.01 && (a.ink - b.ink).abs() < 0.03);
+                }
+            }
+            before = after;
+        }
+        assert_eq!(flow.position(time + STACK_SCROLL), 1.0);
+    }
+
+    #[test]
+    fn live_lines_are_written_as_they_are_sung() {
+        for gap in [0.5, 3.0] {
+            let source = even_source(8, gap);
+            let (steps, book) = book_at(&source, Vec2::new(800.0, 740.0), 85.0);
+            let t = &book.timings;
+            for i in 0..7 {
+                assert!((t[i].start - (steps[i].time - LIVE_LEAD)).abs() < 1e-6);
+                assert!(t[i].written < t[i + 1].start && t[i].written <= t[i].leaves);
+                // Nothing of a line shows before its time, and it stays bright while sung.
+                assert_eq!(t[i + 1].strength(t[i].written), 0.0);
+                assert_eq!(t[i].strength(t[i].written), 1.0);
+            }
+            assert_eq!(book.pages[0], 0..4);
+            assert_eq!([1, 2].map(|i| t[i].strength(t[3].written)), [SUNG_ALPHA; 2]);
+            assert!((0..4).all(|i| t[i].strength(t[4].start) < 1e-3));
+        }
+    }
+
+    #[test]
+    fn half_second_lines_are_written_in_time() {
+        let flow = flow_at(&even_source(12, 0.5), AREAS[0].0, AREAS[0].1);
+        for (k, block) in flow.blocks.iter().enumerate() {
+            let settled = block.time + block.glide;
+            assert_eq!(flow.position(settled), k as f32);
+            let next = flow.blocks.get(k + 1).map_or(f64::INFINITY, |b| b.time);
+            assert!(settled <= next - 0.25);
+            assert!(block.pens[0].written <= block.time - 0.5 * (1.0 - WRITING_SHARE) + 1e-6);
+        }
+    }
+
+    #[test]
+    fn ink_shows_what_is_sung_and_what_comes() {
+        let flow = flow_at(&even_source(8, 3.0), AREAS[0].0, AREAS[0].1);
+        let seen = |now: f64| -> Vec<(usize, f32)> {
+            let placed = flow.place(flow.position(now)).into_iter();
+            placed
+                .filter(|p| now >= flow.blocks[p.step].pens[0].start)
+                .map(|p| (p.step, p.ink))
+                .collect()
+        };
+        assert_eq!(seen(5.0), []);
+        assert_eq!(seen(9.5), [(0, UPCOMING_ALPHA)]);
+        assert_eq!(seen(12.5), [(0, 1.0), (1, UPCOMING_ALPHA)]);
+        for i in 1..7 {
+            let now = 12.5 + 3.0 * i as f64;
+            let expected = [(i - 1, SUNG_ALPHA), (i, 1.0), (i + 1, UPCOMING_ALPHA)];
+            assert_eq!(seen(now), expected);
+        }
+        assert_eq!(seen(300.0), [(6, SUNG_ALPHA), (7, 1.0)]);
+        // A line with no room above is gone by then.
+        assert_eq!(
+            (flow_ink(-1.0, true), flow_ink(-1.0, false)),
+            (SUNG_ALPHA, 0.0)
+        );
+        const { assert!(UPCOMING_ALPHA > 1.5 * SUNG_ALPHA) };
+    }
+
+    #[test]
+    fn lines_after_gaps_wait_for_their_time() {
+        let source = [
+            (20.0, "first line"),
+            (24.0, ""),
+            (60.0, "second line"),
+            (90.0, "third"),
+        ];
+        let written = |flow: &Flow, k: usize| flow.blocks[k].pens[0].written;
+        let flow = flow_at(&source, AREAS[0].0, AREAS[0].1);
+        assert!((written(&flow, 0) - (20.0 - FIRST_AHEAD)).abs() < 1e-6);
+        assert!((written(&flow, 1) - (60.0 - GAP_AHEAD)).abs() < 1e-6);
+        assert!((written(&flow, 2) - (90.0 - GAP_AHEAD)).abs() < 1e-6);
+        // The line before the gap stays in place through it.
+        assert_eq!(flow.position(50.0), 0.0);
+        // A song that starts at once shows its first line whole.
+        let at_once = source.map(|(t, l)| (t - 20.0, l));
+        let flow = flow_at(&at_once, AREAS[0].0, AREAS[0].1);
+        assert_eq!(flow.blocks[0].pens[0].progress(0.0), 1.0);
+    }
+
+    #[test]
+    fn lines_sharing_a_time_are_one_step() {
+        let source = [
+            (5.0, "a"),
+            (10.0, "line"),
+            (10.0, "translation"),
+            (14.0, "b"),
+        ];
+        let flow = flow_at(&source, AREAS[0].0, AREAS[0].1);
+        assert_eq!(flow.blocks.len(), 3);
+        let pens = &flow.blocks[1].pens;
+        assert!(pens[0].written <= pens[1].start + 1e-9 && pens[1].written < 10.0);
+    }
+
+    #[test]
+    fn short_lines_are_written_at_the_largest_size() {
+        let source = [(1.0, "one two"), (2.0, "three")];
+        let (_, book) = book_at(&source, Vec2::new(1600.0, 700.0), 80.0);
+        assert!(book.rows.iter().all(|(_, size)| *size == 80.0));
+        assert_eq!(book.pages.len(), 1);
+        let flow = flow_at(&source, Vec2::new(1600.0, 700.0), 80.0);
+        assert!(flow.blocks.iter().all(|b| b.size == 80.0));
+    }
+
+    #[test]
+    fn writing_progress_only_grows() {
+        let t = Timing::new(5.0, 2.0);
+        assert_eq!((t.progress(0.0), t.strength(4.9)), (0.0, 0.0));
+        let shares: Vec<f32> = (0..=30)
+            .map(|i| t.progress(4.5 + 0.1 * f64::from(i)))
+            .collect();
+        assert!(shares.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!((shares[0], shares[30]), (0.0, 1.0));
+        assert_eq!(Timing::new(5.0, 0.0).progress(5.0), 1.0);
+    }
+
+    #[test]
+    fn unsynced_pages_are_written_as_they_start() {
+        let pages = [0..2, 2..4];
+        let t = plain_timings(&pages, &[20.0; 4], Some(100.0));
+        assert_eq!((t[0].start, t[2].start), (0.0, 50.0));
+        assert!((t[0].written - t[1].start).abs() < 1e-6);
+        assert!(t[1].written < t[1].leaves && t[1].leaves < t[2].start);
+        assert_eq!((t[0].strength(20.0), t[0].strength(50.0)), (1.0, 0.0));
+        let t = plain_timings(&pages, &[20.0; 4], None);
+        assert!(t[1].written.is_finite() && t[2].start.is_infinite());
+    }
+
+    #[test]
+    fn everything_keeps_to_the_left_half() {
+        use crate::player::{PlayerState, SongInfo};
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let long = "A Very Long Title That Goes On And On, WWWWWWWWWWWWWWWWWWWW (Remastered)";
+        let song = SongInfo {
+            id: 1,
+            file: "long.flac".into(),
+            title: long.into(),
+            artist: long.into(),
+            album: String::new(),
+            duration: None,
+            origin: crate::player::Origin::Mpd,
+        };
+        let player = PlayerState::snapshot(song, Default::default(), PlayState::Paused);
+        for (scale, up_next_size) in [(1.0, 1.0), (4.0, 4.0)] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1840.0, 1000.0));
+                let view = View {
+                    sizes: TextSizes {
+                        title: scale,
+                        artist: scale,
+                        lyrics: scale,
+                        clock: scale,
+                    },
+                    up_next_size,
+                    ..test_view(&player)
+                };
+                let up_next = UpNext::new(ui, screen, &view);
+                let sheet = Sheet::new(ui.painter(), screen, &up_next, &view);
+                let half = screen.width() * LEFT_HALF;
+                let x = sheet.cover.right() + 1000.0 * HEADER_GAP;
+                let [title, artist] = sheet.header.as_ref().expect("header");
+                for text in [title, artist] {
+                    assert!(text.is_cut() && x + text.shown_width() <= half + 0.1);
+                }
+                assert!((title.size - 1000.0 * TITLE_SIZE * scale * MIN_HEADING).abs() < 0.01);
+                assert!(artist.size < title.size);
+                assert!(sheet.page.right() <= half + 0.1 && sheet.page.height() > 0.0);
+                assert!(sheet.right - sheet.clock_width > half);
+                // Letters reach no further than the room left for them.
+                let words = Words::measure(ui.painter(), long);
+                let largest = 1000.0 * LYRICS_SIZE * scale;
+                let steps = read_steps([(None, long)].into_iter()).1;
+                let size = sheet.page.size();
+                let words = [words];
+                let book = Book::new(&steps, &words, size, largest, true);
+                let flow = Flow::new(&steps, &words, &[50.0], size, largest, false);
+                let block = &flow.blocks[0];
+                let sung = (block.lines[0].clone(), block.size);
+                for (rows, size) in book.rows.iter().chain([&sung]) {
+                    for row in rows {
+                        let ink = lay_out(ui.painter(), row, *size).mesh_bounds.right();
+                        assert!(sheet.page.left() + ink <= half + 0.5, "{row}: {ink}");
+                    }
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn bottom_padding_matches_the_top() {
+        use crate::player::{PlayerState, SongInfo};
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let song = SongInfo {
+            id: 1,
+            file: "a.flac".into(),
+            title: "Title".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: None,
+            origin: crate::player::Origin::Mpd,
+        };
+        let player = PlayerState::snapshot(song, Default::default(), PlayState::Paused);
+        for (w, h) in [
+            (1920.0, 1080.0),
+            (1840.0, 1000.0),
+            (1080.0, 1920.0),
+            (1080.0, 1080.0),
+        ] {
+            for scale in [0.5, 1.0, 4.0] {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+                    let view = View {
+                        sizes: TextSizes {
+                            artist: scale,
+                            clock: scale,
+                            ..TextSizes::default()
+                        },
+                        ..test_view(&player)
+                    };
+                    let up_next = UpNext::new(ui, screen, &view);
+                    let sheet = Sheet::new(ui.painter(), screen, &up_next, &view);
+                    let padding = sheet.cover.top();
+                    assert!((h - sheet.footer - padding).abs() < 0.01);
+                    if w > h {
+                        assert_eq!(sheet.signature, sheet.footer);
+                    } else {
+                        assert!(sheet.signature < sheet.footer);
+                    }
+                    // The letters stand on that line, and the lyrics end above them.
+                    let galley = lay_out(ui.painter(), "Hxn", sheet.signature_size);
+                    let ink = galley.mesh_bounds;
+                    let base = baseline(&galley);
+                    assert!(
+                        (ink.bottom() - base).abs() < sheet.signature_size * 0.1 + 1.0,
+                        "{ink} {base} {}",
+                        sheet.signature_size
+                    );
+                    let top = sheet.signature - (base - ink.top());
+                    assert!(sheet.page.bottom() < top, "{} {top}", sheet.page.bottom());
+                });
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    fn test_view(player: &crate::player::PlayerState) -> View<'_> {
+        View {
+            player,
+            art: Default::default(),
+            next_cover: None,
+            show_clock: true,
+            lyrics_enabled: true,
+            lyrics: LyricsState::Loading,
+            now: chrono::Local::now(),
+            capture: false,
+            motion: true,
+            artist_bg: false,
+            tint: true,
+            skip_buttons: false,
+            lyrics_align: LyricsAlign::Left,
+            lyrics_flow: crate::config::LyricsFlow::Stacked,
+            lyrics_writing: LyricsWriting::Ahead,
+            sizes: TextSizes::default(),
+            up_next_size: 1.0,
+        }
+    }
+
+    #[test]
+    fn pen_moves_forward_and_rests_between_words() {
+        let glyphs = [(1.0, 0.0, 10.0), (0.8, 10.0, 12.0), (1.5, 12.0, 30.0)];
+        let at: Vec<f32> = (0..=20)
+            .map(|i| pen_position(&glyphs, i as f32 / 20.0))
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] <= w[1]), "{at:?}");
+        assert_eq!((at[0], at[20]), (0.0, 30.0));
+        assert!(stroke(' ', 0.2) > stroke('i', 0.2) * 0.9);
+        assert!(stroke('m', 0.7) > stroke('i', 0.2));
+        assert_eq!(pen_position(&[], 0.5), 0.0);
+    }
+
+    #[test]
+    fn letters_appear_from_the_left() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let mut seen = Vec::new();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let galley = lay_out(ui.painter(), "Folded jolly", 80.0);
+            seen = [0.0, 0.25, 0.5, 0.75, 1.0]
+                .map(|p| {
+                    let part = partly_written(&galley, p, 80.0);
+                    let mesh = &part.rows[0].visuals.mesh;
+                    assert!(mesh.is_valid());
+                    let opaque = mesh.vertices.iter().filter(|v| v.color == INK);
+                    let right = |v: f32, w: &Vertex| v.max(w.pos.x);
+                    opaque.fold(0.0, right)
+                })
+                .to_vec();
+            let full = &galley.rows[0].visuals.mesh.vertices;
+            let end = full.iter().map(|v| v.pos.x).fold(0.0, f32::max);
+            assert!((seen[4] - end).abs() < 0.5, "{seen:?} {end}");
+        });
+        output.textures_delta.clear();
+        assert_eq!(seen[0], 0.0);
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    }
+
+    #[test]
+    fn page_takes_the_hue_of_the_vivid_colour() {
+        let (brown, blue) = (
+            Color32::from_rgb(60, 40, 38),
+            Color32::from_rgb(40, 110, 180),
+        );
+        assert_eq!(most_vivid(&[brown, blue]), Some(blue));
+        assert_eq!(most_vivid(&[]), None);
+        let page = paper(brown, Some(blue));
+        assert!(page.b() > page.g() && page.g() > page.r(), "{page:?}");
+    }
+
+    #[test]
+    fn page_keeps_the_ink_readable() {
+        for average in [
+            Color32::BLACK,
+            Color32::WHITE,
+            Color32::from_rgb(250, 220, 40),
+            Color32::from_rgb(40, 200, 120),
+            Color32::from_rgb(220, 40, 60),
+        ] {
+            for vivid in [None, Some(Color32::from_rgb(255, 255, 0))] {
+                assert!(contrast(INK, paper(average, vivid)) >= INK_CONTRAST);
+            }
+        }
+        assert!(contrast(INK, PLAIN_PAPER) >= INK_CONTRAST);
+    }
+
+    /// Renders the layout to the PNG named by `ENCORE_HANDWRITTEN_SNAPSHOT`, with the cover from
+    /// the image file `ENCORE_HANDWRITTEN_COVER`, at `ENCORE_HANDWRITTEN_FRAME`
+    /// (`<width>x<height>`). `ENCORE_HANDWRITTEN_CASE` is `long`, `plain`, `none`, `loading`,
+    /// `untinted`, `still` (without motion) or `large` (with large text and the Up next card).
+    /// `ENCORE_HANDWRITTEN_AT` lists playback positions in seconds, separated by commas; each
+    /// after the first goes to a file numbered by its place. Lines are
+    /// `ENCORE_HANDWRITTEN_INTERVAL` seconds apart from 0:10 on, 5 by default.
+    /// `ENCORE_HANDWRITTEN_FONT` is a font list entry, `ENCORE_HANDWRITTEN_TITLE` a title, `_ARTIST` an artist and
+    /// `ENCORE_HANDWRITTEN_WRITING` is `ahead`, `highlight` or `live`.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn handwritten_snapshot() {
+        use crate::art::{cover_images, upload};
+        use crate::export::render::Renderer;
+        use crate::player::{Origin, PlayState, PlayerState};
+        use crate::ui::ArtView;
+        use std::time::Duration;
+
+        let env = |name: &str| std::env::var(format!("ENCORE_HANDWRITTEN_{name}")).ok();
+        let out: std::path::PathBuf = env("SNAPSHOT")
+            .map_or_else(|| std::env::temp_dir().join("handwritten.png"), Into::into);
+        let frame = env("FRAME").unwrap_or_else(|| "1920x1080".into());
+        let (w, h) = frame.split_once('x').expect("<width>x<height>");
+        let (w, h): (u32, u32) = (w.parse().expect("width"), h.parse().expect("height"));
+        let case = env("CASE").unwrap_or_default();
+        let song = |title: &str, artist: &str| SongInfo {
+            id: 1,
+            file: format!("{title}.flac"),
+            title: title.into(),
+            artist: artist.into(),
+            album: "Album".into(),
+            duration: Some(Duration::from_secs(100)),
+            origin: Origin::Mpd,
+        };
+        let lines: &[&str] = if case == "long" {
+            &[
+                "I have been walking around this city since the lights went out on Sunday",
+                "and nobody asked me",
+                "whether the letters that I folded in my coat were ever going to find you",
+                "or where I would be sleeping",
+            ]
+        } else {
+            &[
+                "Folded small, it’s all I know",
+                "I kept your letter in my coat",
+                "Would you call me by my name?",
+                "If the morning never came",
+                "",
+                "Quiet nights and miles of rain",
+                "Écoute encore, the slow refrain",
+                "",
+            ]
+        };
+        let lyrics = match case.as_str() {
+            "plain" => LyricsState::Found(Arc::new(Lyrics::Plain(
+                lines.iter().map(|l| (*l).to_owned()).collect(),
+            ))),
+            "none" => LyricsState::NotFound,
+            "loading" => LyricsState::Loading,
+            _ => {
+                let interval = env("INTERVAL").map_or(5.0, |s| s.parse().expect("interval"));
+                let line = |i: usize| encore::lyrics::LyricLine {
+                    time: Duration::from_secs_f64(10.0 + i as f64 * interval),
+                    text: lines[i % lines.len()].to_owned(),
+                };
+                let lines = (0..lines.len() * 2).map(line).collect();
+                LyricsState::Found(Arc::new(Lyrics::Synced(lines)))
+            }
+        };
+        let at: Vec<f64> = env("AT")
+            .unwrap_or_else(|| "17".into())
+            .split(',')
+            .map(|s| s.parse().expect("seconds"))
+            .collect();
+        let player = |at: f64| {
+            let title = env("TITLE").unwrap_or_else(|| "Je te laisserai des mots".into());
+            let artist = env("ARTIST").unwrap_or_else(|| "Pop Smoke, Lil Baby, DaBaby".into());
+            let current = song(&title, &artist);
+            let at = Duration::from_secs_f64(at);
+            let mut player = PlayerState::snapshot(current, at, PlayState::Paused);
+            player.next = Some(song("Pray For Me", "The Weeknd"));
+            player
+        };
+
+        let mut r = Renderer::new([w, h]).expect("renderer");
+        let font = env("FONT").map_or_else(Default::default, |entry| {
+            let spec = crate::ui::fonts::FontSpec::parse(&entry, None);
+            crate::ui::fonts::resolve(&spec).expect("display font")
+        });
+        crate::ui::fonts::TextLook {
+            font,
+            ..Default::default()
+        }
+        .install(r.ctx());
+        let art = env("COVER").map(|path| {
+            let image = image::open(path).expect("cover");
+            upload(r.ctx(), "cover", cover_images(image, None))
+        });
+        let now = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 3, 14, 12, 34, 0)
+            .single()
+            .expect("date");
+        let mut time = 0.0;
+        for (n, &at) in at.iter().enumerate() {
+            let player = player(at);
+            let mut pixels = Vec::new();
+            // Long enough for the clock and the Up next card to settle.
+            for _ in 0..if n == 0 { 36 } else { 1 } {
+                time += 1.0 / 30.0;
+                let px = r
+                    .render_frame(time, 1.0 / 30.0, |ui| {
+                        let view = View {
+                            art: ArtView {
+                                current: art.as_ref(),
+                                fade: 1.0,
+                                ..Default::default()
+                            },
+                            lyrics: lyrics.clone(),
+                            now,
+                            motion: case != "still",
+                            tint: case != "untinted",
+                            sizes: if case == "large" {
+                                TextSizes {
+                                    title: 2.0,
+                                    artist: 2.0,
+                                    lyrics: 1.5,
+                                    clock: 2.0,
+                                }
+                            } else {
+                                TextSizes::default()
+                            },
+                            up_next_size: if case == "large" { 2.0 } else { 1.0 },
+                            lyrics_writing: match env("WRITING").as_deref() {
+                                Some("live") => LyricsWriting::Live,
+                                Some("highlight") => LyricsWriting::Highlight,
+                                _ => LyricsWriting::Ahead,
+                            },
+                            ..test_view(&player)
+                        };
+                        draw(ui, &view);
+                    })
+                    .expect("frame");
+                pixels = px.to_vec();
+            }
+            let out = match n {
+                0 => out.clone(),
+                n => out.with_extension(format!("{n}.png")),
+            };
+            image::RgbaImage::from_raw(w, h, pixels)
+                .expect("image")
+                .save(out)
+                .expect("save");
+        }
+    }
+}

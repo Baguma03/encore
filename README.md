@@ -1,6 +1,6 @@
 # Encore
 
-Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://www.musicpd.org) or any MPRIS player (Spotify, Firefox, VLC, mpv, Rhythmbox...) and shows the current song with its album art, colours drawn from the cover or the artist image behind it, time-synced lyrics and three layouts, plus a lyrics manager and lyric clip export. It displays and controls playback (play/pause, seek, previous/next); it is not a full player or MPD client.
+Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://www.musicpd.org) or any MPRIS player (Spotify, Firefox, VLC, mpv, Rhythmbox...) and shows the current song with its album art, colours drawn from the cover or the artist image behind it, time-synced lyrics and five layouts, plus a lyrics manager and lyric clip export. It displays and controls playback (play/pause, seek, previous/next); it is not a full player or MPD client.
 
 ## Screenshots
 | Encore Classic                                                                                       | Classic                                                                                               | Vibrant                                                                          |
@@ -9,7 +9,7 @@ Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://w
 | ![Encore Classic layout over an artist background](docs/images/encore-classic-artist-background.png) | ![Classic layout over an artist background with the clock](docs/images/classic-artist-background.png) | ![Classic layout with the date and clock overlay](docs/images/classic-clock.png) |
 
 ## Features
-- Three [layouts](docs/layouts.md): Encore Classic, Classic and Vibrant, with a moving album-art backdrop and an "Up next" card
+- [Layouts](docs/layouts.md): Encore Classic, Classic, Vibrant, Blend and Handwritten, with a moving album-art backdrop and an "Up next" card
 - [Album colours](docs/layouts.md#album-colours) for text, icons and bars, drawn from the cover, or from the artist image when it is the background
 - A switchable [display font](docs/layouts.md#display-font) for titles, lyrics and the clock: the bundled Figtree, any installed font or a font file
 - Time-synced [lyrics](docs/lyrics.md) from local files, a cache, LRCLIB or KuGou
@@ -97,8 +97,8 @@ Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` sho
 | `Space` (or click)                    | Play/pause                                                                                             |
 | `←` / `→`                             | Seek 5 seconds back / forward within the song                                                          |
 | `<` / `>` (`Shift`+`,` / `Shift`+`.`) | Previous / next track (`,` and `.` alone do nothing)                                                   |
-| `l`                                   | Cycle layouts (Encore Classic → Classic → Vibrant)                                                     |
-| `h`                                   | Cycle layouts backwards (Encore Classic → Vibrant → Classic)                                           |
+| `l`                                   | Cycle layouts (Encore Classic → Classic → Vibrant → Blend → Handwritten)                               |
+| `h`                                   | Cycle layouts backwards (Encore Classic → Handwritten → Blend → Vibrant → Classic)                     |
 | `y`                                   | Toggle lyrics                                                                                          |
 | `Shift`+`y`                           | Open/close the [lyrics manager](docs/lyrics.md#lyrics-manager)                                         |
 | `t`                                   | Toggle date/clock overlay                                                                              |
@@ -107,8 +107,8 @@ Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` sho
 | `k`                                   | Toggle album colours                                                                                   |
 | `u` / `Shift`+`u`                     | Cycle the [display font](docs/layouts.md#display-font) forwards / backwards through `display_fonts`    |
 | `s`                                   | Toggle the previous/next buttons beside the Encore Classic layout's progress bar                       |
-| `j`                                   | Cycle the Encore Classic layout's lyric alignment (left → centre → right → right column, left-aligned) |
-| `o`                                   | Cycle the Encore Classic layout's lyric flow (classic → stacked → scrolling)                           |
+| `j`                                   | Cycle the lyric alignment in Encore Classic and Blend (left → centre → right → right column, left-aligned) |
+| `o`                                   | Cycle the lyric flow in Encore Classic and Blend (classic → stacked → scrolling), or when Handwritten writes each line (ahead → highlight → live) |
 | `e`                                   | Open/close the [lyric clip export panel](docs/export.md#the-panel)                                     |
 | `[` / `]`                             | Mark the clip in-point / out-point at the current playback position                                    |
 | `?`                                   | Show/hide the keyboard shortcuts overlay                                                               |
@@ -118,7 +118,7 @@ Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` sho
 `?` opens a "Keyboard shortcuts" cheatsheet over a dimmed backdrop: a dark card with the keys grouped into Playback, Lyrics, Display, Export and App across three columns, each key drawn as an outlined monospace key cap beside its description, with alternative keys separated by a `/` and the keys of a combination joined by a `+`. Press `?` again, press `Esc`, click the × in the card's corner, or click outside the card to close it; the click does not toggle play/pause. Other keys keep working while it is open. While the export panel or the lyrics manager is open, `?` does nothing.
 
 ## Documentation
-- [Layouts and appearance](docs/layouts.md): the three layouts, album colours, up next, moving backdrop and backgrounds
+- [Layouts and appearance](docs/layouts.md): the layouts, album colours, up next, moving backdrop and backgrounds
 - [Configuration](docs/configuration.md): the configuration file and environment variables
 - [Players](docs/players.md): MPD setup, MPRIS players, choosing a source and player, album art
 - [Lyrics](docs/lyrics.md): lyric sources, online lookup, the lyrics manager and the sync view
@@ -130,9 +130,9 @@ Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` sho
 Issues and pull requests are welcome.
 
 ## Licence
-MIT — see [LICENSE](LICENSE). The bundled [Figtree](https://github.com/erikdkennedy/figtree) and [Lexend Deca](https://github.com/googlefonts/lexend) fonts are licensed under the SIL Open Font License 1.1 — see [assets/font/OFL-Figtree.txt](assets/font/OFL-Figtree.txt) and [assets/font/OFL-LexendDeca.txt](assets/font/OFL-LexendDeca.txt).
+MIT — see [LICENSE](LICENSE). The bundled [Figtree](https://github.com/erikdkennedy/figtree), [Lexend Deca](https://github.com/googlefonts/lexend) and [Caveat](https://github.com/googlefonts/caveat) fonts are licensed under the SIL Open Font License 1.1 — see [assets/font/OFL-Figtree.txt](assets/font/OFL-Figtree.txt), [assets/font/OFL-LexendDeca.txt](assets/font/OFL-LexendDeca.txt) and [assets/font/OFL-Caveat.txt](assets/font/OFL-Caveat.txt).
 
 ## Credits
 Encore began as a fork of mpd-display-rs by Allison Linhart, original repository has since been taken down.
 
-Built with [eframe/egui](https://crates.io/crates/eframe), the [mpd](https://crates.io/crates/mpd) crate and [zbus](https://crates.io/crates/zbus). Online lyrics come from [LRCLIB](https://lrclib.net) and KuGou, and artist images from [TheAudioDB](https://www.theaudiodb.com) and [Deezer](https://www.deezer.com). The now playing display is set in [Figtree](https://github.com/erikdkennedy/figtree) by Erik Kennedy ([licence](assets/font/OFL-Figtree.txt)) unless another display font is chosen, and the interface in [Lexend Deca](https://github.com/googlefonts/lexend) by the Lexend Project ([licence](assets/font/OFL-LexendDeca.txt)), both under the SIL Open Font License 1.1.
+Built with [eframe/egui](https://crates.io/crates/eframe), the [mpd](https://crates.io/crates/mpd) crate and [zbus](https://crates.io/crates/zbus). Online lyrics come from [LRCLIB](https://lrclib.net) and KuGou, and artist images from [TheAudioDB](https://www.theaudiodb.com) and [Deezer](https://www.deezer.com). The now playing display is set in [Figtree](https://github.com/erikdkennedy/figtree) by Erik Kennedy ([licence](assets/font/OFL-Figtree.txt)) unless another display font is chosen, and the interface in [Lexend Deca](https://github.com/googlefonts/lexend) by the Lexend Project ([licence](assets/font/OFL-LexendDeca.txt)). The Handwritten layout is written in [Caveat](https://github.com/googlefonts/caveat) by the Caveat Project ([licence](assets/font/OFL-Caveat.txt)). All three are under the SIL Open Font License 1.1.

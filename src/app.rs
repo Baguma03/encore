@@ -6,7 +6,7 @@ use egui::{Event, Key, Modifiers, ViewportCommand};
 use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState};
 
 use crate::art::ArtLoader;
-use crate::config::{Config, LyricsAlign, LyricsFlow, Source};
+use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting, Source};
 use crate::export::{self, Aspect, ExportJob, ExportRequest, ExportStatus, Quality};
 use crate::layout::Layout;
 use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
@@ -24,6 +24,7 @@ const MARK_TOAST: Duration = Duration::from_secs(2);
 const SAVED_TOAST: Duration = Duration::from_secs(8);
 const FAILED_TOAST: Duration = Duration::from_secs(10);
 const CANCELLED_TOAST: Duration = Duration::from_secs(3);
+const NOTICE_TOAST: Duration = Duration::from_secs(3);
 const FONT_TOAST: Duration = Duration::from_secs(3);
 /// How far ← and → seek within the song.
 const SEEK_STEP: Duration = Duration::from_secs(5);
@@ -248,8 +249,10 @@ pub struct App {
     colour_source: ColourSource,
     tint: bool,
     skip_buttons: bool,
-    lyrics_align: LyricsAlign,
+    /// Alignment of each layout's lyrics, kept for the session.
+    lyrics_align: HashMap<Layout, LyricsAlign>,
     lyrics_flow: LyricsFlow,
+    lyrics_writing: LyricsWriting,
     /// The display fonts `u` cycles through.
     display_fonts: DisplayFonts,
     /// The installed fonts with their text sizes, which exports also use.
@@ -317,8 +320,9 @@ impl App {
             artist_bg: Layout::all().map(|l| (l, config.artist_bg(l))).collect(),
             tint: config.tint,
             skip_buttons: config.skip_buttons,
-            lyrics_align: config.lyrics_align,
+            lyrics_align: Layout::all().map(|l| (l, config.lyrics_align(l))).collect(),
             lyrics_flow: config.lyrics_flow,
+            lyrics_writing: config.lyrics_writing,
             display_fonts,
             text,
             show_clock: config.clock,
@@ -381,13 +385,28 @@ impl App {
             Action::Lyrics => self.lyrics_enabled = !self.lyrics_enabled,
             Action::Clock => self.show_clock = !self.show_clock,
             Action::Motion => self.motion = !self.motion,
+            Action::ArtistBackground if !self.layout.artist_image => {
+                let text = format!("{} always uses the album cover", self.layout.name);
+                self.toasts
+                    .replace("Artist background", Toast::new(text, NOTICE_TOAST));
+            }
             Action::ArtistBackground => {
                 let on = self.artist_bg_for(self.layout);
                 self.artist_bg.insert(self.layout, !on);
             }
             Action::Tint => self.tint = !self.tint,
             Action::SkipButtons => self.skip_buttons = !self.skip_buttons,
-            Action::LyricsAlign => self.lyrics_align = self.lyrics_align.next(),
+            Action::LyricsAlign if !self.layout.aligns_lyrics => {}
+            Action::LyricsAlign => {
+                let align = self.lyrics_align_for(self.layout).next();
+                self.lyrics_align.insert(self.layout, align);
+            }
+            Action::LyricsFlow if self.layout.writes_lyrics => {
+                self.lyrics_writing = self.lyrics_writing.next();
+                let text = self.lyrics_writing.description();
+                self.toasts
+                    .replace("Lyrics", Toast::new(text, NOTICE_TOAST));
+            }
             Action::LyricsFlow => self.lyrics_flow = self.lyrics_flow.next(),
             Action::DisplayFont | Action::DisplayFontBack => {
                 let change = self.display_fonts.step(action == Action::DisplayFont);
@@ -484,6 +503,13 @@ impl App {
         self.artist_bg.get(&layout).copied().unwrap_or(false)
     }
 
+    fn lyrics_align_for(&self, layout: Layout) -> LyricsAlign {
+        self.lyrics_align
+            .get(&layout)
+            .copied()
+            .unwrap_or(layout.lyrics_align)
+    }
+
     /// The song's lyrics, looked up even when the lyrics column is turned off.
     fn song_lyrics(&self, song: &SongInfo) -> LyricsState {
         let key = song.lyrics_key();
@@ -509,8 +535,9 @@ impl App {
                 artist_bg: self.artist_bg.clone(),
                 tint: self.tint,
                 skip_buttons: self.skip_buttons,
-                lyrics_align: self.lyrics_align,
+                lyrics_align: self.lyrics_align.clone(),
                 lyrics_flow: self.lyrics_flow,
+                lyrics_writing: self.lyrics_writing,
                 text: self.text.clone(),
             },
         ));
@@ -549,7 +576,8 @@ impl App {
             .is_some_and(|s| s.lyrics_key() == key);
         // The timing view docks away from the lyrics: right when an aligned layout's lyrics sit
         // on the left, else left.
-        let dock_right = self.layout.aligns_lyrics && self.lyrics_align == LyricsAlign::Left;
+        let dock_right =
+            self.layout.aligns_lyrics && self.lyrics_align_for(self.layout) == LyricsAlign::Left;
         let env = lyrics_panel::Env {
             provider: &self.lyrics,
             elapsed: playing.then(|| state.elapsed()),
@@ -695,8 +723,9 @@ impl App {
             artist_bg: self.artist_bg_for(self.layout),
             tint: self.tint,
             skip_buttons: self.skip_buttons,
-            lyrics_align: self.lyrics_align,
+            lyrics_align: self.lyrics_align_for(self.layout),
             lyrics_flow: self.lyrics_flow,
+            lyrics_writing: self.lyrics_writing,
             sizes: self.text.sizes,
             up_next_size: self.text.up_next_size,
         }

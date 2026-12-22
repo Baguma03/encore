@@ -15,6 +15,7 @@ use super::up_next::{self, UpNext};
 use super::widgets::{ease, lerp};
 use super::{display_bold, display_light, with_alpha, View};
 use crate::art;
+use crate::config::LyricsAlign;
 use crate::export::Aspect;
 use crate::layout::LayoutSpec;
 use crate::player::{Command, SongInfo};
@@ -25,8 +26,11 @@ pub static LAYOUT: LayoutSpec = LayoutSpec {
     draw,
     aspects: &Aspect::ALL,
     artist_bg: false,
+    artist_image: true,
     aligns_lyrics: false,
+    lyrics_align: LyricsAlign::Right,
     flows_lyrics: false,
+    writes_lyrics: false,
     animated_backdrop: true,
 };
 

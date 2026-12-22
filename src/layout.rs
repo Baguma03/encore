@@ -6,15 +6,18 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
+use crate::config::LyricsAlign;
 use crate::export::Aspect;
 use crate::player::Command;
-use crate::ui::{classic, encore_classic, vibrant, View};
+use crate::ui::{blend, classic, encore_classic, handwritten, vibrant, View};
 
 /// Every layout, in the order `l` cycles through them. The first is the default.
 static LAYOUTS: &[Layout] = &[
     Layout(&encore_classic::LAYOUT),
     Layout(&classic::LAYOUT),
     Layout(&vibrant::LAYOUT),
+    Layout(&blend::LAYOUT),
+    Layout(&handwritten::LAYOUT),
 ];
 
 /// What the rest of the app needs to know about a layout.
@@ -29,10 +32,18 @@ pub struct LayoutSpec {
     pub aspects: &'static [Aspect],
     /// Whether the artist image is the background unless the configuration says otherwise.
     pub artist_bg: bool,
+    /// Whether the layout can use the artist image as its background. Without it the album
+    /// colours always come from the cover.
+    pub artist_image: bool,
     /// Whether the lyrics follow [`View::lyrics_align`].
     pub aligns_lyrics: bool,
+    /// Alignment of the lyrics unless the configuration sets one.
+    pub lyrics_align: LyricsAlign,
     /// Whether synced lyrics follow [`View::lyrics_flow`].
     pub flows_lyrics: bool,
+    /// Whether synced lyrics are written out as [`View::lyrics_writing`] says. A layout follows
+    /// at most one of the two.
+    pub writes_lyrics: bool,
     /// Whether the moving backdrop animates continuously, even while playback is paused.
     pub animated_backdrop: bool,
 }
@@ -173,6 +184,12 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_flow_or_are_written() {
+        assert!(Layout::all().all(|l| !(l.flows_lyrics && l.writes_lyrics)));
+        assert!(layout("handwritten").writes_lyrics);
+    }
+
+    #[test]
     fn every_layout_exports_in_some_shape() {
         for l in Layout::all() {
             assert!(!l.aspects.is_empty(), "{l:?}");
@@ -185,7 +202,7 @@ mod tests {
     #[test]
     fn formats_follow_the_supported_shapes() {
         let chosen = [Aspect::Square, Aspect::Portrait];
-        for id in ["classic", "vibrant"] {
+        for id in ["classic", "vibrant", "blend"] {
             let l = layout(id);
             assert_eq!(l.formats(&chosen), [Aspect::Portrait, Aspect::Square]);
             assert!(l.formats(&[]).is_empty());

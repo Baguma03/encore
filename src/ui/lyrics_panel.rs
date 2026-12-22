@@ -3259,7 +3259,7 @@ mod snapshot {
 
     use super::*;
     use crate::art;
-    use crate::config::{LyricsAlign, LyricsFlow};
+    use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting};
     use crate::export::render::Renderer;
     use crate::player::{Origin as PlayerOrigin, PlayState, PlayerState};
     use crate::ui::toasts::Toasts;
@@ -3509,6 +3509,7 @@ mod snapshot {
                         skip_buttons: true,
                         lyrics_align: LyricsAlign::Right,
                         lyrics_flow: LyricsFlow::Stacked,
+                        lyrics_writing: LyricsWriting::Ahead,
                         sizes: Default::default(),
                         up_next_size: 1.0,
                     };

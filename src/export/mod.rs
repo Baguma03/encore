@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use encore::lyrics::LyricsState;
 use log::{info, warn};
 
-use crate::config::{Config, LyricsAlign, LyricsFlow};
+use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting};
 use crate::layout::Layout;
 use crate::player::{Origin, SongInfo};
 use crate::ui::fonts::TextLook;
@@ -95,6 +95,8 @@ pub struct ExportRequest {
     pub lyrics_align: LyricsAlign,
     /// How the Encore Classic style's synced lyrics move.
     pub lyrics_flow: LyricsFlow,
+    /// When the Handwritten style's lines are written.
+    pub lyrics_writing: LyricsWriting,
     /// The fonts and text sizes the clip's text is set in.
     pub text: TextLook,
     pub quality: Quality,
@@ -971,6 +973,7 @@ mod tests {
                 Ok("right-left") => LyricsAlign::RightColumnLeftText,
                 _ => LyricsAlign::Right,
             },
+            lyrics_writing: LyricsWriting::Ahead,
             lyrics_flow: match std::env::var("ENCORE_TEST_LYRICS_FLOW").as_deref() {
                 Ok("classic") => LyricsFlow::Classic,
                 Ok("scrolling") => LyricsFlow::Scrolling,
@@ -1165,6 +1168,7 @@ mod tests {
             skip_buttons: true,
             lyrics_align: LyricsAlign::Right,
             lyrics_flow: LyricsFlow::Stacked,
+            lyrics_writing: LyricsWriting::Ahead,
             text: TextLook::default(),
             quality: Quality::Small,
         };
