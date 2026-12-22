@@ -6,19 +6,49 @@ mod layout;
 mod player;
 mod ui;
 
+use std::ffi::OsStr;
+
 use log::{error, info, LevelFilter};
+use simple_logger::SimpleLogger;
 
 use crate::config::Config;
 
-fn main() {
-    // RUST_LOG overrides the default of info for this crate and warnings for dependencies.
-    let logger = match std::env::var_os("RUST_LOG") {
-        Some(_) => simple_logger::SimpleLogger::new().env(),
-        None => simple_logger::SimpleLogger::new()
+/// The level a value of `RUST_LOG` stands for: trace unless it names another one.
+fn log_level(rust_log: &OsStr) -> LevelFilter {
+    let value = rust_log.to_str().map(str::to_lowercase);
+    match value.as_deref() {
+        Some("debug") => LevelFilter::Debug,
+        Some("info") => LevelFilter::Info,
+        Some("warn") => LevelFilter::Warn,
+        Some("error") => LevelFilter::Error,
+        _ => LevelFilter::Trace,
+    }
+}
+
+/// The level for `ureq` and `ureq_proto` when it has to differ from the one of `rust_log`. At
+/// trace they write out raw requests, the headers with the access token included.
+fn http_log_level(rust_log: &OsStr) -> Option<LevelFilter> {
+    (log_level(rust_log) == LevelFilter::Trace).then_some(LevelFilter::Debug)
+}
+
+/// `rust_log`, the value of `RUST_LOG`, overrides the default of info for this crate and
+/// warnings for dependencies.
+fn logger(rust_log: Option<&OsStr>) -> SimpleLogger {
+    let Some(value) = rust_log else {
+        return SimpleLogger::new()
             .with_level(LevelFilter::Warn)
-            .with_module_level("encore", LevelFilter::Info),
+            .with_module_level("encore", LevelFilter::Info);
     };
-    if let Err(e) = logger.init() {
+    let logger = SimpleLogger::new().with_level(log_level(value));
+    match http_log_level(value) {
+        // The prefix covers `ureq_proto` as well.
+        Some(level) => logger.with_module_level("ureq", level),
+        None => logger,
+    }
+}
+
+fn main() {
+    if let Err(e) = logger(std::env::var_os("RUST_LOG").as_deref()).init() {
         eprintln!("failed to initialise logger: {e}");
     }
 
@@ -49,5 +79,74 @@ fn main() {
     if let Err(e) = result {
         error!("failed to run window: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use log::{Level, Log, Metadata};
+
+    use super::*;
+
+    fn enabled(rust_log: Option<&str>, target: &str, level: Level) -> bool {
+        let metadata = Metadata::builder().target(target).level(level).build();
+        logger(rust_log.map(OsStr::new)).enabled(&metadata)
+    }
+
+    #[test]
+    fn raw_requests_are_never_logged() {
+        let values = ["trace", "TRACE", "off", "encore=debug", "ureq=trace", ""];
+        for value in values {
+            for target in [
+                "ureq",
+                "ureq::run",
+                "ureq_proto::util",
+                "ureq_proto::client",
+            ] {
+                assert!(!enabled(Some(value), target, Level::Trace), "{value:?}");
+                assert!(enabled(Some(value), target, Level::Debug), "{value:?}");
+            }
+            assert!(
+                enabled(Some(value), "encore::lyrics", Level::Trace),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_levels_apply_to_every_crate() {
+        let levels = [
+            ("debug", Level::Debug),
+            ("Info", Level::Info),
+            ("WARN", Level::Warn),
+            ("error", Level::Error),
+        ];
+        for (value, highest) in levels {
+            assert_eq!(http_log_level(OsStr::new(value)), None);
+            for target in ["ureq::run", "ureq_proto::util", "encore"] {
+                for level in Level::iter() {
+                    assert_eq!(
+                        enabled(Some(value), target, level),
+                        level <= highest,
+                        "{value:?}, {target}, {level}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            http_log_level(OsStr::new("trace")),
+            Some(LevelFilter::Debug)
+        );
+        assert_eq!(http_log_level(OsStr::new("off")), Some(LevelFilter::Debug));
+    }
+
+    #[test]
+    fn without_rust_log_dependencies_only_warn() {
+        assert!(enabled(None, "encore::genius", Level::Info));
+        assert!(!enabled(None, "encore::genius", Level::Debug));
+        for target in ["ureq::run", "ureq_proto::util", "wgpu_core"] {
+            assert!(enabled(None, target, Level::Warn));
+            assert!(!enabled(None, target, Level::Info));
+        }
     }
 }

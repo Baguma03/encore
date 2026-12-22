@@ -119,17 +119,29 @@ pub fn new_agent() -> ureq::Agent {
         .new_agent()
 }
 
+/// The artists of a multi-artist credit, in order. There is always a first one, which is empty
+/// when nothing is in front of the first separator; so are others with nothing between two.
+pub(crate) fn artists(tag: &str) -> Vec<&str> {
+    const SEPARATORS: [&str; 7] = [", ", "/", " & ", "; ", " feat. ", " ft. ", " x "];
+    // ASCII lowercasing keeps byte offsets aligned with `tag`.
+    let lower = tag.to_ascii_lowercase();
+    let mut artists = Vec::new();
+    let mut start = 0;
+    while let Some((at, sep)) = SEPARATORS
+        .iter()
+        .filter_map(|sep| lower[start..].find(sep).map(|at| (start + at, sep)))
+        .min_by_key(|&(at, _)| at)
+    {
+        artists.push(tag[start..at].trim());
+        start = at + sep.len();
+    }
+    artists.push(tag[start..].trim());
+    artists
+}
+
 /// First artist of a multi-artist credit.
 pub fn primary_artist(artist: &str) -> String {
-    const SEPARATORS: [&str; 7] = [", ", "/", " & ", "; ", " feat. ", " ft. ", " x "];
-    // ASCII lowercasing keeps byte offsets aligned with `artist`.
-    let lower = artist.to_ascii_lowercase();
-    let cut = SEPARATORS
-        .iter()
-        .filter_map(|sep| lower.find(sep))
-        .min()
-        .unwrap_or(artist.len());
-    artist[..cut].trim().to_string()
+    artists(artist)[0].to_string()
 }
 
 /// The song title, or the file stem when the title is empty.
@@ -520,6 +532,22 @@ pub(crate) mod tests {
         assert_eq!(primary_artist("Xavier"), "Xavier");
         assert_eq!(primary_artist("Céline Dion & X"), "Céline Dion");
         assert_eq!(primary_artist(""), "");
+        assert_eq!(primary_artist(" A , B"), "A");
+        assert_eq!(primary_artist("/B"), "");
+        assert_eq!(primary_artist("; B, C"), "");
+        assert_eq!(primary_artist("A,B"), "A,B");
+        assert_eq!(primary_artist("A featuring B"), "A featuring B");
+    }
+
+    #[test]
+    fn artist_splitting() {
+        assert_eq!(artists("Solo"), ["Solo"]);
+        assert_eq!(artists("Xavier"), ["Xavier"]);
+        assert_eq!(artists("Céline A, B & C"), ["Céline A", "B", "C"]);
+        assert_eq!(artists("A FEAT. B ft. C"), ["A", "B", "C"]);
+        assert_eq!(artists("A x B/C; D"), ["A", "B", "C", "D"]);
+        assert_eq!(artists("/B"), ["", "B"]);
+        assert_eq!(artists(""), [""]);
     }
 
     #[test]

@@ -622,7 +622,7 @@ fn kugou_candidate(
 /// Lowercase text with featured-artist credits removed: bracketed groups that start with
 /// `feat`, `ft`, `featuring` or `with`, and everything after ` feat. `, ` ft. ` or
 /// ` featuring `.
-fn strip_features(text: &str) -> String {
+pub(crate) fn strip_features(text: &str) -> String {
     const WORDS: [&str; 5] = ["feat.", "feat ", "ft.", "ft ", "featuring "];
     let lower = text.to_lowercase();
     let mut out = String::with_capacity(lower.len());

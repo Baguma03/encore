@@ -1,5 +1,6 @@
 //! What Genius says about a song: its About text, and annotations on single lines.
 
+pub mod client;
 pub mod schedule;
 pub mod text;
 
