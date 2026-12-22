@@ -31,6 +31,7 @@ pub static LAYOUT: LayoutSpec = LayoutSpec {
     lyrics_align: LyricsAlign::Right,
     flows_lyrics: false,
     writes_lyrics: false,
+    shows_notes: false,
     animated_backdrop: true,
 };
 

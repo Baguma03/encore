@@ -44,6 +44,9 @@ pub struct LayoutSpec {
     /// Whether synced lyrics are written out as [`View::lyrics_writing`] says. A layout follows
     /// at most one of the two.
     pub writes_lyrics: bool,
+    /// Whether the layout shows Genius notes, [`View::notes`]. Genius is asked for nothing while
+    /// another layout is on screen.
+    pub shows_notes: bool,
     /// Whether the moving backdrop animates continuously, even while playback is paused.
     pub animated_backdrop: bool,
 }
@@ -187,6 +190,13 @@ mod tests {
     fn lyrics_flow_or_are_written() {
         assert!(Layout::all().all(|l| !(l.flows_lyrics && l.writes_lyrics)));
         assert!(layout("handwritten").writes_lyrics);
+    }
+
+    #[test]
+    fn only_handwritten_shows_notes() {
+        for l in Layout::all() {
+            assert_eq!(l.shows_notes, l.id == "handwritten", "{l:?}");
+        }
     }
 
     #[test]

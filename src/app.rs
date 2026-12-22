@@ -2,7 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Event, Key, Modifiers, ViewportCommand};
+use egui::{Event, Key, Modifiers, Vec2, ViewportCommand};
+use encore::genius::Genius;
 use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState, SongKey};
 
 use crate::art::ArtLoader;
@@ -12,6 +13,7 @@ use crate::layout::Layout;
 use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
 use crate::ui::export_panel::{ExportPanel, LiveLook, Marks, PanelResult};
 use crate::ui::fonts::{self, DisplayFonts, TextLook};
+use crate::ui::handwritten::is_wide;
 use crate::ui::lyrics_panel::{self, LyricsPanel};
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::toasts::{Progress, Toast, Toasts};
@@ -230,11 +232,59 @@ struct PendingSeek {
     at: std::time::Instant,
 }
 
+/// What is asked of [`Genius`] for a frame.
+#[derive(Debug, Default)]
+struct NotesQuery {
+    /// The songs to look up, in this order. Genius learns of no others.
+    songs: Vec<SongKey>,
+    /// The song whose page is wanted and the lyrics to place its notes on; without lyrics the
+    /// page has the About text alone. Getting a page sends nothing.
+    page: Option<(SongKey, Option<Arc<Lyrics>>)>,
+}
+
+/// Decides which songs Genius hears about and which page is shown when `layout` draws `view` in
+/// an area of the size `area`. `previewing` tells that the lyrics of `view` are the lyrics
+/// manager's preview, `settled` whether the answer about a song is known.
+///
+/// - Nothing is sent for notes that could not show: in a layout without them, in a window that
+///   is not wide, or while no song is playing or paused.
+/// - Otherwise the current song is looked up, and the next one once the current one is settled.
+/// - The page is the one for the lyrics on screen. Without lyrics, or with them switched off, it
+///   is the one without notes. While the lyrics are loading, or a preview of unsaved timing takes
+///   their place, there is none.
+fn notes_query(
+    layout: Layout,
+    area: Vec2,
+    view: &View,
+    previewing: bool,
+    settled: impl Fn(&SongKey) -> bool,
+) -> NotesQuery {
+    let playing = view.player.state != PlayState::Stopped;
+    let song = view.player.current.as_ref().filter(|_| playing);
+    let Some(song) = song.filter(|_| layout.shows_notes && is_wide(area)) else {
+        return NotesQuery::default();
+    };
+    let current = song.lyrics_key();
+    let mut songs = vec![current.clone()];
+    if settled(&current) {
+        songs.extend(view.player.next.as_ref().map(SongInfo::lyrics_key));
+    }
+    let page = match &view.lyrics {
+        _ if !view.lyrics_enabled => Some((current, None)),
+        _ if previewing => None,
+        LyricsState::Loading => None,
+        LyricsState::NotFound => Some((current, None)),
+        LyricsState::Found(lyrics) => Some((current, Some(Arc::clone(lyrics)))),
+    };
+    NotesQuery { songs, page }
+}
+
 pub struct App {
     config: Config,
     player: Player,
     art: ArtLoader,
     lyrics: LyricsProvider,
+    genius: Genius,
     layout: Layout,
     fullscreen: bool,
     cursor_visible: bool,
@@ -310,6 +360,13 @@ impl App {
             Box::new(move || ctx.request_repaint()),
         );
 
+        let ctx = cc.egui_ctx.clone();
+        let genius = Genius::new(
+            config.genius_token.clone(),
+            encore::paths::genius_cache_dir(),
+            Box::new(move || ctx.request_repaint()),
+        );
+
         let toasts = Toasts::default();
 
         Self {
@@ -330,6 +387,7 @@ impl App {
             player,
             art,
             lyrics,
+            genius,
             fullscreen: true,
             cursor_visible: true,
             show_debug: false,
@@ -696,15 +754,18 @@ impl App {
         if let Some(next) = &state.next {
             self.lyrics.prefetch(&next.lyrics_key());
         }
-        let preview = self
-            .lyrics_panel
-            .as_ref()
-            .filter(|p| p.song().lyrics_key() == key)
-            .and_then(LyricsPanel::preview);
-        match preview {
+        match self.preview(&key) {
             Some(lyrics) => without_singers(LyricsState::Found(lyrics)),
             None => self.looked_up(&key),
         }
+    }
+
+    /// The lyrics manager's preview for the song `key`.
+    fn preview(&self, key: &SongKey) -> Option<Arc<Lyrics>> {
+        self.lyrics_panel
+            .as_ref()
+            .filter(|p| p.song().lyrics_key() == *key)
+            .and_then(LyricsPanel::preview)
     }
 
     fn art_view(&self) -> ArtView<'_> {
@@ -722,6 +783,7 @@ impl App {
         PanelTheme::new(&self.art_view().scheme(), self.tint)
     }
 
+    /// Everything the layout draws but the notes, which depend on the rest.
     fn view<'a>(&'a self, state: &'a PlayerState, lyrics: &'a SongLyrics) -> View<'a> {
         View {
             player: state,
@@ -747,7 +809,22 @@ impl App {
     }
 
     fn draw_layout(&self, ui: &mut egui::Ui, state: &PlayerState, lyrics: &SongLyrics) {
-        let view = self.view(state, lyrics);
+        let mut view = self.view(state, lyrics);
+        let previewing = state
+            .current
+            .as_ref()
+            .is_some_and(|song| self.preview(&song.lyrics_key()).is_some());
+        let area = ui.max_rect().size();
+        let query = notes_query(self.layout, area, &view, previewing, |key| {
+            self.genius.settled(key)
+        });
+        for song in &query.songs {
+            self.genius.request(song);
+        }
+        let page = query
+            .page
+            .and_then(|(song, lyrics)| self.genius.page(&song, lyrics.as_ref()));
+        view.notes = page.as_deref();
         let cmd = (self.layout.draw)(ui, &view);
         // The panels' backdrops and the shortcuts overlay block clicks; this guards against any
         // that slip through.
@@ -905,7 +982,11 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
+    use crate::config::TextSizes;
+    use crate::player::Origin;
     use crate::ui::shortcuts::Input;
 
     const NONE: Open = Open {
@@ -1218,6 +1299,172 @@ mod tests {
                 inputs.contains(&Input::Shift(key)),
                 "Shift+{key:?}"
             );
+        }
+    }
+
+    const WIDE: Vec2 = Vec2::new(1920.0, 1080.0);
+
+    fn handwritten() -> Layout {
+        Layout::from_id("handwritten").expect("layout")
+    }
+
+    fn song(title: &str) -> SongInfo {
+        SongInfo {
+            id: 1,
+            file: format!("{title}.flac"),
+            title: title.into(),
+            artist: "The Swimmers".into(),
+            album: "Harbour".into(),
+            duration: Some(Duration::from_secs(200)),
+            origin: Origin::Mpd,
+        }
+    }
+
+    /// "Now" at `play`, with "Next" after it.
+    fn player(play: PlayState) -> PlayerState {
+        let mut player = PlayerState::snapshot(song("Now"), Duration::from_secs(5), play);
+        player.next = Some(song("Next"));
+        player
+    }
+
+    fn found() -> LyricsState {
+        LyricsState::Found(Arc::new(Lyrics::Plain(vec!["Harbour bells".into()])))
+    }
+
+    fn view(player: &PlayerState, lyrics: LyricsState) -> View<'_> {
+        View {
+            player,
+            art: ArtView::default(),
+            next_cover: None,
+            show_clock: true,
+            lyrics_enabled: true,
+            lyrics,
+            singers: None,
+            notes: None,
+            now: Default::default(),
+            capture: false,
+            motion: true,
+            artist_bg: false,
+            tint: true,
+            skip_buttons: true,
+            lyrics_align: LyricsAlign::Left,
+            lyrics_flow: LyricsFlow::Stacked,
+            lyrics_writing: LyricsWriting::Ahead,
+            sizes: TextSizes::default(),
+            up_next_size: 1.0,
+        }
+    }
+
+    /// The titles of the songs looked up.
+    fn titles(query: &NotesQuery) -> Vec<&str> {
+        query.songs.iter().map(|key| key.title.as_str()).collect()
+    }
+
+    /// The query in the Handwritten layout and a wide window, with every answer known.
+    fn shown(view: &View, previewing: bool) -> NotesQuery {
+        notes_query(handwritten(), WIDE, view, previewing, |_| true)
+    }
+
+    #[track_caller]
+    fn assert_nothing_asked(query: &NotesQuery) {
+        assert!(query.songs.is_empty() && query.page.is_none(), "{query:?}");
+    }
+
+    #[test]
+    fn genius_hears_of_songs_only_in_a_wide_window_of_a_layout_with_notes() {
+        let tall = [
+            Vec2::new(1080.0, 1920.0),
+            Vec2::splat(1080.0),
+            Vec2::new(1290.0, 1080.0),
+        ];
+        for play in [PlayState::Playing, PlayState::Paused] {
+            let player = player(play);
+            for lyrics in [LyricsState::Loading, LyricsState::NotFound, found()] {
+                for enabled in [true, false] {
+                    let mut view = view(&player, lyrics.clone());
+                    view.lyrics_enabled = enabled;
+                    let ask = |layout, area| notes_query(layout, area, &view, false, |_| true);
+                    for layout in Layout::all().filter(|l| *l != handwritten()) {
+                        assert_nothing_asked(&ask(layout, WIDE));
+                    }
+                    for area in tall {
+                        assert_nothing_asked(&ask(handwritten(), area));
+                    }
+                    for area in [WIDE, Vec2::new(1440.0, 1080.0)] {
+                        let query = ask(handwritten(), area);
+                        assert_eq!(titles(&query), ["Now", "Next"], "{area}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn genius_hears_of_the_next_song_once_the_current_one_is_settled() {
+        let mut player = player(PlayState::Playing);
+        let ask = |player: &PlayerState, known: &[&str]| {
+            let settled = |key: &SongKey| known.contains(&key.title.as_str());
+            notes_query(handwritten(), WIDE, &view(player, found()), false, settled).songs
+        };
+        let (now, next) = (song("Now").lyrics_key(), song("Next").lyrics_key());
+        assert_eq!(ask(&player, &[]), slice::from_ref(&now));
+        // The answer about the next song does not matter.
+        assert_eq!(ask(&player, &["Next"]), slice::from_ref(&now));
+        assert_eq!(ask(&player, &["Now"]), [now.clone(), next.clone()]);
+        assert_eq!(ask(&player, &["Now", "Next"]), [now.clone(), next]);
+        player.next = None;
+        assert_eq!(ask(&player, &["Now"]), [now]);
+    }
+
+    #[test]
+    fn genius_hears_of_nothing_without_a_song() {
+        let mut nothing = player(PlayState::Playing);
+        nothing.current = None;
+        // A stopped player shows no notes, though it may still name its songs.
+        for player in [&nothing, &player(PlayState::Stopped)] {
+            for lyrics in [LyricsState::Loading, LyricsState::NotFound, found()] {
+                let mut view = view(player, lyrics);
+                assert_nothing_asked(&shown(&view, false));
+                view.lyrics_enabled = false;
+                assert_nothing_asked(&shown(&view, false));
+            }
+        }
+    }
+
+    #[test]
+    fn the_page_follows_the_lyrics_on_screen() {
+        let player = player(PlayState::Playing);
+        let now = song("Now").lyrics_key();
+        let ask = |lyrics: LyricsState, enabled, previewing| {
+            let mut view = view(&player, lyrics);
+            view.lyrics_enabled = enabled;
+            let query = shown(&view, previewing);
+            // Whatever page there is, the songs are looked up all the same.
+            assert_eq!(titles(&query), ["Now", "Next"]);
+            query.page
+        };
+
+        let lyrics = found();
+        let LyricsState::Found(drawn) = &lyrics else {
+            unreachable!()
+        };
+        let (key, placed_on) = ask(lyrics.clone(), true, false).expect("page");
+        assert_eq!(key, now);
+        assert!(placed_on.is_some_and(|l| Arc::ptr_eq(&l, drawn)));
+
+        assert_eq!(
+            ask(LyricsState::NotFound, true, false),
+            Some((now.clone(), None))
+        );
+        assert_eq!(ask(LyricsState::Loading, true, false), None);
+        assert_eq!(ask(lyrics.clone(), true, true), None);
+
+        // With the lyrics switched off neither their state nor a preview shows.
+        for lyrics in [lyrics, LyricsState::NotFound, LyricsState::Loading] {
+            for previewing in [false, true] {
+                let page = ask(lyrics.clone(), false, previewing);
+                assert_eq!(page, Some((now.clone(), None)));
+            }
         }
     }
 }

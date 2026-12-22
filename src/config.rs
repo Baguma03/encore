@@ -259,21 +259,30 @@ pub struct Config {
     pub up_next_font: Option<String>,
     /// Multiplier of the Up next card's text size: `ENCORE_UP_NEXT_SIZE` or `up_next_size`.
     pub up_next_size: f32,
+    /// File with the access token for Genius: `genius-token` beside the config file. It need
+    /// not exist. Only [`Config::from_env`] sets it.
+    pub genius_token: Option<PathBuf>,
 }
 
 impl Config {
     /// Reads the environment variables and the config file, the variables taking precedence.
     pub fn from_env() -> Self {
-        let file_settings = config_file_path()
+        let config_file = config_file_path();
+        let file_settings = config_file
+            .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|text| file::parse(&text))
             .unwrap_or_default();
-        Self::from_sources(
+        let config = Self::from_sources(
             env_var,
             &file_settings,
             |path| std::fs::read_to_string(path).ok(),
             dirs::video_dir(),
-        )
+        );
+        Self {
+            genius_token: config_file.as_deref().map(genius_token_path),
+            ..config
+        }
     }
 
     /// Builds the config from a variable lookup alone, reading no files.
@@ -446,6 +455,7 @@ impl Config {
             display_fonts,
             up_next_font: get("ENCORE_UP_NEXT_FONT"),
             up_next_size,
+            genius_token: None,
         }
     }
 
@@ -481,6 +491,11 @@ fn config_file_path() -> Option<PathBuf> {
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from);
     file::path(xdg, env_var("HOME").map(PathBuf::from).as_deref())
+}
+
+/// Where the Genius token is kept when the config file is at `config_file`.
+fn genius_token_path(config_file: &Path) -> PathBuf {
+    config_file.with_file_name("genius-token")
 }
 
 /// Writes a commented starter config file when there is none.
@@ -942,6 +957,28 @@ mod tests {
         let cfg = load(&[("MPD_DISPLAY_LAYOUT", "classic"), ("ENCORE_TINT", " ")]);
         assert_eq!(cfg.layout, named("classic"));
         assert!(!cfg.tint);
+    }
+
+    #[test]
+    fn genius_token_lies_beside_the_config_file() {
+        for (xdg, home, expected) in [
+            (Some("/xdg"), "/home/me", "/xdg/encore/genius-token"),
+            (None, "/home/me", "/home/me/.config/encore/genius-token"),
+        ] {
+            let config_file = file::path(xdg.map(PathBuf::from), Some(Path::new(home)));
+            let config_file = config_file.expect("config file");
+            let token = genius_token_path(&config_file);
+            assert_eq!(token, Path::new(expected));
+            assert_eq!(token.parent(), config_file.parent());
+        }
+    }
+
+    #[test]
+    fn only_the_real_environment_gives_a_token_path() {
+        assert_eq!(parse(&[]).genius_token, None);
+        let vars = [("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/me")];
+        assert_eq!(parse(&vars).genius_token, None);
+        assert_eq!(from_file("clock = false", &vars).genius_token, None);
     }
 
     #[test]
