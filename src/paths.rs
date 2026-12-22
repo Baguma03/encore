@@ -29,6 +29,12 @@ pub fn artist_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("encore").join("artists"))
 }
 
+/// `<cache dir>/encore/genius`: what Genius answered about songs. `None` when there is no cache
+/// directory.
+pub fn genius_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|d| d.join("encore").join("genius"))
+}
+
 fn data_subdir(name: &str) -> PathBuf {
     dirs::data_dir().map_or_else(
         || PathBuf::from(".").join(name),
@@ -51,6 +57,7 @@ mod tests {
         assert_eq!(manual_lyrics_dir(), data.join("encore/lyrics/manual"));
         if let Some(cache) = dirs::cache_dir() {
             assert_eq!(artist_cache_dir(), Some(cache.join("encore/artists")));
+            assert_eq!(genius_cache_dir(), Some(cache.join("encore/genius")));
         }
     }
 }

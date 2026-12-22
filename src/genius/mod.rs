@@ -1,8 +1,46 @@
 //! What Genius says about a song: its About text, and annotations on single lines.
+//!
+//! [`Genius`] asks for a song once per session, keeps the answers in the cache folder
+//! ([`crate::paths::genius_cache_dir`]) and places the annotations on the lyrics that are
+//! shown, all on background threads. Without a token it does nothing.
 
 pub mod client;
 pub mod schedule;
 pub mod text;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::lyrics::align::{self, without_brackets, words};
+use crate::lyrics::sources::{artists, cache_key, derive_title};
+use crate::lyrics::{singers, Lyrics, SongKey};
+use client::{Annotation, Api, Client, Error, Fetched, Token};
+
+/// Format of the cache files; one of another version is not read.
+const CACHE_VERSION: u32 = 1;
+const DAY: u64 = 24 * 60 * 60;
+/// Seconds for which a cached answer is used without asking again.
+const FRESH: u64 = 30 * DAY;
+/// The same for a song that Genius does not have.
+const FRESH_MISS: u64 = 7 * DAY;
+/// Delay before a song is asked for again after a failure.
+const RETRY_FAILED: Duration = Duration::from_secs(2 * 60);
+/// The same when Genius had too many requests.
+const RETRY_BUSY: Duration = Duration::from_secs(10 * 60);
+/// Finished pages that are kept.
+const MAX_PAGES: usize = 8;
+/// Words of an annotated fragment that are looked up in the lyrics.
+const MAX_FRAGMENT: usize = 40;
+/// Characters of a note's lemma.
+const MAX_LEMMA: usize = 60;
 
 /// The texts about one song, with the annotations placed on its lyrics.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,4 +66,1844 @@ pub struct Note {
     /// Written or confirmed by the artist.
     pub verified: bool,
     pub votes: i64,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Building a page
+
+impl Page {
+    /// Only synced lyrics get notes.
+    fn new(fetched: &Fetched, lyrics: Option<&Lyrics>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            about: text::paragraphs(&fetched.about),
+            notes: lyrics
+                .filter(|lyrics| lyrics.is_synced())
+                .map(|lyrics| place(&fetched.notes, lyrics))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The words of a song and the line each of them is in.
+#[derive(Default)]
+struct SungWords {
+    words: Vec<String>,
+    lines: Vec<usize>,
+}
+
+impl SungWords {
+    fn new(lines: impl Iterator<Item = Vec<String>>) -> Self {
+        let mut all = Self::default();
+        for (line, words) in lines.enumerate() {
+            all.lines.extend(words.iter().map(|_| line));
+            all.words.extend(words);
+        }
+        all
+    }
+
+    /// The line in which `fragment` starts.
+    fn find(&self, fragment: &str) -> Option<usize> {
+        let mut fragment = words(fragment);
+        fragment.truncate(MAX_FRAGMENT);
+        let found = align::find(&fragment, &self.words, &self.lines)?;
+        self.lines.get(found.start).copied()
+    }
+}
+
+/// Whether a line holds nothing but a heading such as `[Chorus]`.
+fn is_heading(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with('[') && line.ends_with(']') && without_brackets(line).trim().is_empty()
+}
+
+/// The annotations that have a text and whose fragment is in the lyrics, by line.
+fn place(annotations: &[Annotation], lyrics: &Lyrics) -> Vec<Note> {
+    let sung = singers::sung(lyrics);
+    let whole = SungWords::new(sung.iter().map(|(_, line)| words(line)));
+    // Sources differ in whether they write ad-libs down.
+    let bare = SungWords::new(sung.iter().map(|(_, line)| words(&without_brackets(line))));
+    let mut notes: Vec<Note> = annotations
+        .iter()
+        .filter_map(|annotation| {
+            let text = text::paragraphs(&annotation.text);
+            if text.is_empty() {
+                return None;
+            }
+            let lines = annotation.fragment.lines();
+            let lines: Vec<&str> = lines.filter(|line| !is_heading(line)).collect();
+            let first = lines.iter().find(|line| !words(line).is_empty())?;
+            let fragment = lines.join("\n");
+            let line = whole
+                .find(&fragment)
+                .or_else(|| bare.find(&without_brackets(&fragment)))?;
+            Some(Note {
+                line,
+                lemma: lemma(first),
+                text,
+                verified: annotation.verified,
+                votes: annotation.votes,
+            })
+        })
+        .collect();
+    notes.sort_by_key(|note| note.line);
+    notes
+}
+
+/// `line` shortened to [`MAX_LEMMA`] characters.
+fn lemma(line: &str) -> String {
+    let line = vec![vec![line.trim().to_owned()]];
+    let (short, _) = text::excerpt(&line, 0, MAX_LEMMA, MAX_LEMMA);
+    short.into_iter().flatten().collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cache
+
+/// What tells songs apart: all that [`client::find_song`] looks at. The first artist and the
+/// title are not enough, since albums share titles such as "Intro", and artists record
+/// a song alone and together.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Identity {
+    /// The whole artist tag.
+    artist: String,
+    title: String,
+    album: String,
+}
+
+impl Identity {
+    /// `None` for a song without an artist or a title, which cannot be looked up.
+    fn new(key: &SongKey) -> Option<Self> {
+        let title = derive_title(key).to_lowercase();
+        let has_artist = artists(&key.artist).iter().any(|name| !name.is_empty());
+        (has_artist && !title.is_empty()).then(|| Self {
+            artist: key.artist.trim().to_lowercase(),
+            title,
+            album: key.album.trim().to_lowercase(),
+        })
+    }
+
+    /// 64-bit FNV-1a, which gives the same value in every build.
+    fn hash(&self) -> u64 {
+        // A byte that does not occur in UTF-8.
+        const END_OF_PART: u8 = 0xFF;
+        [&self.artist, &self.title, &self.album]
+            .into_iter()
+            .flat_map(|part| part.bytes().chain([END_OF_PART]))
+            .fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+            })
+    }
+}
+
+/// Where the answer about the song `key` is cached. The hash keeps songs apart that share
+/// a [`cache_key`].
+fn cache_file(dir: &Path, key: &SongKey, song: &Identity) -> PathBuf {
+    dir.join(format!("{}.{:016x}.json", cache_key(key), song.hash()))
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
+/// An answer about a song as it is cached: the texts as Genius has them, so that how they are
+/// cleaned and placed can change without asking again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Stored {
+    version: u32,
+    /// Unix time in seconds.
+    fetched: u64,
+    /// The song's id on Genius; `None` when it is not there, and the texts are empty then.
+    song: Option<u64>,
+    #[serde(flatten)]
+    texts: Fetched,
+}
+
+impl Stored {
+    fn new(found: Option<(u64, Fetched)>, fetched: u64) -> Self {
+        let (song, texts) = found.map_or_else(Default::default, |(id, texts)| (Some(id), texts));
+        Self {
+            version: CACHE_VERSION,
+            fetched,
+            song,
+            texts,
+        }
+    }
+
+    /// The answer in `path`, or `None` when there is none that is usable at the time `now`.
+    fn read(path: &Path, now: u64) -> Option<Self> {
+        let json = match fs::read(path) {
+            Ok(json) => json,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    log::warn!("failed to read {}: {e}", path.display());
+                }
+                return None;
+            }
+        };
+        match serde_json::from_slice::<Self>(&json) {
+            Ok(stored) => {
+                (stored.version == CACHE_VERSION && stored.fetched <= now).then_some(stored)
+            }
+            Err(e) => {
+                log::debug!("ignoring {}: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut part = path.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let result = fs::write(&part, json).and_then(|()| fs::rename(&part, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        result
+    }
+
+    /// Whether the answer still counts at the time `now` without asking again.
+    fn is_fresh(&self, now: u64) -> bool {
+        let limit = if self.song.is_some() {
+            FRESH
+        } else {
+            FRESH_MISS
+        };
+        now.checked_sub(self.fetched).is_some_and(|age| age < limit)
+    }
+
+    /// The texts, or `None` when Genius does not have the song.
+    fn into_texts(self) -> Option<Fetched> {
+        self.song.map(|_| self.texts)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keeping the pages
+
+/// Whether Genius can be asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    /// The token has not been read yet.
+    Unknown,
+    /// There is no token.
+    Off,
+    On,
+    /// The token was not accepted. Cached answers are still used.
+    Refused,
+}
+
+/// How far the lookup of a song is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Waits for its cache file to be read.
+    ToRead,
+    Reading,
+    /// Waits for its turn to be asked for.
+    ToAsk,
+    Asking,
+    /// Finished; asked for again when requested after this instant, or never.
+    Done(Option<Instant>),
+}
+
+/// What Genius wrote about a song.
+#[derive(Clone)]
+struct Texts {
+    /// Differs between any two answers.
+    number: u64,
+    fetched: Arc<Fetched>,
+}
+
+struct Song {
+    key: SongKey,
+    /// When it was last requested, as a count of all requests.
+    requested: u64,
+    step: Step,
+    /// The answer is known, or asking has failed for now. It stays set while asking again.
+    settled: bool,
+    /// `None` when Genius does not have the song, or nothing is known. An outdated answer is
+    /// here before the song is settled, in case that asking again fails.
+    texts: Option<Texts>,
+}
+
+/// What a page is made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Source {
+    /// The number of the [`Texts`].
+    texts: u64,
+    /// The fingerprint of synced lyrics, which leaves out all that does not matter for
+    /// placing. `None` for other lyrics or none at all: their pages are the same.
+    lyrics: Option<u64>,
+}
+
+/// A page to be built.
+struct Job {
+    source: Source,
+    fetched: Arc<Fetched>,
+    lyrics: Option<Arc<Lyrics>>,
+}
+
+struct State {
+    access: Access,
+    songs: HashMap<Identity, Song>,
+    /// Requests so far.
+    requests: u64,
+    /// Answers so far.
+    answers: u64,
+    /// Pages to be built, the most urgent last.
+    jobs: Vec<Job>,
+    /// The page that is being built.
+    building: Option<Source>,
+    /// The last [`MAX_PAGES`] pages, the most recently used last.
+    pages: Vec<(Source, Arc<Page>)>,
+    shutdown: bool,
+}
+
+impl State {
+    /// The most recently requested song at one of `steps`.
+    fn latest(&self, steps: &[Step]) -> Option<(&Identity, &Song)> {
+        self.songs
+            .iter()
+            .filter(|(_, song)| steps.contains(&song.step))
+            .max_by_key(|(_, song)| song.requested)
+    }
+
+    /// Takes the next song to read from the cache.
+    fn next_to_read(&mut self) -> Option<(Identity, SongKey)> {
+        let (id, _) = self.latest(&[Step::ToRead])?;
+        self.take(id.clone(), Step::Reading)
+    }
+
+    /// Takes the next song to ask for. One that was requested after all of them and is still
+    /// looked for in the cache is waited for, since it goes first if it is not there.
+    fn next_to_ask(&mut self) -> Option<(Identity, SongKey)> {
+        let (id, song) = self.latest(&[Step::ToRead, Step::Reading, Step::ToAsk])?;
+        if song.step != Step::ToAsk {
+            return None;
+        }
+        self.take(id.clone(), Step::Asking)
+    }
+
+    fn take(&mut self, id: Identity, step: Step) -> Option<(Identity, SongKey)> {
+        let song = self.songs.get_mut(&id)?;
+        song.step = step;
+        let key = song.key.clone();
+        Some((id, key))
+    }
+
+    /// Replaces what is known about a song. The same texts keep their pages.
+    fn set_texts(&mut self, id: &Identity, fetched: Option<Fetched>) {
+        let Some(song) = self.songs.get_mut(id) else {
+            return;
+        };
+        let known = song.texts.as_ref().map(|texts| &*texts.fetched);
+        if known == fetched.as_ref() {
+            return;
+        }
+        self.answers += 1;
+        song.texts = fetched.map(|fetched| Texts {
+            number: self.answers,
+            fetched: Arc::new(fetched),
+        });
+    }
+
+    /// Ends the lookup of a song for now.
+    fn finish(&mut self, id: &Identity, retry: Option<Instant>) {
+        if let Some(song) = self.songs.get_mut(id) {
+            song.step = Step::Done(retry);
+            song.settled = true;
+        }
+    }
+}
+
+type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
+
+struct Shared {
+    /// Never held during network or disk access, placing, or a call of `on_ready`.
+    state: Mutex<State>,
+    wake: Condvar,
+    cache: Option<PathBuf>,
+    clock: Clock,
+    on_ready: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until `next` finds something to do; `None` when the thread has to end.
+    fn wait_for<T>(&self, mut next: impl FnMut(&mut State) -> Option<T>) -> Option<T> {
+        let mut state = self.lock();
+        loop {
+            if state.shutdown || state.access == Access::Off {
+                return None;
+            }
+            if state.access != Access::Unknown {
+                if let Some(work) = next(&mut state) {
+                    return Some(work);
+                }
+            }
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Changes the state and lets the threads look for work in it.
+    fn update(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.lock());
+        self.wake.notify_all();
+    }
+
+    /// Changes what [`Genius::settled`] or [`Genius::page`] answer.
+    fn publish(&self, change: impl FnOnce(&mut State)) {
+        self.update(change);
+        self.notify();
+    }
+
+    /// Calls `on_ready` unless the owner is gone.
+    fn notify(&self) {
+        let shutdown = self.lock().shutdown;
+        if !shutdown {
+            (self.on_ready)();
+        }
+    }
+
+    /// Without a token nothing is looked up and nothing is shown.
+    fn turn_off(&self) {
+        self.publish(|state| {
+            state.access = Access::Off;
+            state.songs.clear();
+        });
+    }
+}
+
+/// Looks up what Genius says about songs and keeps the pages made from it.
+///
+/// One thread reads the token and asks Genius, a second one reads cached answers and builds
+/// pages, so that a slow request never holds up a page that needs none. Both serve the most
+/// recently requested song first. All methods return at once and can be called for every
+/// frame.
+pub struct Genius {
+    shared: Arc<Shared>,
+}
+
+impl Genius {
+    /// `token` is the file with the access token; without one nothing is ever sent or shown.
+    /// Answers are kept in the folder `cache`.
+    ///
+    /// `on_ready` is called from the threads whenever [`Self::settled`] or [`Self::page`] can
+    /// give a new answer.
+    pub fn new(
+        token: Option<PathBuf>,
+        cache: Option<PathBuf>,
+        on_ready: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let connect = move || -> Option<Box<dyn Api>> {
+            let token = Token::read(&token?)?;
+            Some(Box::new(Client::new(token)))
+        };
+        Self::start(connect, cache, Box::new(Instant::now), on_ready)
+    }
+
+    /// `connect` is called on the thread that asks; `None` turns everything off.
+    fn start(
+        connect: impl FnOnce() -> Option<Box<dyn Api>> + Send + 'static,
+        cache: Option<PathBuf>,
+        clock: Clock,
+        on_ready: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                access: Access::Unknown,
+                songs: HashMap::new(),
+                requests: 0,
+                answers: 0,
+                jobs: Vec::new(),
+                building: None,
+                pages: Vec::new(),
+                shutdown: false,
+            }),
+            wake: Condvar::new(),
+            cache,
+            clock,
+            on_ready,
+        });
+        let asking = Arc::clone(&shared);
+        let placing = Arc::clone(&shared);
+        let spawned = thread::Builder::new()
+            .name("genius-notes".into())
+            .spawn(move || read_and_place(&placing))
+            .and_then(|_| {
+                thread::Builder::new()
+                    .name("genius".into())
+                    .spawn(move || match connect() {
+                        Some(api) => ask(&asking, &*api),
+                        None => asking.turn_off(),
+                    })
+            });
+        if let Err(e) = spawned {
+            log::warn!("failed to start a Genius thread: {e}");
+            shared.turn_off();
+        }
+        Self { shared }
+    }
+
+    /// Looks the song up unless that has been done or is under way. After a failure it is
+    /// asked for again once some minutes have passed.
+    pub fn request(&self, key: &SongKey) {
+        let Some(id) = Identity::new(key) else {
+            return;
+        };
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        if state.access == Access::Off {
+            return;
+        }
+        state.requests += 1;
+        let requested = state.requests;
+        match state.songs.get_mut(&id) {
+            Some(song) => {
+                song.requested = requested;
+                match song.step {
+                    Step::Done(Some(at))
+                        if state.access == Access::On && (self.shared.clock)() >= at =>
+                    {
+                        song.step = Step::ToAsk;
+                    }
+                    _ => return,
+                }
+            }
+            None => {
+                let song = Song {
+                    key: key.clone(),
+                    requested,
+                    step: Step::ToRead,
+                    settled: false,
+                    texts: None,
+                };
+                state.songs.insert(id, song);
+            }
+        }
+        self.shared.wake.notify_all();
+    }
+
+    /// Whether it is known what Genius has about a requested song, or asking has failed for
+    /// now. Always true without a token, and for a song that cannot be looked up because it
+    /// has no artist or title.
+    pub fn settled(&self, key: &SongKey) -> bool {
+        let Some(id) = Identity::new(key) else {
+            return true;
+        };
+        let state = self.shared.lock();
+        state.access == Access::Off || state.songs.get(&id).is_some_and(|song| song.settled)
+    }
+
+    /// The page of a requested song for `lyrics`: with notes for synced ones, else with the
+    /// About text alone. `None` when Genius does not have the song or the page is not ready;
+    /// it is built in the background then.
+    pub fn page(&self, key: &SongKey, lyrics: Option<&Arc<Lyrics>>) -> Option<Arc<Page>> {
+        let id = Identity::new(key)?;
+        let texts = {
+            let state = self.shared.lock();
+            let song = state.songs.get(&id).filter(|song| song.settled)?;
+            song.texts.clone()?
+        };
+        let lyrics = lyrics.filter(|lyrics| lyrics.is_synced());
+        let source = Source {
+            texts: texts.number,
+            lyrics: lyrics.map(|lyrics| singers::fingerprint(lyrics)),
+        };
+
+        let mut state = self.shared.lock();
+        if let Some(at) = state.pages.iter().position(|(s, _)| *s == source) {
+            let found = state.pages.remove(at);
+            let page = Arc::clone(&found.1);
+            state.pages.push(found);
+            return Some(page);
+        }
+        if state.building == Some(source) || state.jobs.iter().any(|job| job.source == source) {
+            return None;
+        }
+        // Other lyrics of the song are not wanted any more.
+        state.jobs.retain(|job| job.source.texts != source.texts);
+        state.jobs.push(Job {
+            source,
+            fetched: texts.fetched,
+            lyrics: lyrics.cloned(),
+        });
+        self.shared.wake.notify_all();
+        None
+    }
+}
+
+impl Drop for Genius {
+    fn drop(&mut self) {
+        self.shared.update(|state| state.shutdown = true);
+    }
+}
+
+/// The thread that asks Genius. It ends when the token is refused.
+fn ask(shared: &Shared, api: &dyn Api) {
+    shared.update(|state| state.access = Access::On);
+    while let Some((id, key)) = shared.wait_for(State::next_to_ask) {
+        let retry_after = match look_up(api, &key) {
+            Ok(found) => {
+                let answer = Stored::new(found, unix_time());
+                if let Some(dir) = &shared.cache {
+                    let path = cache_file(dir, &key, &id);
+                    if let Err(e) = answer.write(&path) {
+                        log::warn!("failed to save {}: {e}", path.display());
+                    }
+                }
+                shared.publish(|state| {
+                    state.set_texts(&id, answer.into_texts());
+                    state.finish(&id, None);
+                });
+                continue;
+            }
+            Err(Error::Refused) => {
+                log::warn!("Genius did not accept the token; nothing more is asked");
+                shared.publish(|state| {
+                    state.access = Access::Refused;
+                    for song in state.songs.values_mut() {
+                        if matches!(song.step, Step::ToAsk | Step::Asking) {
+                            song.step = Step::Done(None);
+                            song.settled = true;
+                        }
+                    }
+                });
+                return;
+            }
+            Err(e) => {
+                log::warn!(
+                    "Genius lookup failed for {:?} by {:?}: {e}",
+                    derive_title(&key),
+                    key.artist
+                );
+                match e {
+                    Error::Busy => RETRY_BUSY,
+                    _ => RETRY_FAILED,
+                }
+            }
+        };
+        let retry = (shared.clock)() + retry_after;
+        shared.publish(|state| state.finish(&id, Some(retry)));
+    }
+}
+
+/// The song's id and texts, or `None` when Genius does not have it.
+fn look_up(api: &dyn Api, key: &SongKey) -> Result<Option<(u64, Fetched)>, Error> {
+    let Some(id) = client::find_song(api, key)? else {
+        return Ok(None);
+    };
+    Ok(client::fetch(api, id)?.map(|texts| (id, texts)))
+}
+
+/// The thread that reads cached answers and builds pages.
+fn read_and_place(shared: &Shared) {
+    enum Work {
+        Read(Identity, SongKey),
+        Place(Job),
+    }
+    let next = |state: &mut State| {
+        if let Some((id, key)) = state.next_to_read() {
+            return Some(Work::Read(id, key));
+        }
+        let job = state.jobs.pop()?;
+        state.building = Some(job.source);
+        Some(Work::Place(job))
+    };
+    while let Some(work) = shared.wait_for(next) {
+        match work {
+            Work::Read(id, key) => read(shared, &id, &key),
+            Work::Place(job) => {
+                let page = Arc::new(Page::new(&job.fetched, job.lyrics.as_deref()));
+                shared.publish(|state| {
+                    state.building = None;
+                    if state.pages.len() >= MAX_PAGES {
+                        state.pages.remove(0);
+                    }
+                    state.pages.push((job.source, page));
+                });
+            }
+        }
+    }
+}
+
+/// Takes the answer about a song from the cache, or passes the song on to be asked for.
+fn read(shared: &Shared, id: &Identity, key: &SongKey) {
+    let now = unix_time();
+    let cached = shared
+        .cache
+        .as_ref()
+        .and_then(|dir| Stored::read(&cache_file(dir, key, id), now));
+    let is_fresh = cached.as_ref().is_some_and(|cached| cached.is_fresh(now));
+    let texts = cached.and_then(Stored::into_texts);
+    let mut settled = false;
+    shared.update(|state| {
+        state.set_texts(id, texts);
+        settled = is_fresh || state.access == Access::Refused;
+        if settled {
+            state.finish(id, None);
+        } else if let Some(song) = state.songs.get_mut(id) {
+            song.step = Step::ToAsk;
+        }
+    });
+    if settled {
+        shared.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::{mpsc, OnceLock, Weak};
+
+    use percent_encoding::percent_decode_str;
+    use serde_json::json;
+
+    use super::client::Reply;
+    use super::*;
+    use crate::lyrics::sources::tests::temp_dir;
+    use crate::lyrics::LyricLine;
+
+    /// Only a test that fails waits this long.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    const LINES: [&str; 6] = [
+        "Paper boats are drifting under the old stone bridge",
+        "Lanterns lean toward the quiet harbour wall",
+        "My brother keeps a compass in his winter coat",
+        "It never points to anywhere at all",
+        "Lanterns lean toward the quiet harbour wall",
+        "Count the gulls (one by one) before the morning",
+    ];
+
+    fn key(artist: &str, title: &str, album: &str) -> SongKey {
+        SongKey {
+            file: String::new(),
+            artist: artist.into(),
+            title: title.into(),
+            album: album.into(),
+            duration: None,
+        }
+    }
+
+    /// A song by the artist that [`Fake`] knows.
+    fn by_nora(title: &str) -> SongKey {
+        key("Nora Vale", title, "Tides")
+    }
+
+    fn synced<'a>(lines: impl IntoIterator<Item = &'a str>) -> Arc<Lyrics> {
+        let lines = lines.into_iter().zip(1..).map(|(text, i)| LyricLine {
+            time: Duration::from_secs(10 * i),
+            text: text.into(),
+        });
+        Arc::new(Lyrics::Synced(lines.collect()))
+    }
+
+    fn annotation(fragment: &str, text: &str) -> Annotation {
+        Annotation {
+            id: 1,
+            fragment: fragment.into(),
+            text: text.into(),
+            verified: false,
+            votes: 3,
+        }
+    }
+
+    fn texts(about: &str) -> Fetched {
+        Fetched {
+            about: about.into(),
+            notes: vec![annotation(
+                "It never points to anywhere",
+                "The compass broke.",
+            )],
+        }
+    }
+
+    fn about(page: &Page) -> String {
+        page.about.concat().join(" ")
+    }
+
+    /// The line and lemma of each note.
+    fn placed(notes: &[Note]) -> Vec<(usize, &str)> {
+        notes.iter().map(|n| (n.line, n.lemma.as_str())).collect()
+    }
+
+    fn place_one(fragment: &str, lines: &[&str]) -> Option<(usize, String)> {
+        let lyrics = synced(lines.iter().copied());
+        let notes = place(&[annotation(fragment, "A note.")], &lyrics);
+        assert!(notes.len() <= 1);
+        notes.into_iter().next().map(|n| (n.line, n.lemma))
+    }
+
+    // Placing
+
+    #[test]
+    fn notes_are_placed_by_line() {
+        let notes = [
+            Annotation {
+                verified: true,
+                votes: -2,
+                ..annotation(
+                    "It never points to anywhere",
+                    "The compass broke. It is old.",
+                )
+            },
+            annotation("Paper boats are drifting", "A game.\n\nPlayed in spring."),
+        ];
+        // Lines without words are not counted.
+        let mut lines = LINES.to_vec();
+        lines.insert(1, "");
+        lines.insert(2, "♪");
+        assert_eq!(
+            place(&notes, &synced(lines)),
+            [
+                Note {
+                    line: 0,
+                    lemma: "Paper boats are drifting".into(),
+                    text: vec![vec!["A game.".into()], vec!["Played in spring.".into()]],
+                    verified: false,
+                    votes: 3,
+                },
+                Note {
+                    line: 3,
+                    lemma: "It never points to anywhere".into(),
+                    text: vec![vec!["The compass broke.".into(), "It is old.".into()]],
+                    verified: true,
+                    votes: -2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn heading_lines_of_a_fragment_are_dropped() {
+        let line = |fragment| place_one(fragment, &LINES);
+        let expected = Some((2, "My brother keeps a compass".to_owned()));
+        assert_eq!(
+            line("[Verse 2: Nora]\nMy brother keeps a compass"),
+            expected
+        );
+        assert_eq!(
+            line(" [Hook] [x2] \n\nMy brother keeps a compass"),
+            expected
+        );
+        assert_eq!(
+            line("My brother keeps a compass\n[Verse: [Nora]]"),
+            expected
+        );
+        // Nothing but a heading, though the lyrics have the word.
+        assert_eq!(line("[Lanterns]"), None);
+        assert_eq!(line(""), None);
+
+        for heading in ["[Chorus]", "  [Verse 1: Nora & Ilse] ", "[?]"] {
+            assert!(is_heading(heading), "{heading}");
+        }
+        for sung in ["[Hey] you", "you [hey]", "[Hey] you [hey]", "(hey)", "["] {
+            assert!(!is_heading(sung), "{sung}");
+        }
+    }
+
+    #[test]
+    fn brackets_are_left_out_in_a_second_try() {
+        // Written down in the fragment only, then in the lyrics only.
+        assert_eq!(
+            place_one("Winter (oh oh oh) coat", &LINES),
+            Some((2, "Winter (oh oh oh) coat".into()))
+        );
+        assert_eq!(
+            place_one("Count the gulls before the", &LINES),
+            Some((5, "Count the gulls before the".into()))
+        );
+        // With them it fits as it is.
+        assert_eq!(
+            place_one("(one by one) before", &LINES).map(|n| n.0),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn unmatched_fragments_are_dropped() {
+        assert_eq!(place_one("Nobody ever sang these words here", &LINES), None);
+        assert_eq!(place_one("(la la la)", &LINES), None);
+        // In lines that read differently.
+        assert_eq!(place_one("the", &LINES), None);
+        // The first of two equal lines.
+        assert_eq!(place_one(LINES[1], &LINES).map(|n| n.0), Some(1));
+    }
+
+    #[test]
+    fn long_fragments_are_found_by_their_first_words() {
+        let sung: Vec<String> = (0..60).map(|i| format!("word{i}x{i}")).collect();
+        let sung = sung.join(" ");
+        let other = "none of this is in the song ".repeat(20);
+        let start = |n: usize| sung.split(' ').take(n).collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            place_one(&format!("{}\n{other}", start(40)), &["Hello", &sung]).map(|n| n.0),
+            Some(1)
+        );
+        assert_eq!(
+            place_one(&format!("{}\n{other}", start(20)), &["Hello", &sung]),
+            None
+        );
+    }
+
+    #[test]
+    fn notes_without_text_are_dropped() {
+        let notes = ["?", " \n", "https://example.com/a", "Real."]
+            .map(|text| annotation("Paper boats are drifting", text));
+        let notes = place(&notes, &synced(LINES));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text, [["Real."]]);
+    }
+
+    #[test]
+    fn lemma_is_the_first_line_cut_at_a_word() {
+        assert_eq!(
+            place_one("♪\n  Paper boats are drifting \nunder the old", &LINES),
+            Some((0, "Paper boats are drifting".into()))
+        );
+        let sixty = "123456789 ".repeat(6).trim_end().to_owned() + "0";
+        assert_eq!(sixty.chars().count(), 60);
+        assert_eq!(lemma(&sixty), sixty);
+        assert_eq!(
+            lemma(&format!("{sixty}1")),
+            "123456789 123456789 123456789 123456789 123456789…"
+        );
+        assert_eq!(lemma(&"é".repeat(70)), "é".repeat(59) + "…");
+    }
+
+    #[test]
+    fn only_synced_lyrics_get_notes() {
+        let fetched = texts("About the sea.");
+        let plain = Lyrics::Plain(LINES.map(String::from).to_vec());
+        let pages = [
+            Page::new(&fetched, None),
+            Page::new(&fetched, Some(&plain)),
+            Page::new(&fetched, Some(&synced(LINES))),
+        ];
+        assert_eq!(pages.each_ref().map(|p| p.notes.len()), [0, 0, 1]);
+        for page in &pages {
+            assert_eq!(page.about, [["About the sea."]]);
+        }
+        let ids: HashSet<u64> = pages.iter().map(|page| page.id).collect();
+        assert_eq!(ids.len(), 3);
+    }
+
+    // Songs and the cache
+
+    #[test]
+    fn songs_are_told_apart() {
+        let intro = key("Nora Vale, Ilse", "Intro", "Tides");
+        let id = Identity::new(&intro).unwrap();
+        let dir = Path::new("cache");
+        let file = |key: &SongKey| cache_file(dir, key, &Identity::new(key).unwrap());
+
+        for same in [
+            key(" NORA vale, ilse ", " INTRO", "tides "),
+            SongKey {
+                file: "other/file.flac".into(),
+                duration: Some(PATIENCE),
+                ..intro.clone()
+            },
+        ] {
+            assert_eq!(Identity::new(&same), Some(id.clone()));
+            assert_eq!(file(&same), file(&intro));
+        }
+        for other in [
+            key("Nora Vale, Ilse", "Intro", "Harbours"),
+            key("Nora Vale, Ilse", "Intro", ""),
+            key("Nora Vale", "Intro", "Tides"),
+            key("Nora Vale, Otto", "Intro", "Tides"),
+        ] {
+            assert_eq!(cache_key(&other), cache_key(&intro));
+            assert_ne!(Identity::new(&other), Some(id.clone()));
+            assert_ne!(file(&other), file(&intro));
+        }
+        // The parts are separated.
+        let hash = |title, album| Identity::new(&key("A", title, album)).unwrap().hash();
+        assert_ne!(hash("bc", "d"), hash("b", "cd"));
+
+        let stem = SongKey {
+            file: "a/Harbour Song.flac".into(),
+            ..key("Nora Vale", " ", "")
+        };
+        assert_eq!(Identity::new(&stem).unwrap().title, "harbour song");
+        for unknown in [
+            key(" ", "Intro", "Tides"),
+            key(" / ", "Intro", "Tides"),
+            key("Nora Vale", " ", "Tides"),
+        ] {
+            assert_eq!(Identity::new(&unknown), None);
+        }
+    }
+
+    #[test]
+    fn cache_file_names_are_the_same_in_every_build() {
+        let key = key("A & B", "C/d", "E");
+        let expected = b"a & b\xFFc/d\xFFe\xFF"
+            .iter()
+            .fold(0xcbf29ce484222325_u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+        assert_eq!(
+            cache_file(Path::new("x"), &key, &Identity::new(&key).unwrap()),
+            Path::new("x").join(format!("a - c_d.{expected:016x}.json"))
+        );
+    }
+
+    #[test]
+    fn cached_answers() {
+        const NOW: u64 = 2_000_000_000;
+        let dir = temp_dir("genius-stored");
+        let path = dir.join("new/song.json");
+        assert_eq!(Stored::read(&path, NOW), None);
+
+        let found = Stored::new(Some((7, texts("About."))), NOW);
+        found.write(&path).unwrap();
+        assert_eq!(Stored::read(&path, NOW), Some(found.clone()));
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            json!({"version": 1, "fetched": NOW, "song": 7, "about": "About.", "notes": [{
+                "id": 1,
+                "fragment": "It never points to anywhere",
+                "text": "The compass broke.",
+                "verified": false,
+                "votes": 3,
+            }]})
+        );
+
+        let missed = Stored::new(None, NOW);
+        for (answer, days) in [(&found, 30), (&missed, 7)] {
+            assert!(answer.is_fresh(NOW));
+            assert!(answer.is_fresh(NOW + days * DAY - 1));
+            assert!(!answer.is_fresh(NOW + days * DAY));
+        }
+        assert_eq!(found.clone().into_texts(), Some(texts("About.")));
+        assert_eq!(missed.clone().into_texts(), None);
+
+        // From the future.
+        assert_eq!(Stored::read(&path, NOW - 1), None);
+        // The next answer goes through a file left over from one that was interrupted.
+        let part = dir.join("new/song.json.part");
+        fs::write(&part, "{\"version\"").unwrap();
+        assert_eq!(Stored::read(&path, NOW), Some(found.clone()));
+        missed.write(&path).unwrap();
+        assert_eq!(Stored::read(&path, NOW), Some(missed));
+        assert!(!part.exists());
+
+        let other = Stored {
+            version: 2,
+            ..found
+        };
+        other.write(&path).unwrap();
+        assert_eq!(Stored::read(&path, NOW), None);
+        for broken in ["", "{", "[]", "{\"version\": 1}"] {
+            fs::write(&path, broken).unwrap();
+            assert_eq!(Stored::read(&path, NOW), None, "{broken}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The keeper
+
+    /// Genius without a network. It knows the songs of one artist, whose About texts are
+    /// their titles.
+    struct Fake {
+        replies: Mutex<Replies>,
+        changed: Condvar,
+        events: mpsc::Sender<()>,
+    }
+
+    #[derive(Default)]
+    struct Replies {
+        /// Titles with their ids and texts.
+        songs: Vec<(String, u64, Fetched)>,
+        /// Status of all answers, unless 0.
+        status: u16,
+        /// Requests with this text in their path are not answered.
+        hanging: Option<String>,
+        /// The queries of all searches.
+        searches: Vec<String>,
+        /// All requests.
+        sent: usize,
+    }
+
+    impl Fake {
+        fn lock(&self) -> MutexGuard<'_, Replies> {
+            self.replies.lock().unwrap()
+        }
+    }
+
+    impl Api for Arc<Fake> {
+        fn get(&self, path: &str) -> Result<Reply, Error> {
+            let path = percent_decode_str(path).decode_utf8().unwrap().into_owned();
+            let mut replies = self.lock();
+            replies.sent += 1;
+            if let Some(query) = path.strip_prefix("/search?q=") {
+                replies.searches.push(query.to_owned());
+            }
+            let _ = self.events.send(());
+            while replies.hanging.as_ref().is_some_and(|h| path.contains(h)) {
+                replies = self.changed.wait(replies).unwrap();
+            }
+            if replies.status != 0 {
+                return Ok(Reply {
+                    status: replies.status,
+                    body: String::new(),
+                });
+            }
+            let artist = json!({"name": "Nora Vale"});
+            let song = |id: u64| {
+                let song = replies.songs.iter().find(|(_, i, _)| *i == id);
+                song.map(|(.., texts)| texts)
+            };
+            let id = |path: &str| path.split(['?', '&']).next()?.parse().ok();
+            let response = if path.starts_with("/search") {
+                let hits = replies.songs.iter().map(|(title, id, _)| {
+                    json!({"type": "song",
+                        "result": {"id": id, "title": title, "primary_artist": artist}})
+                });
+                Some(json!({"hits": hits.collect::<Vec<_>>()}))
+            } else if let Some(rest) = path.strip_prefix("/songs/") {
+                id(rest)
+                    .and_then(song)
+                    .map(|texts| json!({"song": {"description": {"plain": texts.about}}}))
+            } else {
+                let rest = path.strip_prefix("/referents?song_id=").unwrap();
+                id(rest).and_then(song).map(|texts| {
+                    let referents = texts.notes.iter().map(|note| {
+                        json!({"fragment": note.fragment, "annotations": [{
+                            "id": note.id,
+                            "state": "accepted",
+                            "body": {"plain": note.text},
+                            "votes_total": note.votes,
+                        }]})
+                    });
+                    json!({"referents": referents.collect::<Vec<_>>()})
+                })
+            };
+            Ok(match response {
+                Some(response) => Reply {
+                    status: 200,
+                    body: json!({ "response": response }).to_string(),
+                },
+                None => Reply {
+                    status: 404,
+                    body: String::new(),
+                },
+            })
+        }
+    }
+
+    /// For changes that `on_ready` does not tell about.
+    fn poll_until(mut is_so: impl FnMut() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !is_so() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Reports when it is dropped.
+    struct Gone(mpsc::Sender<()>);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// A keeper on top of [`Fake`], with a clock that only moves when told to.
+    struct Rig {
+        genius: Option<Genius>,
+        fake: Arc<Fake>,
+        /// One for each request and each call of `on_ready`.
+        events: mpsc::Receiver<()>,
+        ready: Arc<AtomicU64>,
+        now: Arc<Mutex<Instant>>,
+        /// Lets the token be read.
+        token: mpsc::Sender<bool>,
+        gone: mpsc::Receiver<()>,
+        dir: PathBuf,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let rig = Self::without_token();
+            rig.token.send(true).unwrap();
+            rig
+        }
+
+        /// The token is not read before [`Self::token`] says whether there is one.
+        fn without_token() -> Self {
+            let dir = temp_dir("genius");
+            let cache = dir.join("cache");
+            Self::with_cache(dir, Some(cache))
+        }
+
+        fn with_cache(dir: PathBuf, cache: Option<PathBuf>) -> Self {
+            let (events_tx, events) = mpsc::channel();
+            let (token, has_token) = mpsc::channel();
+            let (gone_tx, gone) = mpsc::channel();
+            let fake = Arc::new(Fake {
+                replies: Mutex::default(),
+                changed: Condvar::new(),
+                events: events_tx.clone(),
+            });
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let ready = Arc::new(AtomicU64::new(0));
+            let shared: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+
+            let api = Arc::clone(&fake);
+            let connect = move || -> Option<Box<dyn Api>> {
+                has_token
+                    .recv()
+                    .unwrap_or(false)
+                    .then(|| Box::new(api) as _)
+            };
+            let clock = Arc::clone(&now);
+            let (calls, state) = (Arc::clone(&ready), Arc::clone(&shared));
+            let gone_tx = Gone(gone_tx);
+            let on_ready = move || {
+                let _ = &gone_tx;
+                // Never returns when the caller holds the lock.
+                if let Some(shared) = state.get().and_then(Weak::upgrade) {
+                    drop(shared.lock());
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _ = events_tx.send(());
+            };
+            let genius = Genius::start(
+                connect,
+                cache,
+                Box::new(move || *clock.lock().unwrap()),
+                Box::new(on_ready),
+            );
+            shared.set(Arc::downgrade(&genius.shared)).unwrap();
+            Self {
+                genius: Some(genius),
+                fake,
+                events,
+                ready,
+                now,
+                token,
+                gone,
+                dir,
+            }
+        }
+
+        fn genius(&self) -> &Genius {
+            self.genius.as_ref().unwrap()
+        }
+
+        fn add(&self, title: &str, about: &str) {
+            let mut replies = self.fake.lock();
+            let id = replies.songs.len() as u64 + 1;
+            replies.songs.push((title.into(), id, texts(about)));
+        }
+
+        fn set_status(&self, status: u16) {
+            self.fake.lock().status = status;
+        }
+
+        /// Holds back the answers to requests with `path` in them, or lets all of them go.
+        fn hang(&self, path: Option<&str>) {
+            self.fake.lock().hanging = path.map(str::to_owned);
+            self.fake.changed.notify_all();
+        }
+
+        fn searches(&self) -> Vec<String> {
+            self.fake.lock().searches.clone()
+        }
+
+        fn advance(&self, by: Duration) {
+            *self.now.lock().unwrap() += by;
+        }
+
+        fn wait_until(&self, what: &str, mut is_so: impl FnMut() -> bool) {
+            let deadline = Instant::now() + PATIENCE;
+            while !is_so() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(self.events.recv_timeout(left).is_ok(), "waiting for {what}");
+            }
+        }
+
+        /// Whether nothing is queued or under way.
+        fn is_idle(&self) -> bool {
+            let state = self.genius().shared.lock();
+            let mut songs = state.songs.values();
+            songs.all(|song| matches!(song.step, Step::Done(_)))
+                && state.jobs.is_empty()
+                && state.building.is_none()
+        }
+
+        /// Requests a song and waits for its outcome.
+        fn look_up(&self, key: &SongKey) {
+            self.genius().request(key);
+            self.wait_until("an outcome", || {
+                self.is_idle() && self.genius().settled(key)
+            });
+        }
+
+        fn page(&self, key: &SongKey, lyrics: Option<&Arc<Lyrics>>) -> Arc<Page> {
+            let mut page = None;
+            self.wait_until("a page", || {
+                page = self.genius().page(key, lyrics);
+                page.is_some()
+            });
+            page.unwrap()
+        }
+
+        fn cache_path(&self, key: &SongKey) -> PathBuf {
+            let id = Identity::new(key).unwrap();
+            cache_file(&self.dir.join("cache"), key, &id)
+        }
+
+        /// Puts an answer that is `days` old into the cache.
+        fn cache(&self, key: &SongKey, about: Option<&str>, days: u64) {
+            let found = about.map(|about| (99, texts(about)));
+            let answer = Stored::new(found, unix_time() - days * DAY);
+            answer.write(&self.cache_path(key)).unwrap();
+        }
+
+        fn ready(&self) -> u64 {
+            self.ready.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            if self.genius.is_none() {
+                let _ = fs::remove_dir_all(&self.dir);
+                return;
+            }
+            self.hang(None);
+            let _ = self.token.send(false);
+            self.genius = None;
+            // No thread is left that could still write.
+            let gone = self.gone.recv_timeout(PATIENCE);
+            let _ = fs::remove_dir_all(&self.dir);
+            if !thread::panicking() {
+                assert!(gone.is_ok(), "the threads go on");
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_is_asked_for_once_and_cached() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About the harbour.");
+        let song = by_nora("Harbour");
+        let genius = rig.genius();
+        assert!(!genius.settled(&song));
+        assert_eq!(genius.page(&song, None), None);
+        rig.hang(Some("/referents"));
+        genius.request(&song);
+        for _ in 0..3 {
+            genius.request(&song);
+            assert!(!genius.settled(&song));
+            assert_eq!(genius.page(&song, None), None);
+        }
+        rig.hang(None);
+        rig.look_up(&song);
+        assert_eq!(about(&rig.page(&song, None)), "About the harbour.");
+        rig.advance(Duration::from_secs(365 * DAY));
+        genius.request(&by_nora(" HARBOUR "));
+        assert!(rig.is_idle());
+        assert_eq!(rig.searches(), ["Nora Vale harbour"]);
+        assert_eq!(rig.fake.lock().sent, 3);
+
+        // The texts are cached as they came.
+        let stored = Stored::read(&rig.cache_path(&song), unix_time()).unwrap();
+        assert_eq!(stored.song, Some(1));
+        assert_eq!(stored.texts, texts("About the harbour."));
+    }
+
+    #[test]
+    fn albums_and_artist_tags_are_asked_for_apart() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About the harbour.");
+        let songs = [
+            key("Nora Vale", "Harbour", "Tides"),
+            key("Nora Vale", "Harbour", "Live"),
+            key("Nora Vale, Ilse", "Harbour", "Tides"),
+        ];
+        for (i, song) in songs.iter().enumerate() {
+            assert!(!rig.genius().settled(song));
+            rig.look_up(song);
+            assert_eq!(rig.searches().len(), i + 1);
+            assert!(rig.cache_path(song).exists());
+        }
+        // The song of both is not that of one.
+        assert_eq!(about(&rig.page(&songs[1], None)), "About the harbour.");
+        assert_eq!(rig.genius().page(&songs[2], None), None);
+        assert_eq!(fs::read_dir(rig.dir.join("cache")).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn misses_are_settled_and_cached() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About the harbour.");
+        let absent = by_nora("Lighthouse");
+        rig.look_up(&absent);
+        assert_eq!(rig.genius().page(&absent, None), None);
+        let stored = Stored::read(&rig.cache_path(&absent), unix_time()).unwrap();
+        assert_eq!((stored.song, stored.texts), (None, Fetched::default()));
+
+        // Found by the search, gone afterwards.
+        let gone = by_nora("Harbour");
+        rig.hang(Some("/songs/1"));
+        rig.genius().request(&gone);
+        rig.wait_until("the song's request", || rig.fake.lock().sent == 3);
+        rig.fake.lock().songs[0].1 = 2;
+        rig.hang(None);
+        rig.look_up(&gone);
+        assert_eq!(rig.genius().page(&gone, None), None);
+        let stored = Stored::read(&rig.cache_path(&gone), unix_time()).unwrap();
+        assert_eq!(stored.song, None);
+    }
+
+    #[test]
+    fn fresh_answers_are_not_asked_for() {
+        let rig = Rig::new();
+        let (found, missed) = (by_nora("Harbour"), by_nora("Lighthouse"));
+        rig.add("Harbour", "New.");
+        rig.add("Lighthouse", "New.");
+        rig.cache(&found, Some("Cached."), 29);
+        rig.cache(&missed, None, 6);
+        rig.look_up(&found);
+        rig.look_up(&missed);
+        assert_eq!(about(&rig.page(&found, None)), "Cached.");
+        assert_eq!(rig.genius().page(&missed, None), None);
+        assert_eq!(rig.fake.lock().sent, 0);
+    }
+
+    #[test]
+    fn unusable_answers_are_asked_for_again() {
+        let rig = Rig::new();
+        let titles = ["Stale", "Stale miss", "Future", "Version", "Broken"];
+        let songs = titles.map(by_nora);
+        for title in titles {
+            rig.add(title, "New.");
+        }
+        rig.cache(&songs[0], Some("Old."), 31);
+        rig.cache(&songs[1], None, 8);
+        let now = unix_time();
+        let answer = |fetched| Stored::new(Some((99, texts("Old."))), fetched);
+        answer(now + DAY).write(&rig.cache_path(&songs[2])).unwrap();
+        let other = Stored {
+            version: 2,
+            ..answer(now)
+        };
+        other.write(&rig.cache_path(&songs[3])).unwrap();
+        fs::write(rig.cache_path(&songs[4]), "{").unwrap();
+        for song in &songs {
+            rig.look_up(song);
+            assert_eq!(about(&rig.page(song, None)), "New.", "{}", song.title);
+            let stored = Stored::read(&rig.cache_path(song), unix_time()).unwrap();
+            assert_eq!(stored.texts.about, "New.", "{}", song.title);
+        }
+        assert_eq!(rig.searches().len(), songs.len());
+    }
+
+    #[test]
+    fn outdated_page_is_shown_when_asking_fails() {
+        let rig = Rig::new();
+        let song = by_nora("Harbour");
+        let other = by_nora("Lighthouse");
+        rig.cache(&song, Some("Old."), 31);
+        rig.cache(&other, Some("Old too."), 31);
+        rig.set_status(500);
+        rig.hang(Some("/search"));
+        rig.genius().request(&song);
+        rig.wait_until("the search", || !rig.searches().is_empty());
+        assert!(!rig.genius().settled(&song));
+        assert_eq!(rig.genius().page(&song, None), None);
+        {
+            // Nor is one on the way.
+            let state = rig.genius().shared.lock();
+            assert!(state.jobs.is_empty() && state.building.is_none() && state.pages.is_empty());
+        }
+        rig.hang(None);
+        rig.look_up(&song);
+        let old = rig.page(&song, None);
+        assert_eq!(about(&old), "Old.");
+
+        // It stays while Genius is asked again, and after the same answer.
+        rig.set_status(0);
+        rig.add("Harbour", "Old.");
+        rig.hang(Some("/search"));
+        rig.advance(RETRY_FAILED);
+        rig.genius().request(&song);
+        assert!(!rig.is_idle());
+        assert!(rig.genius().settled(&song));
+        assert_eq!(rig.page(&song, None), old);
+        rig.hang(None);
+        rig.look_up(&song);
+        assert_eq!(rig.page(&song, None), old);
+        assert_eq!(rig.searches().len(), 2);
+
+        // An answer that differs replaces it.
+        rig.set_status(500);
+        rig.look_up(&other);
+        assert_eq!(about(&rig.page(&other, None)), "Old too.");
+        rig.set_status(0);
+        rig.add("Lighthouse", "New.");
+        rig.advance(RETRY_FAILED);
+        rig.look_up(&other);
+        assert_eq!(about(&rig.page(&other, None)), "New.");
+    }
+
+    #[test]
+    fn failures_are_retried_after_their_time() {
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        for (status, wait) in [(500, minutes(2)), (429, minutes(10))] {
+            let rig = Rig::new();
+            rig.add("Harbour", "About.");
+            rig.set_status(status);
+            let song = by_nora("Harbour");
+            rig.look_up(&song);
+            assert_eq!(rig.genius().page(&song, None), None);
+            assert!(!rig.cache_path(&song).exists());
+
+            rig.advance(wait - Duration::from_secs(1));
+            rig.genius().request(&song);
+            assert!(rig.is_idle());
+            assert_eq!(rig.searches().len(), 1);
+
+            // It fails once more, then works.
+            rig.advance(Duration::from_secs(1));
+            rig.look_up(&song);
+            assert_eq!(rig.searches().len(), 2);
+            rig.genius().request(&song);
+            assert!(rig.is_idle());
+            rig.set_status(0);
+            rig.advance(wait);
+            rig.look_up(&song);
+            assert_eq!(about(&rig.page(&song, None)), "About.");
+            assert_eq!(rig.searches().len(), 3);
+        }
+    }
+
+    #[test]
+    fn refused_token_stops_all_requests() {
+        for status in [401, 403] {
+            let rig = Rig::new();
+            let failed = by_nora("Failed");
+            rig.set_status(500);
+            rig.look_up(&failed);
+
+            rig.set_status(status);
+            rig.hang(Some("/search"));
+            let stale = by_nora("Stale");
+            rig.cache(&stale, Some("Old."), 31);
+            rig.genius().request(&stale);
+            rig.wait_until("the search", || rig.searches().len() == 2);
+            // Waits for its turn.
+            let waiting = by_nora("Waiting");
+            rig.genius().request(&waiting);
+            poll_until(|| {
+                let state = rig.genius().shared.lock();
+                state.latest(&[Step::ToAsk]).is_some()
+            });
+            rig.hang(None);
+            rig.look_up(&waiting);
+            rig.look_up(&stale);
+            assert_eq!(rig.genius().page(&waiting, None), None);
+            assert_eq!(about(&rig.page(&stale, None)), "Old.");
+
+            // Only the cache answers from now on.
+            rig.advance(Duration::from_secs(DAY));
+            let cached = by_nora("Cached");
+            rig.cache(&cached, Some("Cached."), 1);
+            let outdated = by_nora("Outdated");
+            rig.cache(&outdated, Some("Outdated."), 31);
+            let new = by_nora("New");
+            for song in [&failed, &waiting, &stale, &cached, &outdated, &new] {
+                rig.look_up(song);
+            }
+            assert_eq!(about(&rig.page(&cached, None)), "Cached.");
+            assert_eq!(about(&rig.page(&outdated, None)), "Outdated.");
+            assert_eq!(rig.genius().page(&new, None), None);
+            assert_eq!(rig.fake.lock().sent, 2);
+        }
+    }
+
+    #[test]
+    fn nothing_happens_without_a_token() {
+        let rig = Rig::without_token();
+        let song = by_nora("Harbour");
+        rig.add("Harbour", "About.");
+        rig.cache(&song, Some("Cached."), 1);
+        rig.genius().request(&song);
+        // Time for a thread to do what it must not.
+        thread::sleep(Duration::from_millis(50));
+        assert!(!rig.genius().settled(&song));
+        assert_eq!(rig.genius().page(&song, None), None);
+        assert_eq!(rig.ready(), 0);
+
+        rig.token.send(false).unwrap();
+        rig.wait_until("the token", || rig.ready() > 0);
+        assert!(rig.genius().settled(&song));
+        rig.genius().request(&song);
+        assert!(rig.is_idle());
+        assert!(rig.genius().settled(&by_nora("Never requested")));
+        assert_eq!(rig.genius().page(&song, Some(&synced(LINES))), None);
+        assert!(rig.is_idle());
+        assert_eq!(rig.fake.lock().sent, 0);
+        // The threads have ended.
+        poll_until(|| Arc::strong_count(&rig.genius().shared) == 1);
+    }
+
+    #[test]
+    fn token_file_turns_it_on() {
+        let dir = temp_dir("genius-new");
+        let (tx, rx) = mpsc::channel();
+        let start = |token: Option<PathBuf>| {
+            let tx = tx.clone();
+            let on_ready = Box::new(move || tx.send(()).unwrap());
+            Genius::new(token, Some(dir.join("cache")), on_ready)
+        };
+        let song = by_nora("Harbour");
+        for token in [None, Some(dir.join("absent"))] {
+            let genius = start(token);
+            rx.recv_timeout(PATIENCE).unwrap();
+            assert!(genius.settled(&song));
+        }
+
+        // No song is requested, so nothing is sent.
+        let path = dir.join("token");
+        fs::write(&path, "invented-Token_123\n").unwrap();
+        let genius = start(Some(path));
+        poll_until(|| genius.shared.lock().access != Access::Unknown);
+        assert_eq!(genius.shared.lock().access, Access::On);
+        assert!(!genius.settled(&song));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn songs_without_artist_or_title_are_settled() {
+        let rig = Rig::without_token();
+        for song in [key("", "Harbour", "Tides"), key("Nora Vale", "", "Tides")] {
+            rig.genius().request(&song);
+            assert!(rig.genius().settled(&song));
+            assert_eq!(rig.genius().page(&song, None), None);
+        }
+        assert!(rig.genius().shared.lock().songs.is_empty());
+        assert!(!rig.dir.join("cache").exists());
+    }
+
+    #[test]
+    fn latest_request_goes_first() {
+        let rig = Rig::without_token();
+        for title in ["One", "Two", "Three", "Four"] {
+            rig.genius().request(&by_nora(title));
+        }
+        // Asked for again while it waits.
+        rig.genius().request(&by_nora("Two"));
+        rig.token.send(true).unwrap();
+        rig.wait_until("all songs", || rig.is_idle());
+        assert_eq!(
+            rig.searches(),
+            [
+                "Nora Vale two",
+                "Nora Vale four",
+                "Nora Vale three",
+                "Nora Vale one"
+            ]
+        );
+    }
+
+    #[test]
+    fn latest_request_is_waited_for_while_its_cache_file_is_read() {
+        // The threads take no songs yet.
+        let rig = Rig::without_token();
+        let titles = ["First", "Second"].map(by_nora);
+        let ids = titles.each_ref().map(|key| Identity::new(key).unwrap());
+        titles.iter().for_each(|key| rig.genius().request(key));
+        let mut state = rig.genius().shared.lock();
+        state.songs.get_mut(&ids[0]).unwrap().step = Step::ToAsk;
+        assert_eq!(state.next_to_ask(), None);
+        assert_eq!(state.next_to_read().unwrap().0, ids[1]);
+        assert_eq!(state.next_to_ask(), None);
+        state.finish(&ids[1], None);
+        assert_eq!(state.next_to_ask().unwrap().0, ids[0]);
+        assert_eq!(state.next_to_ask(), None);
+    }
+
+    #[test]
+    fn cached_pages_do_not_wait_for_a_request() {
+        let rig = Rig::new();
+        rig.hang(Some("/search"));
+        let slow = by_nora("Slow");
+        rig.genius().request(&slow);
+        rig.wait_until("the search", || !rig.searches().is_empty());
+
+        let cached = by_nora("Cached");
+        rig.cache(&cached, Some("Cached."), 1);
+        rig.genius().request(&cached);
+        rig.wait_until("the cached song", || rig.genius().settled(&cached));
+        let page = rig.page(&cached, Some(&synced(LINES)));
+        assert_eq!(placed(&page.notes), [(3, "It never points to anywhere")]);
+        assert!(!rig.genius().settled(&slow));
+        assert_eq!(rig.searches().len(), 1);
+    }
+
+    #[test]
+    fn answers_survive_a_cache_that_cannot_be_written() {
+        let dir = temp_dir("genius-no-cache");
+        let file = dir.join("file");
+        fs::write(&file, "").unwrap();
+        for cache in [None, Some(file.join("cache"))] {
+            let rig = Rig::with_cache(temp_dir("genius"), cache);
+            rig.token.send(true).unwrap();
+            rig.add("Harbour", "About.");
+            let song = by_nora("Harbour");
+            rig.look_up(&song);
+            assert_eq!(about(&rig.page(&song, None)), "About.");
+            rig.look_up(&song);
+            assert_eq!(rig.searches().len(), 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_is_built_once_for_the_same_words() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About.");
+        let song = by_nora("Harbour");
+        rig.look_up(&song);
+        let lyrics = synced(LINES);
+        let page = rig.page(&song, Some(&lyrics));
+        assert_eq!(placed(&page.notes), [(3, "It never points to anywhere")]);
+
+        let Lyrics::Synced(lines) = &*lyrics else {
+            unreachable!()
+        };
+        let mut later = lines.clone();
+        for line in &mut later {
+            line.time += Duration::from_millis(1500);
+        }
+        let blank = LyricLine {
+            time: Duration::ZERO,
+            text: String::new(),
+        };
+        let mut more = lines.clone();
+        more.insert(1, blank.clone());
+        let mut fewer = more.clone();
+        fewer.remove(1);
+        more.insert(0, blank);
+        for lines in [later, more, fewer] {
+            let lyrics = Lyrics::Synced(lines);
+            let line = singers::sung(&lyrics)[page.notes[0].line].1;
+            assert_eq!(line, LINES[3]);
+            let again = rig.genius().page(&song, Some(&Arc::new(lyrics)));
+            assert!(Arc::ptr_eq(&again.unwrap(), &page));
+        }
+        assert!(rig.is_idle());
+        assert_eq!(rig.genius().shared.lock().pages.len(), 1);
+    }
+
+    #[test]
+    fn other_lyrics_get_a_page_of_their_own() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About.");
+        let song = by_nora("Harbour");
+        rig.look_up(&song);
+        let bare = rig.page(&song, None);
+        assert_eq!((about(&bare).as_str(), bare.notes.len()), ("About.", 0));
+        let plain = Arc::new(Lyrics::Plain(LINES.map(String::from).to_vec()));
+        assert_eq!(rig.page(&song, Some(&plain)), bare);
+
+        let page = rig.page(&song, Some(&synced(LINES)));
+        assert_ne!(page.id, bare.id);
+        assert_eq!(about(&page), "About.");
+        assert_eq!(placed(&page.notes), [(3, "It never points to anywhere")]);
+
+        let other = rig.page(&song, Some(&synced(LINES[2..].iter().copied())));
+        assert_ne!(other.id, page.id);
+        assert_eq!(placed(&other.notes), [(1, "It never points to anywhere")]);
+        assert_eq!(rig.page(&song, Some(&synced(LINES))), page);
+        assert_eq!(rig.searches().len(), 1);
+    }
+
+    #[test]
+    fn replaced_lyrics_do_not_get_the_page_under_way() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About.");
+        let song = by_nora("Harbour");
+        rig.look_up(&song);
+        let genius = rig.genius();
+        let texts = genius
+            .shared
+            .lock()
+            .songs
+            .values()
+            .next()
+            .unwrap()
+            .texts
+            .clone();
+        let number = texts.unwrap().number;
+        let source = |lyrics: &Lyrics| Source {
+            texts: number,
+            lyrics: Some(singers::fingerprint(lyrics)),
+        };
+        // As if the page for the first lyrics were being built.
+        let (first, second) = (synced(LINES), synced(LINES[2..].iter().copied()));
+        genius.shared.lock().building = Some(source(&first));
+        assert_eq!(genius.page(&song, Some(&first)), None);
+        assert!(genius.shared.lock().jobs.is_empty());
+        let page = rig.page(&song, Some(&second));
+        assert_eq!(placed(&page.notes), [(1, "It never points to anywhere")]);
+    }
+
+    #[test]
+    fn the_last_pages_are_kept() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About.");
+        let song = by_nora("Harbour");
+        rig.look_up(&song);
+        let shown = synced(LINES);
+        let versions: Vec<_> = (0..8)
+            .map(|i| synced([format!("Version {i}").as_str()]))
+            .collect();
+        let page = rig.page(&song, Some(&shown));
+        let first = rig.page(&song, Some(&versions[0]));
+        for lyrics in &versions[1..] {
+            rig.page(&song, Some(lyrics));
+            // In use all the time, so it stays.
+            assert_eq!(rig.genius().page(&song, Some(&shown)), Some(page.clone()));
+        }
+        assert_eq!(rig.genius().shared.lock().pages.len(), 8);
+        assert_eq!(rig.genius().page(&song, Some(&versions[0])), None);
+        assert_ne!(rig.page(&song, Some(&versions[0])).id, first.id);
+    }
+
+    #[test]
+    fn dropping_it_ends_the_threads() {
+        let mut rig = Rig::new();
+        rig.look_up(&by_nora("Harbour"));
+        rig.hang(Some("/search"));
+        rig.genius().request(&by_nora("Slow"));
+        rig.wait_until("the search", || rig.searches().len() == 2);
+        rig.genius().request(&by_nora("Never asked for"));
+        rig.wait_until("the first song", || rig.ready() == 1);
+        rig.genius = None;
+        rig.hang(None);
+        rig.gone.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(rig.searches().len(), 2);
+        assert_eq!(rig.ready(), 1);
+    }
 }
