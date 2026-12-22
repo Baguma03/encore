@@ -3504,6 +3504,7 @@ mod snapshot {
                             .preview()
                             .map_or_else(|| provider.get(&key), LyricsState::Found),
                         singers: None,
+                        notes: None,
                         now: chrono::Local::now(),
                         capture: false,
                         motion: false,

@@ -108,6 +108,7 @@ impl Scene for LayoutScene {
             lyrics_enabled: true,
             lyrics: frame.lyrics.clone(),
             singers: frame.singers,
+            notes: None,
             now: chrono::Local::now(),
             capture: true,
             motion: self.motion,

@@ -1784,6 +1784,7 @@ mod snapshot {
                         lyrics_enabled: true,
                         lyrics: lyrics.clone(),
                         singers: None,
+                        notes: None,
                         now: chrono::Local::now(),
                         capture: false,
                         motion: false,

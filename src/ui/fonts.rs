@@ -3,7 +3,8 @@
 //! display and exported clips; it defaults to the bundled Figtree and can be any installed font
 //! family or font file, switched while running, each with its own text sizes. The Up next font
 //! sets the Up next card: the display font unless a font of its own is configured. Beside them,
-//! the bundled Caveat writes the Handwritten layout's lyrics.
+//! the bundled Caveat writes the Handwritten layout's lyrics and the bundled Crimson Pro prints
+//! its notes.
 //!
 //! Each role has its own egui font families, so switching the display font only replaces the
 //! font data of the display families and, while it has no font of its own, the Up next family.
@@ -35,6 +36,10 @@ pub const DISPLAY_BOLD: &str = "display-bold";
 pub const UP_NEXT_BOLD: &str = "up-next-bold";
 /// Font data and family name of the bundled Caveat, the Handwritten layout's writing.
 pub const HANDWRITING: &str = "handwriting";
+/// Font data and family name of the bundled Crimson Pro, for the notes on the Handwritten layout.
+pub const BOOK: &str = "book";
+/// Font data and family name of its italics.
+pub const BOOK_ITALIC: &str = "book-italic";
 
 /// Name of the bundled display font, which needs no lookup.
 pub const BUNDLED_NAME: &str = "Figtree";
@@ -163,6 +168,20 @@ pub fn definitions(display: &DisplayFont, up_next: Option<&DisplayFont>) -> Font
                 BOLD_WEIGHT,
             )),
         ),
+        (
+            BOOK,
+            Arc::new(with_weight(
+                FontData::from_static(include_bytes!("../../assets/font/CrimsonPro.ttf")),
+                REGULAR_WEIGHT,
+            )),
+        ),
+        (
+            BOOK_ITALIC,
+            Arc::new(with_weight(
+                FontData::from_static(include_bytes!("../../assets/font/CrimsonPro-Italic.ttf")),
+                REGULAR_WEIGHT,
+            )),
+        ),
     ];
     for (name, data) in data {
         fonts.font_data.insert(name.to_owned(), data);
@@ -185,6 +204,12 @@ pub fn definitions(display: &DisplayFont, up_next: Option<&DisplayFont>) -> Font
         (
             FontFamily::Name(HANDWRITING.into()),
             &[HANDWRITING, DISPLAY_BOLD],
+        ),
+        // The same for Crimson Pro.
+        (FontFamily::Name(BOOK.into()), &[BOOK, DISPLAY_REGULAR]),
+        (
+            FontFamily::Name(BOOK_ITALIC.into()),
+            &[BOOK_ITALIC, DISPLAY_REGULAR],
         ),
     ];
     for (family, faces) in families {
@@ -1010,6 +1035,8 @@ mod tests {
             (FontFamily::Name(DISPLAY_REGULAR.into()), DISPLAY_REGULAR),
             (FontFamily::Name(DISPLAY_BOLD.into()), DISPLAY_BOLD),
             (FontFamily::Name(UP_NEXT_BOLD.into()), UP_NEXT_BOLD),
+            (FontFamily::Name(BOOK.into()), BOOK),
+            (FontFamily::Name(BOOK_ITALIC.into()), BOOK_ITALIC),
         ] {
             let chain = &defs.families[&family];
             assert_eq!(chain[0], first);
@@ -1028,6 +1055,35 @@ mod tests {
                 egui::Color32::WHITE,
             );
             assert!(g.size().x > 0.0);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_book_families_are_set_in_crimson_pro() {
+        let ctx = egui::Context::default();
+        install(&ctx, &DisplayFont::bundled(), None);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            // Every face has an ascent and a height of its own.
+            let face = |c: char, family: &str| {
+                let font = egui::FontId::new(200.0, FontFamily::Name(family.into()));
+                let text = c.to_string();
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(text, font, egui::Color32::WHITE);
+                let glyph = galley.rows[0].glyphs[0];
+                (glyph.font_face_ascent, glyph.font_face_height)
+            };
+            for family in [BOOK, BOOK_ITALIC] {
+                let crimson = face('n', family);
+                assert!((crimson.0 / 200.0 - 918.0 / 1024.0).abs() < 0.01);
+                assert_ne!(crimson, face('n', DISPLAY_REGULAR));
+                for c in ('!'..='~').chain("“”‘’–—…éßğŁÿ".chars()) {
+                    assert_eq!(face(c, family), crimson, "{c:?} in {family}");
+                }
+                // An arrow is missing there, and comes from the display font.
+                assert_eq!(face('→', family), face('→', DISPLAY_REGULAR));
+            }
         });
         output.textures_delta.clear();
     }

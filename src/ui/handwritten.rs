@@ -6,7 +6,8 @@
 //! sung, and a full page clears for the next. What shows depends only on the playback position,
 //! so a pause stops the pen, a seek lands on the lines as written by then, and exported clips
 //! match the display. The page is signed by whoever sings the line, or by the song's artist when
-//! that is not known. In wide windows everything keeps to the left half.
+//! that is not known. In wide windows everything keeps to the left half, and notes about the song
+//! are printed on the right one.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -20,6 +21,7 @@ use egui::{
     Color32, ColorImage, FontFamily, FontId, Id, Painter, Pos2, Rect, Sense, TextureHandle,
     TextureOptions, Vec2,
 };
+use encore::genius::Page;
 use encore::lyrics::{singers, Lyrics, LyricsState, Singers};
 
 use super::backdrop::grain;
@@ -29,7 +31,7 @@ use super::fonts::HANDWRITING;
 use super::scheme::{contrast, from_hsl, mix, to_hsl, Ink};
 use super::up_next::{self, UpNext};
 use super::widgets::{ease, lerp, Heading};
-use super::{display_bold, display_light, fit_text, with_alpha, View};
+use super::{display_bold, display_light, fit_text, notes, with_alpha, View};
 use crate::art::ArtTextures;
 use crate::config::{LyricsAlign, LyricsWriting};
 use crate::export::Aspect;
@@ -51,7 +53,7 @@ pub static LAYOUT: LayoutSpec = LayoutSpec {
 };
 
 /// Colour of the writing.
-const INK: Color32 = Color32::from_rgb(0xf8, 0xf3, 0xe9);
+pub(super) const INK: Color32 = Color32::from_rgb(0xf8, 0xf3, 0xe9);
 /// Page colour without album colours or art.
 const PLAIN_PAPER: Color32 = Color32::from_rgb(0x5b, 0x54, 0x4b);
 /// Contrast the ink keeps against the page, which leaves the fainter lines readable.
@@ -75,6 +77,8 @@ const CLOCK_SIZE: f32 = 0.024;
 const MIN_HEADING: f32 = 0.75;
 /// Distance from the header to the page.
 const PAGE_GAP: f32 = 0.07;
+/// Distance the page keeps from the Up next card.
+const CARD_GAP: f32 = 0.035;
 /// Distance from the cover to the title and artist.
 const HEADER_GAP: f32 = 0.025;
 
@@ -82,6 +86,10 @@ const HEADER_GAP: f32 = 0.025;
 const LYRICS_SIZE: f32 = 0.079;
 /// Right edge of everything on the page in wide windows, relative to the window.
 const LEFT_HALF: f32 = 0.48;
+/// Left edge of the notes, relative to the window, and the widest they get, relative to its shorter
+/// side, which keeps their lines easy to read.
+const NOTES_LEFT: f32 = 0.555;
+const NOTES_WIDTH: f32 = 0.8;
 /// Smallest title on the page of a song without lyrics before it wraps, relative to the
 /// window's shorter side.
 const MIN_TITLE: f32 = 0.055;
@@ -174,6 +182,11 @@ fn handwriting(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(HANDWRITING.into()))
 }
 
+/// Whether a window of this size has a right half beside the lyrics, for the notes.
+pub fn is_wide(size: Vec2) -> bool {
+    size.x > size.y * 1.2
+}
+
 /// Draws the layout and returns the command a click asked for, if any.
 pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
     let screen = ui.max_rect();
@@ -233,8 +246,9 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
     if written > 0.0 {
         paint_title_page(&painter, &sheet, unit, view, song, written);
     }
+    let mut level = None;
     if written < 1.0 {
-        paint_lyrics(&painter, &sheet, unit, view, song, 1.0 - written);
+        level = paint_lyrics(&painter, &sheet, unit, view, song, 1.0 - written);
         if let LyricsState::Found(lyrics) = &view.lyrics {
             sign(&painter, &sheet, view, lyrics, &song.artist, 1.0 - written);
         }
@@ -245,7 +259,48 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
         &up_next::Colors::from_ink(&ink, QUIET_ALPHA, 0.0),
     );
 
+    let has_notes =
+        is_wide(screen.size()) && !view.capture && view.player.state != PlayState::Stopped;
+    let page = view.notes.filter(|_| has_notes);
+    let arrived = notes_arrived(ui.ctx(), id.with("notes"), page);
+    if page.is_some() {
+        let area = notes_area(screen, &sheet, &up_next, view);
+        notes::paint(&painter, area, level, unit, view, arrived);
+    }
+
     background_click()
+}
+
+/// How far the notes have faded in, from 0 to 1, since `page` took the place of another one or
+/// of none.
+fn notes_arrived(ctx: &egui::Context, id: Id, page: Option<&Page>) -> f32 {
+    let page = page.map(|p| p.id);
+    let before = ctx.data_mut(|d| {
+        let before = d.get_temp::<Option<u64>>(id);
+        d.insert_temp(id, page);
+        before
+    });
+    let stays = page.is_some() && before.is_none_or(|b| b == page);
+    let seconds = if stays { notes::FADE_IN as f32 } else { 0.0 };
+    let arrived = ctx.animate_bool_with_time(id, stays, seconds);
+    if page.is_some() && !stays {
+        ctx.request_repaint();
+    }
+    ease(arrived)
+}
+
+/// Where the notes go: beside the lyrics, between the Up next card and the clock, whether or not
+/// these show.
+fn notes_area(screen: Rect, sheet: &Sheet, up_next: &UpNext, view: &View) -> Rect {
+    let unit = screen.width().min(screen.height());
+    let left = screen.left() + screen.width() * NOTES_LEFT;
+    let right = sheet.right.min(left + unit * NOTES_WIDTH);
+    let top = sheet
+        .page
+        .top()
+        .max(up_next.rect().bottom() + unit * CARD_GAP);
+    let bottom = sheet.footer - unit * CLOCK_SIZE * view.sizes.clock * 1.6;
+    Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
 }
 
 /// Whether the page shows lyrics, or is waiting for them, rather than the title.
@@ -286,7 +341,7 @@ impl Sheet {
     fn new(painter: &Painter, screen: Rect, up_next: &UpNext, view: &View) -> Self {
         let (w, h) = (screen.width(), screen.height());
         let unit = w.min(h);
-        let wide = w > h * 1.2;
+        let wide = is_wide(screen.size());
         let side = if wide { w * 0.065 } else { w * 0.08 };
         let left = screen.left() + side;
         let right = screen.right() - side;
@@ -298,7 +353,7 @@ impl Sheet {
         let cover = unit * if wide { 0.125 } else { 0.14 };
         let top = screen.top() + if wide { h * 0.07 } else { unit * 0.075 };
         let card = up_next.rect();
-        let gap = unit * 0.035;
+        let gap = unit * CARD_GAP;
         let (header_top, lowest) = if wide && card.left() - gap >= page_right {
             (top, top)
         } else {
@@ -489,8 +544,8 @@ fn paint_header(painter: &Painter, sheet: &Sheet, unit: f32, view: &View, alpha:
     artist.paint(painter, Pos2::new(x, artist_top), alpha * QUIET_ALPHA);
 }
 
-/// Distance from a one-line galley's top to its baseline.
-fn baseline(galley: &Galley) -> f32 {
+/// Distance from a galley's top to the baseline of its first row.
+pub(super) fn baseline(galley: &Galley) -> f32 {
     let row = galley.rows.first();
     let glyph = row.and_then(|r| Some((r, r.glyphs.first()?)));
     glyph.map_or(galley.size().y, |(r, g)| r.pos.y + g.pos.y)
@@ -658,7 +713,7 @@ fn paint_title_page(
 }
 
 /// Asks for the next frame at once while the pen moves.
-fn keep_writing(painter: &Painter, view: &View) {
+pub(super) fn keep_writing(painter: &Painter, view: &View) {
     if view.player.state == PlayState::Playing {
         painter.ctx().request_repaint();
     }
@@ -995,7 +1050,7 @@ impl Stroke {
 }
 
 /// How far a change of `seconds` starting at `from` has come at `now`, eased from 0 to 1.
-fn ramp(now: f64, from: f64, seconds: f64) -> f32 {
+pub(super) fn ramp(now: f64, from: f64, seconds: f64) -> f32 {
     if now < from {
         0.0
     } else if now >= from + seconds {
@@ -1519,6 +1574,22 @@ struct Flow {
     highlight: bool,
 }
 
+/// Distance from the top of a page of this `height` to the top of the line being sung.
+fn anchor(largest: f32, height: f32) -> f32 {
+    (largest * ABOVE).min(height * ABOVE_SHARE)
+}
+
+/// Baseline of a line of one row set at `size` at rest `anchor` below the top of `area`.
+fn sung_baseline(painter: &Painter, area: Rect, anchor: f32, size: f32) -> f32 {
+    // Measured with a space, which adds nothing to the font texture. Letters there would move the
+    // later ones, and scaled writing looks minutely different from another place in it.
+    let row = lay_out(painter, " ", size);
+    let lift = (row.size().y - size * ROW_PITCH) / 2.0;
+    let ppp = painter.pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    snap(snap(area.top() + anchor) - lift) + baseline(&row)
+}
+
 /// Where a step is in the flow: its top from the top of the page, its scale and its opacity.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Placed {
@@ -1543,7 +1614,7 @@ impl Flow {
         highlight: bool,
     ) -> Self {
         let side = if highlight { 1.0 } else { SIDE_SCALE };
-        let anchor = (largest * ABOVE).min(area.y * ABOVE_SHARE);
+        let anchor = anchor(largest, area.y);
         // A row at the least fits everywhere at this size.
         let rows = ROW_PITCH * (1.0 + side) + LINE_GAP + EDGE;
         let roomy = largest
@@ -1877,6 +1948,8 @@ fn paint_scaled(painter: &Painter, pos: Pos2, galley: Arc<Galley>, scale: f32, a
     painter.add(shape);
 }
 
+/// Paints the lyrics at opacity `alpha` and returns the baseline of the line being sung. Synced
+/// lyrics have one also when no line rests there.
 fn paint_lyrics(
     painter: &Painter,
     sheet: &Sheet,
@@ -1884,7 +1957,7 @@ fn paint_lyrics(
     view: &View,
     song: &SongInfo,
     alpha: f32,
-) {
+) -> Option<f32> {
     let area = sheet.page;
     let lyrics = match &view.lyrics {
         LyricsState::Found(lyrics) => lyrics,
@@ -1893,12 +1966,12 @@ fn paint_lyrics(
             let pos = area.left_top();
             let galley = lay_out(painter, "Searching lyrics…", size);
             paint_row(painter, pos, galley, size, alpha * 0.4);
-            return;
+            return None;
         }
-        LyricsState::NotFound => return,
+        LyricsState::NotFound => return None,
     };
     if area.width() <= 0.0 || area.height() <= 0.0 {
-        return;
+        return None;
     }
     let largest = unit * LYRICS_SIZE * view.sizes.lyrics;
     let key = layout_key(painter, view, song, lyrics, area.size(), largest);
@@ -1910,7 +1983,7 @@ fn paint_lyrics(
             Flow::new(&steps, &words, &strokes, size, largest, highlight)
         });
         paint_flow(painter, area, unit, view, &flow, alpha);
-        return;
+        return Some(sung_baseline(painter, area, flow.anchor, flow.size));
     }
     let book = kept(painter, "handwritten-book", key, || {
         let (steps, words, strokes) = measured(painter, lyrics);
@@ -1938,6 +2011,9 @@ fn paint_lyrics(
         let pos = Pos2::new(area.left(), area.top() + book.offsets[i]);
         paint_line(painter, pos, &rows, *size, view.motion, now, *time, alpha);
     }
+    lyrics
+        .is_synced()
+        .then(|| sung_baseline(painter, area, anchor(largest, area.height()), largest))
 }
 
 /// Identifies the song's lyrics laid out for an area of this size.
@@ -1960,7 +2036,7 @@ fn layout_key(
     hasher.finish()
 }
 
-fn hash_lyrics(lyrics: &Lyrics, hasher: &mut DefaultHasher) {
+pub(super) fn hash_lyrics(lyrics: &Lyrics, hasher: &mut DefaultHasher) {
     match lyrics {
         Lyrics::Synced(lines) => lines.iter().for_each(|l| (l.time, &l.text).hash(hasher)),
         Lyrics::Plain(lines) => lines.hash(hasher),
@@ -1968,7 +2044,7 @@ fn hash_lyrics(lyrics: &Lyrics, hasher: &mut DefaultHasher) {
 }
 
 /// What `make` returned for `key`, kept under `name` until the key changes.
-fn kept<T: Send + Sync + 'static>(
+pub(super) fn kept<T: Send + Sync + 'static>(
     painter: &Painter,
     name: &str,
     key: u64,
@@ -2009,6 +2085,11 @@ fn measured(painter: &Painter, lyrics: &Lyrics) -> (Vec<Step>, Vec<Words>, Vec<f
 mod tests {
     use super::*;
     use crate::config::TextSizes;
+    use crate::player::PlayerState;
+    use crate::ui::fonts::{BOOK, BOOK_ITALIC};
+    use egui::epaint::ClippedShape;
+    use encore::genius::Note;
+    use std::time::Duration;
 
     /// Every character ten wide.
     fn words(text: &str) -> Words {
@@ -2641,7 +2722,7 @@ mod tests {
 
     /// The signatures on the page of a song by "Artist" at `now` seconds.
     fn signed(now: f64, lyrics: &Lyrics, singers: Option<&Singers>, capture: bool) -> Vec<Signed> {
-        let found = |shape: egui::epaint::ClippedShape| match shape.shape {
+        let found = |shape: ClippedShape| match shape.shape {
             egui::Shape::Text(text) if text.galley.text().starts_with("— ") => {
                 let size = text.galley.job.sections[0].format.font_id.size;
                 let shows = Rect::from_min_size(text.pos, text.galley.size());
@@ -2661,21 +2742,8 @@ mod tests {
         lyrics: &Lyrics,
         singers: Option<&Singers>,
         capture: bool,
-    ) -> Vec<egui::epaint::ClippedShape> {
-        use crate::player::{PlayerState, SongInfo};
-        let ctx = egui::Context::default();
-        crate::ui::install_fonts(&ctx);
-        let song = SongInfo {
-            id: 1,
-            file: "a.flac".into(),
-            title: "Title".into(),
-            artist: "Artist".into(),
-            album: String::new(),
-            duration: None,
-            origin: crate::player::Origin::Mpd,
-        };
-        let at = std::time::Duration::from_secs_f64(now);
-        let player = PlayerState::snapshot(song, at, PlayState::Paused);
+    ) -> Vec<ClippedShape> {
+        let player = player_at(now, None);
         let view = View {
             lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
             singers,
@@ -2683,15 +2751,411 @@ mod tests {
             now: Default::default(),
             ..test_view(&player)
         };
+        drawn(&with_fonts(), Vec2::new(1840.0, 1000.0), 0.0, &view)
+    }
+
+    /// A context with the app's fonts.
+    fn with_fonts() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        ctx
+    }
+
+    /// A player paused at `now` seconds of a song by "Artist".
+    fn player_at(now: f64, duration: Option<f64>) -> PlayerState {
+        let song = SongInfo {
+            id: 1,
+            file: "a.flac".into(),
+            title: "Title".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: duration.map(Duration::from_secs_f64),
+            origin: crate::player::Origin::Mpd,
+        };
+        PlayerState::snapshot(song, Duration::from_secs_f64(now), PlayState::Paused)
+    }
+
+    /// The shapes of a frame of this `size` drawn `time` seconds after the start.
+    fn drawn(ctx: &egui::Context, size: Vec2, time: f64, view: &View) -> Vec<ClippedShape> {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1840.0, 1000.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(time),
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            egui::CentralPanel::no_frame().show(ui, |ui| draw(ui, &view));
+            egui::CentralPanel::no_frame().show(ui, |ui| draw(ui, view));
         });
         output.textures_delta.clear();
         output.shapes
+    }
+
+    /// The text of a shape painted in the font `family`.
+    fn text_in<'a>(shape: &'a ClippedShape, family: &str) -> Option<&'a TextShape> {
+        match &shape.shape {
+            egui::Shape::Text(text) => {
+                let font = &text.galley.job.sections.first()?.format.font_id;
+                (font.family == FontFamily::Name(family.into())).then_some(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a shape belongs to the notes.
+    fn is_note(shape: &ClippedShape) -> bool {
+        text_in(shape, BOOK).is_some() || text_in(shape, BOOK_ITALIC).is_some()
+    }
+
+    /// The heading, text and credit of the note among `shapes`.
+    fn note(shapes: &[ClippedShape]) -> Option<[&TextShape; 3]> {
+        let parts: Vec<_> = shapes.iter().filter(|s| is_note(s)).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        assert_eq!(parts.len(), 3);
+        Some([
+            text_in(parts[0], BOOK_ITALIC).expect("heading"),
+            text_in(parts[1], BOOK).expect("text"),
+            text_in(parts[2], BOOK).expect("credit"),
+        ])
+    }
+
+    /// The heading of the note among `shapes` and how far it has faded in.
+    fn headed(shapes: &[ClippedShape]) -> Option<(&str, f32)> {
+        let [heading, text, _] = note(shapes)?;
+        let shown = text.opacity_factor / notes::TEXT_INK;
+        Some((heading.galley.text(), shown))
+    }
+
+    /// A page on [`SUNG`] with notes on the lines "Harbour bells" at 0:20 and "Paper boats" at
+    /// 0:30, and with an About text when `about` is set.
+    fn notes_page(about: bool) -> Page {
+        let note = |line, lemma: &str, text: &str| Note {
+            line,
+            lemma: lemma.into(),
+            text: vec![vec![text.into()]],
+            verified: false,
+            votes: 0,
+        };
+        let sentence = "The harbour was drawn from memory.".to_owned();
+        Page {
+            id: if about { 1 } else { 2 },
+            about: if about { vec![vec![sentence]] } else { vec![] },
+            notes: vec![
+                note(1, "Harbour bells", "They ring for the evening ferry."),
+                note(2, "Paper boats", "Folded from old timetables."),
+            ],
+        }
+    }
+
+    const WIDE: Vec2 = Vec2::new(1920.0, 1080.0);
+
+    /// A view of [`SUNG`] with `page`.
+    fn notes_view<'a>(player: &'a PlayerState, page: &'a Page) -> View<'a> {
+        View {
+            lyrics: LyricsState::Found(Arc::new(encore::lyrics::lrc::parse_lrc(SUNG))),
+            notes: Some(page),
+            now: Default::default(),
+            ..test_view(player)
+        }
+    }
+
+    #[test]
+    fn notes_keep_clear_of_the_card_the_clock_and_the_lyrics() {
+        let player = player_at(25.0, None);
+        for screen in [WIDE, Vec2::new(2560.0, 1080.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, screen);
+            // At size 3 the card reaches below the header of the wider window without moving it.
+            for (card, clock) in [(1.0, 1.0), (3.0, 1.0), (4.0, 1.0), (1.0, 4.0), (4.0, 4.0)] {
+                let mut output = with_fonts().run_ui(Default::default(), |ui| {
+                    let view = View {
+                        sizes: TextSizes {
+                            clock,
+                            ..TextSizes::default()
+                        },
+                        up_next_size: card,
+                        ..test_view(&player)
+                    };
+                    let up_next = UpNext::new(ui, screen, &view);
+                    let sheet = Sheet::new(ui.painter(), screen, &up_next, &view);
+                    let area = notes_area(screen, &sheet, &up_next, &view);
+                    let unit = screen.height();
+                    let case = format!("{screen} {card} {clock}: {area}");
+                    assert!(area.top() > up_next.rect().bottom(), "{case}");
+                    assert!(area.top() >= sheet.page.top(), "{case}");
+                    let size = unit * CLOCK_SIZE * clock;
+                    let galley = fit_text(
+                        ui.painter(),
+                        "Wed 28 Dec  08:58",
+                        display_light,
+                        size,
+                        sheet.clock_width,
+                        INK,
+                    );
+                    let clock_top = sheet.footer - baseline(&galley) + galley.mesh_bounds.top();
+                    assert!(area.bottom() < clock_top, "{case}");
+                    assert!(area.left() > screen.width() * LEFT_HALF + unit * 0.05);
+                    assert!(area.right() <= sheet.right, "{case}");
+                    assert!(area.width() <= unit * 0.8 + 0.01, "{case}");
+                    assert!(area.width() > unit * 0.6, "{case}");
+                    if card.max(clock) == 1.0 {
+                        assert!(area.height() > unit * 0.5, "{case}");
+                    }
+                });
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn notes_show_only_beside_a_song_in_wide_windows() {
+        let page = notes_page(true);
+        let player = player_at(25.0, None);
+        let at = |size: Vec2, view: View| headed(&drawn(&with_fonts(), size, 0.0, &view)).is_some();
+        let view = || notes_view(&player, &page);
+        for size in [WIDE, Vec2::new(2560.0, 1080.0), Vec2::new(1440.0, 1080.0)] {
+            assert!(is_wide(size) && at(size, view()), "{size}");
+        }
+        for size in [
+            Vec2::new(1080.0, 1920.0),
+            Vec2::splat(1080.0),
+            Vec2::new(1290.0, 1080.0),
+        ] {
+            assert!(!is_wide(size) && !at(size, view()), "{size}");
+        }
+        let without = |change: fn(&mut View)| {
+            let mut view = view();
+            change(&mut view);
+            view
+        };
+        assert!(!at(WIDE, without(|v| v.capture = true)));
+        assert!(!at(WIDE, without(|v| v.notes = None)));
+        let nothing = PlayerState::default();
+        assert!(!at(WIDE, notes_view(&nothing, &page)));
+        let mut stopped = player_at(25.0, None);
+        stopped.state = PlayState::Stopped;
+        assert!(!at(WIDE, notes_view(&stopped, &page)));
+    }
+
+    #[test]
+    fn a_note_is_level_with_the_line_being_sung() {
+        let page = notes_page(true);
+        let line = |text: &TextShape| text.pos.y + baseline(&text.galley);
+        for size in [WIDE, Vec2::new(2560.0, 1440.0), Vec2::new(1440.0, 1080.0)] {
+            for (lyrics, card) in [(0.5, 1.0), (1.0, 1.0), (1.5, 1.0), (1.0, 2.0)] {
+                for writing in [LyricsWriting::Ahead, LyricsWriting::Highlight] {
+                    for (now, words) in [(28.0, "Harbour"), (38.0, "Paper")] {
+                        let player = player_at(now, None);
+                        let mut view = notes_view(&player, &page);
+                        view.lyrics_writing = writing;
+                        view.sizes.lyrics = lyrics;
+                        view.up_next_size = card;
+                        let shapes = drawn(&with_fonts(), size, 0.0, &view);
+                        let sung = shapes
+                            .iter()
+                            .filter_map(|s| text_in(s, HANDWRITING))
+                            .find(|t| t.galley.text().starts_with(words))
+                            .expect("line being sung");
+                        let [heading, ..] = note(&shapes).expect("note");
+                        assert!(heading.galley.text().starts_with(words));
+                        let case = format!("{size} {lyrics} {card} {writing:?} {now}");
+                        let (sung, heading) = (line(sung), line(heading));
+                        assert!((sung - heading).abs() <= 1.0, "{case}: {sung} {heading}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_stays_in_one_place_with_live_writing() {
+        let page = notes_page(true);
+        let places: Vec<f32> = [25.0, 35.0, 45.0]
+            .into_iter()
+            .map(|now| {
+                let player = player_at(now, None);
+                let mut view = notes_view(&player, &page);
+                view.lyrics_writing = LyricsWriting::Live;
+                let shapes = drawn(&with_fonts(), WIDE, 0.0, &view);
+                let [heading, ..] = note(&shapes).expect("note");
+                heading.pos.y + baseline(&heading.galley)
+            })
+            .collect();
+        assert!(places.iter().all(|y| *y == places[0]), "{places:?}");
+        // About where the line being sung rests in the other modes.
+        let player = player_at(25.0, None);
+        let shapes = drawn(&with_fonts(), WIDE, 0.0, &notes_view(&player, &page));
+        let [heading, ..] = note(&shapes).expect("note");
+        let ahead = heading.pos.y + baseline(&heading.galley);
+        assert!(
+            (places[0] - ahead).abs() < 1080.0 * 0.03,
+            "{places:?} {ahead}"
+        );
+    }
+
+    #[test]
+    fn a_note_starts_below_an_enlarged_card() {
+        let page = notes_page(true);
+        for now in [5.0, 25.0] {
+            let player = player_at(now, None);
+            let mut view = notes_view(&player, &page);
+            view.up_next_size = 4.0;
+            let mut card = Rect::NOTHING;
+            let mut output = with_fonts().run_ui(Default::default(), |ui| {
+                card = UpNext::new(ui, Rect::from_min_size(Pos2::ZERO, WIDE), &view).rect();
+            });
+            output.textures_delta.clear();
+            let shapes = drawn(&with_fonts(), WIDE, 0.0, &view);
+            let [heading, ..] = note(&shapes).expect("note");
+            assert!(heading.pos.y > card.bottom(), "{} {card}", heading.pos.y);
+        }
+    }
+
+    #[test]
+    fn notes_fade_with_the_position_alone() {
+        let page = notes_page(true);
+        let bare = notes_page(false);
+        for motion in [true, false] {
+            let ctx = with_fonts();
+            let at = |now: f64, page: &Page| {
+                let player = player_at(now, None);
+                let mut view = notes_view(&player, page);
+                view.motion = motion;
+                let shapes = drawn(&ctx, WIDE, 0.0, &view);
+                headed(&shapes).map(|(heading, shown)| (heading.to_owned(), shown))
+            };
+            let check = |now: f64, heading: &str, shown: f32| {
+                let (seen, alpha) = at(now, &page).expect("note");
+                assert_eq!(seen, heading, "at {now}");
+                assert!((alpha - shown).abs() < 1e-3, "{alpha} at {now}");
+            };
+            check(0.0, "About this song", 0.0);
+            check(0.3, "About this song", 0.5);
+            check(0.6, "About this song", 1.0);
+            check(10.0, "About this song", 1.0);
+            check(19.65, "About this song", 1.0);
+            check(19.825, "About this song", 0.5);
+            check(20.0, "Harbour bells", 0.0);
+            check(20.3, "Harbour bells", 0.5);
+            check(25.0, "Harbour bells", 1.0);
+            check(29.825, "Harbour bells", 0.5);
+            check(30.0, "Paper boats", 0.0);
+            check(500.0, "Paper boats", 1.0);
+            // Seeking back lands in the middle of an entry.
+            check(25.0, "Harbour bells", 1.0);
+            check(5.0, "About this song", 1.0);
+            // Nothing before the first note without an About text.
+            let ctx = with_fonts();
+            let player = player_at(19.9, None);
+            let shapes = drawn(&ctx, WIDE, 0.0, &notes_view(&player, &bare));
+            assert_eq!(headed(&shapes), None);
+        }
+    }
+
+    #[test]
+    fn a_page_that_arrives_late_fades_in_once() {
+        let (first, second) = (notes_page(true), notes_page(false));
+        let ctx = with_fonts();
+        let player = player_at(25.0, None);
+        let mut time = 0.0;
+        let mut shown = |page: Option<&Page>| {
+            time += 0.05;
+            let mut view = notes_view(&player, &first);
+            view.notes = page;
+            headed(&drawn(&ctx, WIDE, time, &view)).map(|h| h.1)
+        };
+        assert_eq!(shown(None), None);
+        for page in [&first, &second] {
+            let seen: Vec<f32> = (0..40).filter_map(|_| shown(Some(page))).collect();
+            assert_eq!(seen.len(), 40);
+            assert_eq!((seen[0], seen[39]), (0.0, 1.0), "{seen:?}");
+            assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+            assert!(seen.iter().any(|s| (0.2..0.8).contains(s)), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_paused_song_keeps_its_note() {
+        let page = notes_page(true);
+        let ctx = with_fonts();
+        let mut player = player_at(25.0, None);
+        for (state, times) in [
+            (PlayState::Playing, [0.0, 1.0, 2.0]),
+            (PlayState::Paused, [3.0, 60.0, 3600.0]),
+        ] {
+            player.state = state;
+            for time in times {
+                let shapes = drawn(&ctx, WIDE, time, &notes_view(&player, &page));
+                assert_eq!(headed(&shapes), Some(("Harbour bells", 1.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_about_text_stands_beside_a_title_page() {
+        let page = notes_page(true);
+        let player = player_at(25.0, None);
+        for (enabled, lyrics) in [
+            (true, LyricsState::NotFound),
+            (false, LyricsState::NotFound),
+            (
+                true,
+                LyricsState::Found(Arc::new(Lyrics::Plain(vec!["a".into()]))),
+            ),
+        ] {
+            let mut view = notes_view(&player, &page);
+            view.lyrics_enabled = enabled;
+            view.lyrics = lyrics;
+            let shapes = drawn(&with_fonts(), WIDE, 0.0, &view);
+            assert_eq!(headed(&shapes), Some(("About this song", 1.0)));
+        }
+    }
+
+    #[test]
+    fn an_about_text_of_usual_length_is_shown_whole() {
+        let sentences: Vec<String> = (1..=10)
+            .map(|i| format!("Sentence {i} tells of a boat, a bell and my long evening."))
+            .collect();
+        let text = sentences.join(" ");
+        assert_eq!(text.len(), 560);
+        let page = Page {
+            id: 3,
+            about: vec![sentences[..5].to_vec(), sentences[5..].to_vec()],
+            notes: vec![],
+        };
+        let player = player_at(25.0, None);
+        for size in [WIDE, Vec2::new(1440.0, 1080.0)] {
+            let shapes = drawn(&with_fonts(), size, 0.0, &notes_view(&player, &page));
+            let [_, text, _] = note(&shapes).expect("note");
+            for sentence in &sentences {
+                assert!(text.galley.text().contains(sentence), "{size} {sentence}");
+            }
+        }
+    }
+
+    #[test]
+    fn notes_leave_everything_else_as_it_is() {
+        let page = notes_page(true);
+        for writing in LyricsWriting::ALL {
+            for (now, lyrics) in [
+                (5.0, true),
+                (20.2, true),
+                (25.0, true),
+                (96.0, true),
+                (25.0, false),
+            ] {
+                let mut player = player_at(now, Some(100.0));
+                player.next = player.current.clone();
+                let mut view = notes_view(&player, &page);
+                view.lyrics_writing = writing;
+                view.lyrics_enabled = lyrics;
+                let mut with = drawn(&with_fonts(), WIDE, 0.0, &view);
+                assert!(note(&with).is_some(), "{now}");
+                view.notes = None;
+                let without = drawn(&with_fonts(), WIDE, 0.0, &view);
+                with.retain(|s| !is_note(s));
+                assert!(with == without, "{writing:?} at {now}");
+            }
+        }
     }
 
     /// The names and opacities of the signatures, those that cannot be seen left out.
@@ -2834,6 +3298,7 @@ mod tests {
             lyrics_enabled: true,
             lyrics: LyricsState::Loading,
             singers: None,
+            notes: None,
             now: chrono::Local::now(),
             capture: false,
             motion: true,
@@ -2901,6 +3366,11 @@ mod tests {
 
     #[test]
     fn page_keeps_the_ink_readable() {
+        let check = |page: Color32| {
+            assert!(contrast(INK, page) >= INK_CONTRAST);
+            let note = mix(INK, page, notes::TEXT_INK);
+            assert!(contrast(note, page) >= 4.5, "{page:?}");
+        };
         for average in [
             Color32::BLACK,
             Color32::WHITE,
@@ -2909,10 +3379,82 @@ mod tests {
             Color32::from_rgb(220, 40, 60),
         ] {
             for vivid in [None, Some(Color32::from_rgb(255, 255, 0))] {
-                assert!(contrast(INK, paper(average, vivid)) >= INK_CONTRAST);
+                check(paper(average, vivid));
             }
         }
-        assert!(contrast(INK, PLAIN_PAPER) >= INK_CONTRAST);
+        check(PLAIN_PAPER);
+    }
+
+    /// The page `ENCORE_HANDWRITTEN_NOTES` asks for.
+    fn snapshot_notes(which: &str, lyrics: &LyricsState) -> Page {
+        let sung = match lyrics {
+            LyricsState::Found(lyrics) => singers::sung(lyrics).len(),
+            _ => 0,
+        };
+        let sentences =
+            |text: &[&str]| -> Vec<String> { text.iter().map(|s| (*s).into()).collect() };
+        let note = |line: usize, lemma: &str, text: &[&str]| Note {
+            line,
+            lemma: lemma.into(),
+            text: vec![sentences(text)],
+            verified: false,
+            votes: 0,
+        };
+        let last = sung.saturating_sub(1);
+        let short = vec![
+            note(
+                1,
+                "I kept your letter in my coat",
+                &[
+                    "The coat returns from the opening song of the album, where it hung unworn \
+                     by the door.",
+                    "Carrying the letter in it, unread, turns a keepsake into a weight: the \
+                     singer can neither answer it nor put it down.",
+                ],
+            ),
+            note(
+                last,
+                "Écoute encore, the slow refrain",
+                &[
+                    "“Écoute encore” is French for “listen again”.",
+                    "The band plays the refrain once more after these words, at half the speed.",
+                ],
+            ),
+        ];
+        let sentence = "The coat returns from the opening song of the album, where it hung \
+                        unworn by the door for a whole winter, and carrying the letter in it, \
+                        unread, turns a keepsake into a weight that the singer can neither \
+                        answer nor put down, which is why every verse from here on begins with \
+                        a journey: to the station, to the harbour, to a house with its shutters \
+                        closed, and in the end to the same door with the same empty hook.";
+        let lemma = "I kept your letter in my coat, folded small, and carried it…";
+        let long = [1, last].map(|line| note(line, lemma, &[sentence, "He never says why."]));
+        let about = vec![
+            sentences(&[
+                "Written over a single winter, the song closes the first half of the record and \
+                 is its quietest moment.",
+                "A piano recorded in an empty school hall carries almost all of it; the strings \
+                 enter only once the letter is mentioned.",
+            ]),
+            sentences(&[
+                "In interviews the singer has called it an apology that arrived too late, and \
+                 has declined to say to whom.",
+                "The refrain borrows its melody from a lullaby her grandmother sang, slowed \
+                 until it is hardly recognisable.",
+            ]),
+        ];
+        let (about, notes) = match which {
+            "note" => (vec![], short),
+            "long" => (vec![], long.into()),
+            "about" => (about, vec![]),
+            "both" => (about, short),
+            other => panic!("no notes are named {other:?}"),
+        };
+        Page {
+            id: 1,
+            about,
+            notes,
+        }
     }
 
     /// Renders the layout to the PNG named by `ENCORE_HANDWRITTEN_SNAPSHOT`, with the cover from
@@ -2926,6 +3468,9 @@ mod tests {
     /// `ENCORE_HANDWRITTEN_WRITING` is `ahead`, `highlight` or `live`.
     /// `ENCORE_HANDWRITTEN_SINGERS` lists performers separated by `|`, who take turns every two
     /// sung lines and sign the page in place of the artist; an empty name is the artist's turn.
+    /// `ENCORE_HANDWRITTEN_NOTES` adds notes on the second and the last sung line: `note` short
+    /// ones, `long` ones with a long heading and sentence, `about` the About text alone and `both`
+    /// that and the short ones.
     #[test]
     #[ignore = "needs a GPU"]
     fn handwritten_snapshot() {
@@ -2997,6 +3542,7 @@ mod tests {
             }
             _ => None,
         };
+        let notes = env("NOTES").map(|which| snapshot_notes(&which, &lyrics));
         let at: Vec<f64> = env("AT")
             .unwrap_or_else(|| "17".into())
             .split(',')
@@ -3046,6 +3592,7 @@ mod tests {
                             },
                             lyrics: lyrics.clone(),
                             singers: singers.as_ref(),
+                            notes: notes.as_ref(),
                             now,
                             motion: case != "still",
                             tint: case != "untinted",

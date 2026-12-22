@@ -731,6 +731,7 @@ impl App {
             lyrics_enabled: self.lyrics_enabled,
             lyrics: lyrics.state.clone(),
             singers: lyrics.singers.as_deref(),
+            notes: None,
             now: chrono::Local::now(),
             capture: false,
             motion: self.motion,

@@ -9,6 +9,7 @@ pub mod handwritten;
 pub mod icons;
 pub mod lyrics_column;
 pub mod lyrics_panel;
+pub mod notes;
 pub mod panel_theme;
 pub mod scheme;
 pub mod shortcuts;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Vec2};
 
+use encore::genius::Page;
 use encore::lyrics::{LyricsState, Singers};
 
 use crate::art::{ArtTextures, Thumb, ART_FADE};
@@ -126,6 +128,8 @@ pub struct View<'a> {
     pub lyrics: LyricsState,
     /// Who sings which line of `lyrics`, when that is known.
     pub singers: Option<&'a Singers>,
+    /// The annotations and the About text of the song, for the layouts that show them.
+    pub notes: Option<&'a Page>,
     /// Wall-clock time shown by the clock.
     pub now: chrono::DateTime<chrono::Local>,
     /// Off-screen rendering for exports: no clock, no hover effects and no interaction, and
@@ -579,6 +583,7 @@ mod tests {
                         lyrics_enabled: env("LYRICS").as_deref() != Some("off"),
                         lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
                         singers: None,
+                        notes: None,
                         now,
                         capture: env("CAPTURE").is_some(),
                         motion: false,
