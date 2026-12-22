@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Event, Key, Modifiers, ViewportCommand};
-use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState};
+use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState, SongKey};
 
 use crate::art::ArtLoader;
 use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting, Source};
@@ -15,7 +15,7 @@ use crate::ui::fonts::{self, DisplayFonts, TextLook};
 use crate::ui::lyrics_panel::{self, LyricsPanel};
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::toasts::{Progress, Toast, Toasts};
-use crate::ui::{self, ArtView, ColourSource, View};
+use crate::ui::{self, ArtView, ColourSource, SongLyrics, View};
 
 const PLAYING_FRAME: Duration = Duration::from_millis(33);
 const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -511,10 +511,18 @@ impl App {
     }
 
     /// The song's lyrics, looked up even when the lyrics column is turned off.
-    fn song_lyrics(&self, song: &SongInfo) -> LyricsState {
+    fn song_lyrics(&self, song: &SongInfo) -> SongLyrics {
         let key = song.lyrics_key();
         self.lyrics.request(&key);
-        self.lyrics.get(&key)
+        self.looked_up(&key)
+    }
+
+    /// What the lookup of a song's lyrics has found so far.
+    fn looked_up(&self, key: &SongKey) -> SongLyrics {
+        SongLyrics {
+            state: self.lyrics.get(key),
+            singers: self.lyrics.info(key).and_then(|i| i.singers.clone()),
+        }
     }
 
     fn open_export_panel(&mut self, song: SongInfo, next: Option<SongInfo>, elapsed: Duration) {
@@ -673,10 +681,15 @@ impl App {
     }
 
     /// Queues lookups for the current and next song and returns the current song's lyrics,
-    /// or the lyrics manager's preview of them while its sync view has stamped lines.
-    fn update_lyrics(&self, state: &PlayerState) -> LyricsState {
+    /// or the lyrics manager's preview of them, without performers, while its sync view has
+    /// stamped lines.
+    fn update_lyrics(&self, state: &PlayerState) -> SongLyrics {
+        let without_singers = |state| SongLyrics {
+            state,
+            singers: None,
+        };
         let Some(song) = state.current.as_ref().filter(|_| self.lyrics_enabled) else {
-            return LyricsState::NotFound;
+            return without_singers(LyricsState::NotFound);
         };
         let key = song.lyrics_key();
         self.lyrics.request(&key);
@@ -689,8 +702,8 @@ impl App {
             .filter(|p| p.song().lyrics_key() == key)
             .and_then(LyricsPanel::preview);
         match preview {
-            Some(lyrics) => LyricsState::Found(lyrics),
-            None => self.lyrics.get(&key),
+            Some(lyrics) => without_singers(LyricsState::Found(lyrics)),
+            None => self.looked_up(&key),
         }
     }
 
@@ -709,14 +722,15 @@ impl App {
         PanelTheme::new(&self.art_view().scheme(), self.tint)
     }
 
-    fn view<'a>(&'a self, state: &'a PlayerState, lyrics: LyricsState) -> View<'a> {
+    fn view<'a>(&'a self, state: &'a PlayerState, lyrics: &'a SongLyrics) -> View<'a> {
         View {
             player: state,
             art: self.art_view(),
             next_cover: self.art.next_cover(),
             show_clock: self.show_clock,
             lyrics_enabled: self.lyrics_enabled,
-            lyrics,
+            lyrics: lyrics.state.clone(),
+            singers: lyrics.singers.as_deref(),
             now: chrono::Local::now(),
             capture: false,
             motion: self.motion,
@@ -731,7 +745,7 @@ impl App {
         }
     }
 
-    fn draw_layout(&self, ui: &mut egui::Ui, state: &PlayerState, lyrics: LyricsState) {
+    fn draw_layout(&self, ui: &mut egui::Ui, state: &PlayerState, lyrics: &SongLyrics) {
         let view = self.view(state, lyrics);
         let cmd = (self.layout.draw)(ui, &view);
         // The panels' backdrops and the shortcuts overlay block clicks; this guards against any
@@ -851,7 +865,7 @@ impl eframe::App for App {
 
         let lyrics = self.update_lyrics(&state);
 
-        egui::CentralPanel::no_frame().show(ui, |ui| self.draw_layout(ui, &state, lyrics.clone()));
+        egui::CentralPanel::no_frame().show(ui, |ui| self.draw_layout(ui, &state, &lyrics));
         // Clicking the overlay closes it.
         let theme = self.panel_theme();
         if ui::shortcuts::draw(&ctx, self.show_shortcuts, &theme) {
@@ -859,7 +873,7 @@ impl eframe::App for App {
         }
 
         if self.show_debug {
-            self.debug_window(&ctx, &state, &lyrics);
+            self.debug_window(&ctx, &state, &lyrics.state);
         }
 
         self.show_export_panel(&ctx, &theme, state.elapsed());

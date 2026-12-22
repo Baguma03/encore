@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId, Galley, Painter, Pos2, Rect, Vec2};
 
-use encore::lyrics::LyricsState;
+use encore::lyrics::{LyricsState, Singers};
 
 use crate::art::{ArtTextures, Thumb, ART_FADE};
 use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting, TextSizes};
@@ -106,6 +106,13 @@ impl ColourSource {
     }
 }
 
+/// The lyrics of a song and who sings which of their lines.
+#[derive(Clone, Debug)]
+pub struct SongLyrics {
+    pub state: LyricsState,
+    pub singers: Option<Arc<Singers>>,
+}
+
 /// Everything a layout needs to draw one frame. Animations read egui's input time, so a frame
 /// depends only on this and the `RawInput` it is drawn with.
 pub struct View<'a> {
@@ -117,6 +124,8 @@ pub struct View<'a> {
     pub lyrics_enabled: bool,
     /// Lyrics of the current song; `NotFound` when disabled or nothing is playing.
     pub lyrics: LyricsState,
+    /// Who sings which line of `lyrics`, when that is known.
+    pub singers: Option<&'a Singers>,
     /// Wall-clock time shown by the clock.
     pub now: chrono::DateTime<chrono::Local>,
     /// Off-screen rendering for exports: no clock, no hover effects and no interaction, and
@@ -569,6 +578,7 @@ mod tests {
                         show_clock: env("CAPTURE").is_none(),
                         lyrics_enabled: env("LYRICS").as_deref() != Some("off"),
                         lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
+                        singers: None,
                         now,
                         capture: env("CAPTURE").is_some(),
                         motion: false,

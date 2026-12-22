@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use encore::lyrics::LyricsState;
+use encore::lyrics::{LyricsState, Singers};
 use log::{info, warn};
 
 use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting};
@@ -74,6 +74,8 @@ pub struct ExportRequest {
     /// Song queued after `song`, for the Up next card.
     pub next: Option<SongInfo>,
     pub lyrics: LyricsState,
+    /// Who sings which line of `lyrics`, for the Handwritten style's signature.
+    pub singers: Option<Arc<Singers>>,
     /// Clip range as song positions.
     pub start: Duration,
     pub end: Duration,
@@ -123,6 +125,7 @@ pub struct FrameInputs<'a> {
     pub elapsed: Duration,
     pub song: &'a SongInfo,
     pub lyrics: &'a LyricsState,
+    pub singers: Option<&'a Singers>,
 }
 
 struct Shared {
@@ -525,6 +528,7 @@ impl Worker {
                 elapsed,
                 song: &req.song,
                 lyrics: &req.lyrics,
+                singers: req.singers.as_deref(),
             };
             let pixels = match renderer.render_frame(time, dt, |ui| scene.draw(ui, &inputs)) {
                 Ok(p) => p,
@@ -778,6 +782,7 @@ mod tests {
                 elapsed,
                 song: &s,
                 lyrics: &lyrics,
+                singers: None,
             };
             let px = renderer
                 .render_frame(f64::from(i) / 30.0, 1.0 / 30.0, |ui| {
@@ -954,6 +959,7 @@ mod tests {
             song,
             next,
             lyrics,
+            singers: None,
             start: Duration::from_secs(start),
             end: Duration::from_secs(start + secs),
             formats: formats.clone(),
@@ -1131,6 +1137,7 @@ mod tests {
                 elapsed,
                 song: &req.song,
                 lyrics: &req.lyrics,
+                singers: req.singers.as_deref(),
             };
             let px = renderer
                 .render_frame(time, 1.0 / fps as f32, |ui| scene.draw(ui, &inputs))
@@ -1156,6 +1163,7 @@ mod tests {
             song: song("Artist", "Job", "missing.flac"),
             next: None,
             lyrics: LyricsState::NotFound,
+            singers: None,
             start: Duration::from_secs(10),
             end: Duration::from_millis(10_500),
             formats: vec![Aspect::Square, Aspect::Square],

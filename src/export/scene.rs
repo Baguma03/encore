@@ -107,6 +107,7 @@ impl Scene for LayoutScene {
             show_clock: false,
             lyrics_enabled: true,
             lyrics: frame.lyrics.clone(),
+            singers: frame.singers,
             now: chrono::Local::now(),
             capture: true,
             motion: self.motion,
@@ -129,7 +130,7 @@ mod tests {
     use std::time::Duration;
 
     use egui::{FontFamily, Pos2, RawInput, Rect, Shape, Vec2};
-    use encore::lyrics::{lrc::parse_lrc, LyricsState};
+    use encore::lyrics::{lrc::parse_lrc, LyricsState, Singers};
 
     use super::*;
     use crate::config::TextSizes;
@@ -149,15 +150,13 @@ mod tests {
         }
     }
 
-    /// The fonts of the text in a frame of a clip of `text`, by the text they set, with the Up
-    /// next card in place.
-    fn frame_fonts(text: TextLook) -> Vec<(String, egui::FontId)> {
-        let lyrics = LyricsState::Found(Arc::new(parse_lrc("[01:30.00]The active line\n")));
-        let current = song("x.flac", "Current");
-        let req = ExportRequest {
-            song: current.clone(),
+    fn request(text: TextLook) -> ExportRequest {
+        let lyrics = parse_lrc("[01:30.00]The active line\n");
+        ExportRequest {
+            song: song("x.flac", "Current"),
             next: Some(song("y.flac", "Next")),
-            lyrics: lyrics.clone(),
+            lyrics: LyricsState::Found(Arc::new(lyrics)),
+            singers: None,
             start: Duration::ZERO,
             end: Duration::from_secs(10),
             formats: vec![Aspect::Square],
@@ -173,15 +172,21 @@ mod tests {
             lyrics_writing: LyricsWriting::Ahead,
             text,
             quality: Quality::default(),
-        };
-        let mut scene = LayoutScene::new(Config::from_lookup(|_| None), &req);
+        }
+    }
+
+    /// The fonts of the text in a frame of the clip, by the text they set, with the Up next card
+    /// in place.
+    fn frame_fonts(req: &ExportRequest) -> Vec<(String, egui::FontId)> {
+        let mut scene = LayoutScene::new(Config::from_lookup(|_| None), req);
         let ctx = egui::Context::default();
         // What `prepare` does with the text; art stays out, which would need MPD.
         scene.text.install(&ctx);
         let frame = FrameInputs {
             elapsed: Duration::from_secs(95),
-            song: &current,
-            lyrics: &lyrics,
+            song: &req.song,
+            lyrics: &req.lyrics,
+            singers: req.singers.as_deref(),
         };
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
         let mut fonts = Vec::new();
@@ -221,9 +226,22 @@ mod tests {
     }
 
     #[test]
+    fn clips_are_signed_by_the_performers_of_the_request() {
+        let mut req = request(TextLook::default());
+        req.layout = Layout::from_id("handwritten").expect("handwritten");
+        font_of(&frame_fonts(&req), "— Current artist");
+        let LyricsState::Found(lyrics) = &req.lyrics else {
+            panic!("no lyrics");
+        };
+        let singers = Singers::from_pasted("[Verse: Ana]\nThe active line", lyrics);
+        req.singers = Some(Arc::new(singers.expect("performers")));
+        font_of(&frame_fonts(&req), "— Ana");
+    }
+
+    #[test]
     fn clips_take_the_text_look_of_the_request() {
-        let plain = frame_fonts(TextLook::default());
-        let sized = frame_fonts(TextLook {
+        let plain = frame_fonts(&request(TextLook::default()));
+        let sized = frame_fonts(&request(TextLook {
             font: DisplayFont::default(),
             sizes: TextSizes {
                 title: 0.5,
@@ -233,7 +251,7 @@ mod tests {
             },
             up_next_font: Some(DisplayFont::default()),
             up_next_size: 2.0,
-        });
+        }));
         let ratio = |text: &str| font_of(&sized, text).size / font_of(&plain, text).size;
         assert_eq!(ratio("Current"), 0.5);
         assert_eq!(ratio("Current artist"), 0.75);

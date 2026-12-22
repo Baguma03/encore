@@ -13,7 +13,7 @@ use encore::lyrics::{LyricLine, Lyrics, LyricsState};
 
 use super::fonts::TextLook;
 use super::panel_theme::PanelTheme;
-use super::{font_bold, font_light, with_alpha};
+use super::{font_bold, font_light, with_alpha, SongLyrics};
 use crate::art;
 use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting};
 use crate::export::{Aspect, ExportRequest, Quality};
@@ -299,7 +299,7 @@ fn align_of(live: &HashMap<Layout, LyricsAlign>, layout: Layout) -> LyricsAlign 
 pub struct ExportPanel {
     song: SongInfo,
     next: Option<SongInfo>,
-    lyrics: LyricsState,
+    lyrics: SongLyrics,
     selection: Option<Selection>,
     start: Duration,
     end: Duration,
@@ -334,7 +334,7 @@ impl ExportPanel {
     pub fn new(
         song: SongInfo,
         next: Option<SongInfo>,
-        lyrics: LyricsState,
+        lyrics: SongLyrics,
         elapsed: Duration,
         marks: Marks,
         audio_found: bool,
@@ -346,7 +346,10 @@ impl ExportPanel {
             artist_bg_live: live.artist_bg,
             song,
             next,
-            lyrics: LyricsState::Loading,
+            lyrics: SongLyrics {
+                state: LyricsState::Loading,
+                singers: None,
+            },
             selection: None,
             start: Duration::ZERO,
             end: Duration::ZERO,
@@ -394,16 +397,17 @@ impl ExportPanel {
         &self.song
     }
 
-    /// Takes lyrics that finished loading after the panel opened.
-    pub fn refresh_lyrics(&mut self, lyrics: &LyricsState, elapsed: Duration) {
-        if matches!(self.lyrics, LyricsState::Loading) && !matches!(lyrics, LyricsState::Loading) {
+    /// Takes lyrics that finished loading after the panel opened, with their performers.
+    pub fn refresh_lyrics(&mut self, lyrics: &SongLyrics, elapsed: Duration) {
+        let loading = |lyrics: &SongLyrics| matches!(lyrics.state, LyricsState::Loading);
+        if loading(&self.lyrics) && !loading(lyrics) {
             self.set_lyrics(lyrics.clone(), elapsed);
         }
     }
 
-    fn set_lyrics(&mut self, lyrics: LyricsState, elapsed: Duration) {
+    fn set_lyrics(&mut self, lyrics: SongLyrics, elapsed: Duration) {
         self.lyrics = lyrics;
-        if let LyricsState::Found(l) = &self.lyrics {
+        if let LyricsState::Found(l) = &self.lyrics.state {
             if let Some(i) = l.current_line(elapsed) {
                 self.pick(i, false);
                 self.scroll_to = Some(i);
@@ -412,7 +416,7 @@ impl ExportPanel {
     }
 
     fn synced(&self) -> Option<&[LyricLine]> {
-        match &self.lyrics {
+        match &self.lyrics.state {
             LyricsState::Found(l) => match l.as_ref() {
                 Lyrics::Synced(lines) if !lines.is_empty() => Some(lines),
                 _ => None,
@@ -442,7 +446,8 @@ impl ExportPanel {
         ExportRequest {
             song: self.song.clone(),
             next: self.next.clone(),
-            lyrics: self.lyrics.clone(),
+            lyrics: self.lyrics.state.clone(),
+            singers: self.lyrics.singers.clone(),
             start: self.start,
             end: self.end,
             formats: self.layout.formats(formats),
@@ -788,7 +793,7 @@ impl ExportPanel {
         let t = self.theme;
         let box_height = LIST_HEIGHT + 8.0;
         let Some(lines) = self.synced() else {
-            let text = match &self.lyrics {
+            let text = match &self.lyrics.state {
                 LyricsState::Loading => "Searching lyrics…",
                 LyricsState::Found(_) => {
                     "These lyrics aren't time-synced.\nDrag the handles below, or mark a range \
@@ -1533,6 +1538,77 @@ mod tests {
     }
 
     #[test]
+    fn late_lyrics_bring_their_performers_into_the_request() {
+        use encore::lyrics::{lrc::parse_lrc, Singers};
+        use std::sync::Arc;
+
+        let lyrics = |last: &str| {
+            let text = format!("[00:10.00]Lanterns over water\n[00:20.00]{last}\n");
+            let pasted = format!("[Verse: Ana]\nLanterns over water\n[Chorus: Bo]\n{last}\n");
+            let lyrics = parse_lrc(&text);
+            let singers = Singers::from_pasted(&pasted, &lyrics).expect("performers");
+            SongLyrics {
+                state: LyricsState::Found(Arc::new(lyrics)),
+                singers: Some(Arc::new(singers)),
+            }
+        };
+        let loading = SongLyrics {
+            state: LyricsState::Loading,
+            singers: None,
+        };
+        let panel = |lyrics: SongLyrics, marks: Marks| {
+            let song = SongInfo {
+                id: 1,
+                file: "x.flac".into(),
+                title: "Title".into(),
+                artist: "Artist".into(),
+                album: String::new(),
+                duration: Some(ms(60_000)),
+                origin: crate::player::Origin::Mpd,
+            };
+            let live = LiveLook {
+                layout: Layout::from_id("handwritten").expect("handwritten"),
+                motion: true,
+                artist_bg: HashMap::new(),
+                tint: true,
+                skip_buttons: true,
+                lyrics_align: HashMap::new(),
+                lyrics_flow: LyricsFlow::Stacked,
+                lyrics_writing: LyricsWriting::Ahead,
+                text: TextLook::default(),
+            };
+            ExportPanel::new(song, None, lyrics, ms(12_000), marks, false, live)
+        };
+        let asked = |panel: &ExportPanel| {
+            let request = panel.request(&[Aspect::Square], Quality::default());
+            let LyricsState::Found(lyrics) = request.lyrics else {
+                assert!(request.singers.is_none());
+                return None;
+            };
+            let singers = request.singers.expect("performers");
+            assert!(singers.fits(&lyrics));
+            Some(singers)
+        };
+        let marked = Marks {
+            start: Some(ms(5_000)),
+            end: Some(ms(15_000)),
+        };
+        let (first, second) = (lyrics("Harbour bells"), lyrics("Paper boats"));
+        for marks in [Marks::default(), marked] {
+            assert_eq!(asked(&panel(first.clone(), marks)), first.singers);
+
+            let mut late = panel(loading.clone(), marks);
+            late.refresh_lyrics(&loading, ms(12_000));
+            assert_eq!(asked(&late), None);
+            late.refresh_lyrics(&first, ms(12_000));
+            assert_eq!(asked(&late), first.singers);
+            // Lyrics that are there stay, and so do their performers.
+            late.refresh_lyrics(&second, ms(12_000));
+            assert_eq!(asked(&late), first.singers);
+        }
+    }
+
+    #[test]
     fn verdicts() {
         let s = |n| Duration::from_secs(n);
         assert_eq!(Verdict::of(s(10), s(40), 1), Verdict::Ready);
@@ -1616,7 +1692,10 @@ mod snapshot {
         let mut panel = ExportPanel::new(
             song.clone(),
             None,
-            lyrics.clone(),
+            SongLyrics {
+                state: lyrics.clone(),
+                singers: None,
+            },
             Duration::from_secs(30),
             Marks::default(),
             false,
@@ -1704,6 +1783,7 @@ mod snapshot {
                         show_clock: true,
                         lyrics_enabled: true,
                         lyrics: lyrics.clone(),
+                        singers: None,
                         now: chrono::Local::now(),
                         capture: false,
                         motion: false,

@@ -5,7 +5,8 @@
 //! below it, and the three move up a line at a time. Alternatively each line is written as it is
 //! sung, and a full page clears for the next. What shows depends only on the playback position,
 //! so a pause stops the pen, a seek lands on the lines as written by then, and exported clips
-//! match the display. In wide windows everything keeps to the left half.
+//! match the display. The page is signed by whoever sings the line, or by the song's artist when
+//! that is not known. In wide windows everything keeps to the left half.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -19,7 +20,7 @@ use egui::{
     Color32, ColorImage, FontFamily, FontId, Id, Painter, Pos2, Rect, Sense, TextureHandle,
     TextureOptions, Vec2,
 };
-use encore::lyrics::{Lyrics, LyricsState};
+use encore::lyrics::{singers, Lyrics, LyricsState, Singers};
 
 use super::backdrop::grain;
 use super::classic;
@@ -62,10 +63,12 @@ const PAPER_SATURATION: f32 = 0.4;
 /// Title and artist sizes beside the cover, relative to the window's shorter side.
 const TITLE_SIZE: f32 = 0.036;
 const ARTIST_SIZE: f32 = 0.029;
-/// The artist's name signed under the lyrics, relative to the window's shorter side, and the
-/// largest it gets.
+/// The name signed under the lyrics, relative to the window's shorter side, and the largest it
+/// gets.
 const SIGNATURE_SIZE: f32 = 0.05;
 const MAX_SIGNATURE: f32 = 0.08;
+/// Longest time in seconds for one name to fade into the next.
+const SIGNATURE_FADE: f64 = 0.35;
 /// The date and time, relative to the window's shorter side.
 const CLOCK_SIZE: f32 = 0.024;
 /// Smallest a long title, artist or signature shrinks, relative to its set size.
@@ -232,8 +235,8 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
     }
     if written < 1.0 {
         paint_lyrics(&painter, &sheet, unit, view, song, 1.0 - written);
-        if matches!(view.lyrics, LyricsState::Found(_)) {
-            paint_signature(&painter, &sheet, &song.artist, 1.0 - written);
+        if let LyricsState::Found(lyrics) = &view.lyrics {
+            sign(&painter, &sheet, view, lyrics, &song.artist, 1.0 - written);
         }
     }
     up_next.paint(
@@ -493,12 +496,71 @@ fn baseline(galley: &Galley) -> f32 {
     glyph.map_or(galley.size().y, |(r, g)| r.pos.y + g.pos.y)
 }
 
-/// The artist's name signed at the page's bottom right at opacity `alpha`.
-fn paint_signature(painter: &Painter, sheet: &Sheet, artist: &str, alpha: f32) {
-    if artist.trim().is_empty() {
+/// Who signs the page from when on, in seconds into the song. Neighbours have different names.
+struct Signatures(Vec<(f64, String)>);
+
+impl Signatures {
+    /// The performers of the lines, and `artist` before the first line and where a line has
+    /// none. Of lines that start together the last one counts.
+    fn new(singers: &Singers, lyrics: &Lyrics, artist: &str) -> Self {
+        let mut names = vec![(f64::NEG_INFINITY, artist)];
+        for (line, (time, _)) in singers::sung(lyrics).into_iter().enumerate() {
+            let Some(time) = time.map(|t| t.as_secs_f64()) else {
+                continue;
+            };
+            names.pop_if(|(from, _)| *from == time);
+            let name = singers.at(line).unwrap_or(artist);
+            if names.last().is_none_or(|(_, last)| *last != name) {
+                names.push((time, name));
+            }
+        }
+        Self(names.into_iter().map(|(t, n)| (t, n.to_owned())).collect())
+    }
+
+    /// The name at `now`, how far it has faded in, and the name that fades out meanwhile.
+    fn at(&self, now: f64) -> (&str, f32, Option<&str>) {
+        let next = self.0.partition_point(|(from, _)| *from <= now).max(1);
+        let (from, name) = &self.0[next - 1];
+        let Some((_, before)) = next.checked_sub(2).map(|i| &self.0[i]) else {
+            return (name, 1.0, None);
+        };
+        // A name that is soon followed by another is there in full by then.
+        let room = self.0.get(next).map_or(f64::INFINITY, |(t, _)| t - from);
+        let shown = ramp(now, *from, SIGNATURE_FADE.min(room));
+        (name, shown, (shown < 1.0).then_some(before))
+    }
+}
+
+/// Signs the page at opacity `alpha`: with the performer of the line being sung when the
+/// performers of these lyrics are known, else with the artist.
+fn sign(painter: &Painter, sheet: &Sheet, view: &View, lyrics: &Lyrics, artist: &str, alpha: f32) {
+    let signatures = view.singers.map(|singers| {
+        let mut hasher = DefaultHasher::new();
+        (artist, format!("{singers:?}")).hash(&mut hasher);
+        hash_lyrics(lyrics, &mut hasher);
+        kept(painter, "handwritten-signatures", hasher.finish(), || {
+            let fits = singers.fits(lyrics);
+            fits.then(|| Signatures::new(singers, lyrics, artist))
+        })
+    });
+    let Some(signatures) = signatures.as_deref().and_then(Option::as_ref) else {
+        paint_signature(painter, sheet, artist, alpha);
+        return;
+    };
+    let (name, shown, before) = signatures.at(view.player.elapsed().as_secs_f64());
+    if let Some(before) = before {
+        paint_signature(painter, sheet, before, alpha * (1.0 - shown));
+        keep_writing(painter, view);
+    }
+    paint_signature(painter, sheet, name, alpha * shown);
+}
+
+/// A name signed at the page's bottom right at opacity `alpha`.
+fn paint_signature(painter: &Painter, sheet: &Sheet, name: &str, alpha: f32) {
+    if name.trim().is_empty() {
         return;
     }
-    let text = format!("— {artist}");
+    let text = format!("— {name}");
     let width = sheet.page.width();
     let sizes = [sheet.signature_size, sheet.signature_size * MIN_HEADING];
     let name = Heading::new(painter, &text, handwriting, sizes, width, INK);
@@ -1894,13 +1956,15 @@ fn layout_key(
     [area.x, area.y, largest, fallback.x, fallback.y]
         .map(f32::to_bits)
         .hash(&mut hasher);
-    match lyrics {
-        Lyrics::Synced(lines) => lines
-            .iter()
-            .for_each(|l| (l.time, &l.text).hash(&mut hasher)),
-        Lyrics::Plain(lines) => lines.hash(&mut hasher),
-    }
+    hash_lyrics(lyrics, &mut hasher);
     hasher.finish()
+}
+
+fn hash_lyrics(lyrics: &Lyrics, hasher: &mut DefaultHasher) {
+    match lyrics {
+        Lyrics::Synced(lines) => lines.iter().for_each(|l| (l.time, &l.text).hash(hasher)),
+        Lyrics::Plain(lines) => lines.hash(hasher),
+    }
 }
 
 /// What `make` returned for `key`, kept under `name` until the key changes.
@@ -2554,6 +2618,213 @@ mod tests {
         }
     }
 
+    /// Performers of `lyrics`, given for each sung line; "" is the song's artist.
+    fn performed(lyrics: &Lyrics, names: &[&str]) -> Singers {
+        let sung = singers::sung(lyrics);
+        assert_eq!(sung.len(), names.len());
+        let pasted: String = sung
+            .iter()
+            .zip(names)
+            .map(|((_, text), name)| format!("[Verse: {name}]\n{text}\n"))
+            .collect();
+        Singers::from_pasted(&pasted, lyrics).expect("performers")
+    }
+
+    /// Lines ten seconds apart from 0:10 on, with a gap before the last one.
+    const SUNG: &str = "[00:10.00]Lanterns over water\n[00:20.00]Harbour bells are ringing\n\
+        [00:30.00]Paper boats go sailing\n[00:40.00]Nobody remembers\n[00:50.00]\n\
+        [01:00.00]Morning finds the island\n";
+    const TURNS: [&str; 5] = ["Ana", "Ana", "Bo", "", "Bo"];
+
+    /// A signature as painted: name, opacity, font size and where its line of text shows.
+    type Signed = (String, f32, f32, Rect);
+
+    /// The signatures on the page of a song by "Artist" at `now` seconds.
+    fn signed(now: f64, lyrics: &Lyrics, singers: Option<&Singers>, capture: bool) -> Vec<Signed> {
+        let found = |shape: egui::epaint::ClippedShape| match shape.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("— ") => {
+                let size = text.galley.job.sections[0].format.font_id.size;
+                let shows = Rect::from_min_size(text.pos, text.galley.size());
+                let shows = shows.intersect(shape.clip_rect);
+                let name = text.galley.text().trim_start_matches("— ").to_owned();
+                Some((name, text.opacity_factor / QUIET_ALPHA, size, shows))
+            }
+            _ => None,
+        };
+        let shapes = painted(now, lyrics, singers, capture);
+        shapes.into_iter().filter_map(found).collect()
+    }
+
+    /// Everything on that page.
+    fn painted(
+        now: f64,
+        lyrics: &Lyrics,
+        singers: Option<&Singers>,
+        capture: bool,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        use crate::player::{PlayerState, SongInfo};
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let song = SongInfo {
+            id: 1,
+            file: "a.flac".into(),
+            title: "Title".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: None,
+            origin: crate::player::Origin::Mpd,
+        };
+        let at = std::time::Duration::from_secs_f64(now);
+        let player = PlayerState::snapshot(song, at, PlayState::Paused);
+        let view = View {
+            lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
+            singers,
+            capture,
+            now: Default::default(),
+            ..test_view(&player)
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1840.0, 1000.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| draw(ui, &view));
+        });
+        output.textures_delta.clear();
+        output.shapes
+    }
+
+    /// The names and opacities of the signatures, those that cannot be seen left out.
+    fn names(signed: &[Signed]) -> Vec<(&str, f32)> {
+        let seen = signed.iter().filter(|(_, alpha, ..)| *alpha > 0.0);
+        seen.map(|(name, alpha, ..)| (name.as_str(), *alpha))
+            .collect()
+    }
+
+    #[test]
+    fn the_performer_of_the_line_signs_the_page() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &TURNS);
+        for capture in [false, true] {
+            // Back and forth: only the position counts.
+            for (now, name) in [
+                (0.0, "Artist"),
+                (9.9, "Artist"),
+                (15.0, "Ana"),
+                (25.0, "Ana"),
+                (35.0, "Bo"),
+                (45.0, "Artist"),
+                (55.0, "Artist"),
+                (65.0, "Bo"),
+                (15.0, "Ana"),
+                (5.0, "Artist"),
+            ] {
+                let signed = signed(now, &lyrics, Some(&singers), capture);
+                assert_eq!(names(&signed), [(name, 1.0)], "at {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_fade_into_each_other_where_they_change() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &TURNS);
+        let at = |now| signed(now, &lyrics, Some(&singers), false);
+        assert_eq!(names(&at(29.999)), [("Ana", 1.0)]);
+        assert_eq!(names(&at(30.0)), [("Ana", 1.0)]);
+        let halfway = at(30.0 + SIGNATURE_FADE / 2.0);
+        let halfway = names(&halfway);
+        assert_eq!(
+            halfway.iter().map(|n| n.0).collect::<Vec<_>>(),
+            ["Ana", "Bo"]
+        );
+        assert!(
+            halfway.iter().all(|n| (n.1 - 0.5).abs() < 1e-3),
+            "{halfway:?}"
+        );
+        assert_eq!(names(&at(30.0 + SIGNATURE_FADE)), [("Bo", 1.0)]);
+        // The next line has the same performer.
+        for now in [20.0, 20.0 + SIGNATURE_FADE / 2.0] {
+            assert_eq!(names(&at(now)), [("Ana", 1.0)], "at {now}");
+        }
+    }
+
+    #[test]
+    fn a_performer_named_like_the_artist_does_not_fade() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &["Artist", "", "Artist", "Bo", "Bo"]);
+        let signatures = Signatures::new(&singers, &lyrics, "Artist");
+        assert_eq!(
+            signatures.0,
+            [
+                (f64::NEG_INFINITY, "Artist".to_owned()),
+                (40.0, "Bo".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn names_that_change_fast_are_each_shown_in_full() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(
+            "[00:10.00]Lanterns over water\n[00:10.10]Harbour bells are ringing\n\
+             [00:20.00]Paper boats go sailing\n[00:20.00]Nobody remembers\n",
+        );
+        let singers = performed(&lyrics, &["Ana", "Bo", "Ana", "Cy"]);
+        let signatures = Signatures::new(&singers, &lyrics, "Artist");
+        let before = signatures.at(10.0999);
+        assert!(before.0 == "Ana" && before.1 > 0.99, "{before:?}");
+        assert_eq!(signatures.at(10.1), ("Bo", 0.0, Some("Ana")));
+        // Of lines that start together the last one signs.
+        assert_eq!(signatures.at(20.0), ("Cy", 0.0, Some("Bo")));
+        assert_eq!(signatures.at(21.0), ("Cy", 1.0, None));
+    }
+
+    #[test]
+    fn the_artist_signs_without_performers_of_these_lyrics() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &TURNS);
+        let other = encore::lyrics::lrc::parse_lrc(&SUNG.replace("island", "mainland"));
+        let texts = singers::sung(&lyrics)
+            .iter()
+            .map(|l| l.1.to_owned())
+            .collect();
+        let plain = Lyrics::Plain(texts);
+        for lyrics in [&other, &plain] {
+            let without = painted(15.0, lyrics, None, false);
+            assert!(painted(15.0, lyrics, Some(&singers), false) == without);
+            assert_eq!(
+                names(&signed(15.0, lyrics, Some(&singers), false)),
+                [("Artist", 1.0)]
+            );
+        }
+        assert_eq!(
+            names(&signed(15.0, &lyrics, None, false)),
+            [("Artist", 1.0)]
+        );
+    }
+
+    #[test]
+    fn a_long_name_shrinks_and_keeps_to_the_left_half() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let at = |name: &str| {
+            let singers = performed(&lyrics, &[name; 5]);
+            signed(15.0, &lyrics, Some(&singers), false).remove(0)
+        };
+        let page = 1840.0 * 0.065..1840.0 * LEFT_HALF + 0.5;
+        let (_, _, size, short) = at("Ana");
+        assert_eq!(size, 1000.0 * SIGNATURE_SIZE);
+        let long = at("Ana Wilhelmina Montgomery & The Swimmers");
+        let longest = at(&"WMWM ".repeat(16));
+        assert!(long.2 < size && long.2 > size * MIN_HEADING, "{}", long.2);
+        assert_eq!(longest.2, size * MIN_HEADING);
+        for shows in [short, long.3, longest.3] {
+            assert!(
+                shows.left() >= page.start - 1.0 && shows.right() <= page.end,
+                "{shows}"
+            );
+        }
+    }
+
     fn test_view(player: &crate::player::PlayerState) -> View<'_> {
         View {
             player,
@@ -2562,6 +2833,7 @@ mod tests {
             show_clock: true,
             lyrics_enabled: true,
             lyrics: LyricsState::Loading,
+            singers: None,
             now: chrono::Local::now(),
             capture: false,
             motion: true,
@@ -2652,6 +2924,8 @@ mod tests {
     /// `ENCORE_HANDWRITTEN_INTERVAL` seconds apart from 0:10 on, 5 by default.
     /// `ENCORE_HANDWRITTEN_FONT` is a font list entry, `ENCORE_HANDWRITTEN_TITLE` a title, `_ARTIST` an artist and
     /// `ENCORE_HANDWRITTEN_WRITING` is `ahead`, `highlight` or `live`.
+    /// `ENCORE_HANDWRITTEN_SINGERS` lists performers separated by `|`, who take turns every two
+    /// sung lines and sign the page in place of the artist; an empty name is the artist's turn.
     #[test]
     #[ignore = "needs a GPU"]
     fn handwritten_snapshot() {
@@ -2712,6 +2986,17 @@ mod tests {
                 LyricsState::Found(Arc::new(Lyrics::Synced(lines)))
             }
         };
+        let singers = match (&lyrics, env("SINGERS")) {
+            (LyricsState::Found(lyrics), Some(names)) if lyrics.is_synced() => {
+                let names: Vec<_> = names.split('|').collect();
+                let turns: Vec<_> = (0..)
+                    .flat_map(|i| [names[i % names.len()]; 2])
+                    .take(singers::sung(lyrics).len())
+                    .collect();
+                Some(performed(lyrics, &turns))
+            }
+            _ => None,
+        };
         let at: Vec<f64> = env("AT")
             .unwrap_or_else(|| "17".into())
             .split(',')
@@ -2760,6 +3045,7 @@ mod tests {
                                 ..Default::default()
                             },
                             lyrics: lyrics.clone(),
+                            singers: singers.as_ref(),
                             now,
                             motion: case != "still",
                             tint: case != "untinted",

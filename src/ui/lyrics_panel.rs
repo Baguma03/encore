@@ -3503,6 +3503,7 @@ mod snapshot {
                         lyrics: panel
                             .preview()
                             .map_or_else(|| provider.get(&key), LyricsState::Found),
+                        singers: None,
                         now: chrono::Local::now(),
                         capture: false,
                         motion: false,
