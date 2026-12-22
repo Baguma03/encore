@@ -4,6 +4,7 @@ pub mod align;
 pub mod lrc;
 pub mod manual;
 pub mod search;
+pub mod singers;
 pub mod sources;
 pub mod sync_edit;
 pub mod timing;
@@ -17,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use manual::read_lyrics_file;
+pub use singers::{PasteError, Singers};
 pub use timing::Adjustments;
 
 use timing::{stretch_factor, Timing};
@@ -170,6 +172,27 @@ pub struct LyricsInfo {
     /// Stretching has an effect: the lyrics are synced, carry a `[length:]` tag and the
     /// song's duration is known.
     pub can_stretch: bool,
+    /// Who sings which line; None when no performers are saved for these lyrics.
+    pub singers: Option<Arc<Singers>>,
+}
+
+/// Why the performers of a song were not saved.
+#[derive(Debug)]
+pub enum SaveError {
+    Paste(PasteError),
+    Io(io::Error),
+    /// The song's lyrics are not loaded, or there are none.
+    NoLyrics,
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaveError::Paste(e) => e.fmt(f),
+            SaveError::Io(e) => e.fmt(f),
+            SaveError::NoLyrics => f.write_str("The song has no lyrics yet"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -179,7 +202,8 @@ pub struct LyricsConfig {
     pub music_dir: Option<PathBuf>,
     /// Folder of `<artist> - <title>.lrc` files.
     pub local_dir: PathBuf,
-    /// Folder of lyrics saved in the lyrics manager and per-song timing adjustments.
+    /// Folder of lyrics saved in the lyrics manager, per-song timing adjustments and
+    /// performers.
     pub manual_dir: PathBuf,
     /// Cache of downloaded lyrics and not-found markers.
     pub cache_dir: Option<PathBuf>,
@@ -225,6 +249,8 @@ struct Raw {
     lyrics: Arc<Lyrics>,
     origin: Origin,
     text: Arc<str>,
+    /// The saved performers of the song, which may have been made for other lyrics.
+    singers: Option<Arc<Singers>>,
 }
 
 impl Raw {
@@ -245,6 +271,7 @@ impl Raw {
             adjustments: adj,
             length,
             can_stretch: synced && stretch_factor(length, key.duration).is_some(),
+            singers: self.singers.clone().filter(|s| s.fits(&self.lyrics)),
         };
         (LyricsState::Found(lyrics), Arc::new(info))
     }
@@ -274,6 +301,15 @@ impl Slot {
             retry_on_request: false,
             failures,
             generation,
+        }
+    }
+
+    /// Replaces the saved performers of found lyrics. `singers` is what the file holds, for
+    /// whichever lyrics it was made.
+    fn set_singers(&mut self, key: &SongKey, singers: Option<Arc<Singers>>) {
+        if let (Some(raw), Some(info)) = (&mut self.raw, &mut self.info) {
+            raw.singers = singers;
+            *info = raw.present(key, info.adjustments).1;
         }
     }
 }
@@ -319,12 +355,20 @@ impl Queue {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// Held from reading or changing a performers file until the slot shows its contents, so
+    /// that a lookup never brings back performers that were replaced or deleted meanwhile.
+    /// Taken before `queue`, never while holding it.
+    singers_files: Mutex<()>,
     config: LyricsConfig,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_singers_files(&self) -> MutexGuard<'_, ()> {
+        self.singers_files.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -344,6 +388,7 @@ impl LyricsProvider {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
+            singers_files: Mutex::new(()),
             config,
         });
         let on_ready: Arc<dyn Fn() + Send + Sync> = Arc::from(on_ready);
@@ -409,10 +454,12 @@ impl LyricsProvider {
         let dir = self.manual_dir();
         let lyrics = manual::write_override(dir, key, text)?;
         let adj = manual::read_adjustments(dir, key);
+        let _files = self.shared.lock_singers_files();
         let raw = Raw {
             lyrics: Arc::new(lyrics),
             origin: Origin::Manual,
             text: Arc::from(text),
+            singers: singers::read(dir, key).map(Arc::new),
         };
         let mut q = self.shared.lock();
         q.unqueue(key);
@@ -453,6 +500,43 @@ impl LyricsProvider {
             }
         }
         Ok(())
+    }
+
+    /// Reads who sings which line from the headings of `pasted`, the song's lyrics with
+    /// headings such as `[Verse 1: Name]`, saves it and shows it at once. Only line numbers
+    /// and names are saved, and they are shown only with the lyrics they were made for.
+    pub fn save_singers(&self, key: &SongKey, pasted: &str) -> Result<Arc<Singers>, SaveError> {
+        let lyrics = self
+            .shared
+            .lock()
+            .slots
+            .get(key)
+            .and_then(|slot| slot.raw.as_ref())
+            .map(|raw| Arc::clone(&raw.lyrics))
+            .ok_or(SaveError::NoLyrics)?;
+        let singers = Singers::from_pasted(pasted, &lyrics).map_err(SaveError::Paste)?;
+        let singers = Arc::new(singers);
+
+        let _files = self.shared.lock_singers_files();
+        singers::write(self.manual_dir(), key, &singers).map_err(SaveError::Io)?;
+        self.show_singers(key, Some(Arc::clone(&singers)));
+        Ok(singers)
+    }
+
+    /// Removes the song's saved performers.
+    pub fn delete_singers(&self, key: &SongKey) -> io::Result<()> {
+        let _files = self.shared.lock_singers_files();
+        singers::delete(self.manual_dir(), key)?;
+        self.show_singers(key, None);
+        Ok(())
+    }
+
+    /// Passes the contents of the song's performers file on to its slot. Lyrics that are still
+    /// looked up read the file when they are found.
+    fn show_singers(&self, key: &SongKey, singers: Option<Arc<Singers>>) {
+        if let Some(slot) = self.shared.lock().slots.get_mut(key) {
+            slot.set_singers(key, singers);
+        }
     }
 
     fn manual_dir(&self) -> &Path {
@@ -547,9 +631,15 @@ fn worker_loop(shared: &Shared, agent: Option<&ureq::Agent>, on_ready: &(dyn Fn(
         };
 
         let result = sources::lookup(config, &key, agent);
-        let adj = match &result {
-            sources::Lookup::Found(_) => manual::read_adjustments(&config.manual_dir, &key),
-            _ => Adjustments::default(),
+        let is_found = matches!(result, sources::Lookup::Found(_));
+        let files = is_found.then(|| shared.lock_singers_files());
+        let (adj, singers) = if is_found {
+            (
+                manual::read_adjustments(&config.manual_dir, &key),
+                singers::read(&config.manual_dir, &key).map(Arc::new),
+            )
+        } else {
+            (Adjustments::default(), None)
         };
 
         let mut q = shared.lock();
@@ -563,6 +653,7 @@ fn worker_loop(shared: &Shared, agent: Option<&ureq::Agent>, on_ready: &(dyn Fn(
                     lyrics: Arc::new(found.lyrics),
                     origin: found.origin,
                     text: Arc::from(found.text),
+                    singers,
                 };
                 let (state, info) = raw.present(&key, adj);
                 *slot = Slot::loading(generation, 0);
@@ -598,6 +689,7 @@ fn worker_loop(shared: &Shared, agent: Option<&ureq::Agent>, on_ready: &(dyn Fn(
             continue;
         }
         drop(q);
+        drop(files);
         on_ready();
     }
 }
@@ -749,6 +841,210 @@ mod tests {
             .unwrap();
         assert_eq!(first_time(&provider, &k), 1000);
         assert!(provider.save_override(&k, "  ").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const LRC: &str = "[00:01.00]Paper boats are drifting\n[00:02.00]Lanterns lean and glow\n\
+        [00:03.00]Carry me over water\n[00:04.00]Nobody rows anymore";
+    const OTHER_LRC: &str = "[00:01.00]Midnight trains keep rolling\n[00:02.00]Buttons made of tin";
+    const PASTED: &str = "[Verse: Ana]\nPaper boats are drifting\nLanterns lean and glow\n\
+        [Chorus: Bo]\nCarry me over water\nNobody rows anymore";
+
+    /// The performers a song is shown with.
+    fn shown(provider: &LyricsProvider, key: &SongKey) -> Option<Vec<String>> {
+        let singers = provider.info(key)?.singers.clone()?;
+        Some(singers.names().into_iter().map(str::to_owned).collect())
+    }
+
+    fn ana_and_bo() -> Option<Vec<String>> {
+        Some(vec!["Ana".into(), "Bo".into()])
+    }
+
+    /// Looks the song up again and waits for the result.
+    fn reload(provider: &LyricsProvider, rx: &std::sync::mpsc::Receiver<()>, key: &SongKey) {
+        provider.reload(key);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn performers_are_kept_with_their_lyrics() {
+        let dir = sources::tests::temp_dir("performers");
+        let local = dir.join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("Artist - Song.lrc"), LRC).unwrap();
+        let (provider, rx) = test_provider(&dir);
+        let k = key("Song");
+        assert!(matches!(
+            provider.save_singers(&k, PASTED),
+            Err(SaveError::NoLyrics)
+        ));
+        reload(&provider, &rx, &k);
+        assert_eq!(shown(&provider, &k), None);
+
+        // Saved performers show at once, and a refused text changes nothing.
+        let saved = provider.save_singers(&k, PASTED).unwrap();
+        assert_eq!(saved.at(2), Some("Bo"));
+        assert_eq!(shown(&provider, &k), ana_and_bo());
+        assert!(matches!(
+            provider.save_singers(&k, "no headings"),
+            Err(SaveError::Paste(PasteError::NoHeadings))
+        ));
+        assert_eq!(shown(&provider, &k), ana_and_bo());
+
+        // They survive timing adjustments, which stay when performers are saved.
+        let adj = Adjustments {
+            offset_ms: 500,
+            stretch: false,
+        };
+        provider.set_adjustments(&k, adj).unwrap();
+        assert_eq!(shown(&provider, &k), ana_and_bo());
+        provider.save_singers(&k, PASTED).unwrap();
+        assert_eq!(provider.adjustments(&k), adj);
+        assert_eq!(first_time(&provider, &k), 1500);
+
+        // Another provider reads them from the folder.
+        let (other, other_rx) = test_provider(&dir);
+        reload(&other, &other_rx, &k);
+        assert_eq!(shown(&other, &k), ana_and_bo());
+
+        // Other lyrics hide them, also after a new lookup; the same words bring them back.
+        provider.save_override(&k, OTHER_LRC).unwrap();
+        assert_eq!(shown(&provider, &k), None);
+        provider
+            .set_adjustments(&k, Adjustments::default())
+            .unwrap();
+        assert_eq!(shown(&provider, &k), None);
+        reload(&provider, &rx, &k);
+        assert_eq!(shown(&provider, &k), None);
+        provider
+            .save_override(&k, &LRC.replace("[00:0", "[00:1"))
+            .unwrap();
+        assert_eq!(shown(&provider, &k), ana_and_bo());
+        provider.save_override(&k, OTHER_LRC).unwrap();
+        provider.delete_override(&k).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(shown(&provider, &k), ana_and_bo());
+
+        provider.delete_singers(&k).unwrap();
+        assert_eq!(shown(&provider, &k), None);
+        assert!(matches!(provider.get(&k), LyricsState::Found(_)));
+        reload(&provider, &rx, &k);
+        assert_eq!(shown(&provider, &k), None);
+        provider.delete_singers(&k).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn performers_need_lyrics_with_times() {
+        let dir = sources::tests::temp_dir("performers-none");
+        let (provider, rx) = test_provider(&dir);
+        let k = key("Song");
+        reload(&provider, &rx, &k);
+        assert!(matches!(provider.get(&k), LyricsState::NotFound));
+        let error = provider.save_singers(&k, PASTED).unwrap_err();
+        assert_eq!(error.to_string(), "The song has no lyrics yet");
+
+        provider.save_override(&k, "Paper boats").unwrap();
+        let error = provider.save_singers(&k, PASTED).unwrap_err();
+        assert_eq!(error.to_string(), "These lyrics have no times");
+        assert_eq!(
+            singers::read(&dir.join("local/manual"), &k),
+            None,
+            "nothing is saved"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn performers_that_cannot_be_written_are_not_shown() {
+        let dir = sources::tests::temp_dir("performers-io");
+        let (provider, _rx) = test_provider(&dir);
+        let k = key("Song");
+        provider.save_override(&k, LRC).unwrap();
+        // A folder where the file belongs.
+        let file = dir.join("local/manual/artist - song.performers.json");
+        std::fs::create_dir_all(file.join("x")).unwrap();
+        assert!(matches!(
+            provider.save_singers(&k, PASTED),
+            Err(SaveError::Io(_))
+        ));
+        assert_eq!(shown(&provider, &k), None);
+        assert!(provider.delete_singers(&k).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_running_lookup_shows_performers_changed_meanwhile() {
+        let dir = sources::tests::temp_dir("performers-lookup");
+        let (provider, rx) = test_provider(&dir);
+        let k = key("Song");
+        provider.save_override(&k, LRC).unwrap();
+        provider.save_singers(&k, PASTED).unwrap();
+
+        // The lookup cannot finish while a performers file is being changed.
+        let files = provider.shared.lock_singers_files();
+        provider.reload(&k);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        singers::delete(&dir.join("local/manual"), &k).unwrap();
+        drop(files);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(provider.get(&k), LyricsState::Found(_)));
+        assert_eq!(shown(&provider, &k), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn performers_and_lyrics_changed_at_the_same_time_stay_together() {
+        let dir = sources::tests::temp_dir("performers-race");
+        let (provider, _rx) = test_provider(&dir);
+        let k = key("Song");
+        provider.save_override(&k, LRC).unwrap();
+        // Performers of the lyrics a song is shown with, never of others.
+        let check = || {
+            if let Some(info) = provider.info(&k) {
+                if let Some(singers) = &info.singers {
+                    assert!(singers.fits(&lrc::parse_lrc(&info.text)));
+                }
+            }
+        };
+        const ROUNDS: usize = 150;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..ROUNDS {
+                    let text = if i % 3 == 0 { OTHER_LRC } else { LRC };
+                    provider.save_override(&k, text).unwrap();
+                    check();
+                    provider.reload(&k);
+                    check();
+                }
+            });
+            scope.spawn(|| {
+                for i in 0..ROUNDS {
+                    match provider.save_singers(&k, PASTED) {
+                        Ok(_)
+                        | Err(SaveError::NoLyrics)
+                        | Err(SaveError::Paste(PasteError::OtherSong)) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                    check();
+                    if i % 2 == 0 {
+                        provider.delete_singers(&k).unwrap();
+                        check();
+                    }
+                }
+            });
+        });
+
+        // The song is shown with what the folder holds in the end.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(provider.get(&k), LyricsState::Loading) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let info = provider.info(&k).unwrap();
+        let saved = singers::read(&dir.join("local/manual"), &k)
+            .filter(|s| s.fits(&lrc::parse_lrc(&info.text)));
+        assert_eq!(info.singers.as_deref(), saved.as_ref());
         let _ = std::fs::remove_dir_all(dir);
     }
 

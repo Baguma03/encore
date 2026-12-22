@@ -15,10 +15,10 @@ pub fn lyrics_dir() -> PathBuf {
     data_subdir("lyrics")
 }
 
-/// `<data dir>/encore/lyrics/manual`: lyrics saved in the lyrics manager and per-song timing
-/// adjustments. `./lyrics/manual` when there is no data directory. The local lyrics lookup
-/// only considers `.lrc`/`.txt` files directly inside [`lyrics_dir`], so it never reads this
-/// folder.
+/// `<data dir>/encore/lyrics/manual`: lyrics saved in the lyrics manager, per-song timing
+/// adjustments and the performers of songs. `./lyrics/manual` when there is no data directory.
+/// The local lyrics lookup only considers `.lrc`/`.txt` files directly inside [`lyrics_dir`],
+/// so it never reads this folder.
 pub fn manual_lyrics_dir() -> PathBuf {
     lyrics_dir().join("manual")
 }

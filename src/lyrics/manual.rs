@@ -1,7 +1,8 @@
 //! Manually chosen lyrics and per-song timing adjustments, stored in the manual lyrics folder
 //! (`LyricsConfig::manual_dir`, by default [`crate::paths::manual_lyrics_dir`]): `<key>.lrc`
 //! (synced) or `<key>.txt` (plain) for the override and `<key>.json` for the adjustments,
-//! where `<key>` is [`cache_key`].
+//! where `<key>` is [`cache_key`]. The folder also holds the performers of
+//! [`super::singers`], in `<key>.performers.json`.
 
 use std::fs;
 use std::io;
@@ -12,11 +13,11 @@ use super::sources::cache_key;
 use super::timing::Adjustments;
 use super::{Lyrics, SongKey};
 
-fn path(dir: &Path, key: &SongKey, ext: &str) -> PathBuf {
+pub(super) fn path(dir: &Path, key: &SongKey, ext: &str) -> PathBuf {
     dir.join(format!("{}.{ext}", cache_key(key)))
 }
 
-fn remove_if_present(path: &Path) -> io::Result<()> {
+pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),

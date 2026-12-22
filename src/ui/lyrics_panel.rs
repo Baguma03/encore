@@ -3233,6 +3233,7 @@ mod tests {
             adjustments: Adjustments::default(),
             length: length.map(Duration::from_secs),
             can_stretch,
+            singers: None,
         };
         let d = Some(Duration::from_secs(200));
         assert_eq!(stretch_blocker(Some(&info(true, Some(200), true)), d), None);
