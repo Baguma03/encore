@@ -1,6 +1,6 @@
 //! The lyrics manager: searches LRCLIB and KuGou, imports lyrics files, edits and saves a
-//! song's manual lyrics, times them line by line, and adjusts the timing of the lyrics it
-//! shows.
+//! song's manual lyrics, times them line by line, adjusts the timing of the lyrics it shows,
+//! and takes the performers of a song's lines from pasted lyrics.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +21,8 @@ use encore::lyrics::search::{
 };
 use encore::lyrics::sync_edit::{insert_stamp, tap_time, Clock, SyncDoc, SyncSession};
 use encore::lyrics::{
-    read_lyrics_file, Adjustments, Lyrics, LyricsInfo, LyricsProvider, LyricsState, Origin, SongKey,
+    read_lyrics_file, Adjustments, Lyrics, LyricsInfo, LyricsProvider, LyricsState, Origin,
+    SaveError, Singers, SongKey,
 };
 use encore::portal::{FilePicker, PickResult};
 
@@ -111,6 +112,13 @@ const NO_TIME: &str = "--:--.--";
 const SAVED_TOAST: Duration = Duration::from_secs(4);
 const NOTICE_TOAST: Duration = Duration::from_secs(3);
 
+/// How long the clipboard has to answer a request for the performers, in seconds.
+const PASTE_WAIT: f64 = 2.0;
+const NO_CLIPBOARD_TEXT: &str = "There is no text on the clipboard";
+/// Height of the current lyrics' row with the performers, and of the one that confirms a
+/// removal.
+const CARD_ROW: f32 = 40.0;
+
 // ---------------------------------------------------------------------------------------------
 // State
 
@@ -159,7 +167,17 @@ pub struct Draft {
     /// The sync view's pass over the editor's text, while the view is open.
     sync: Option<SyncState>,
     confirm_delete: bool,
+    /// The request for the clipboard's text that is still open.
+    paste: Option<PasteRequest>,
     error: Option<String>,
+}
+
+/// A request for the clipboard's text, to read a song's performers from.
+struct PasteRequest {
+    /// The song it was made for.
+    key: SongKey,
+    /// egui's input time when it was made.
+    at: f64,
 }
 
 /// The sync view's state.
@@ -184,12 +202,13 @@ impl Draft {
             timing: false,
             sync: None,
             confirm_delete: false,
+            paste: None,
             error: None,
         }
     }
 
-    /// Switches to `song` when it is another song: clears the search, the import and the
-    /// editor and returns true. The view (search or timing) stays.
+    /// Switches to `song` when it is another song: clears the search, the import, the editor
+    /// and an open request for the clipboard and returns true. The view (search or timing) stays.
     pub fn follow(&mut self, song: &SongInfo) -> bool {
         let key = song.lyrics_key();
         if key == self.key {
@@ -358,6 +377,41 @@ impl Draft {
 
     pub fn is_syncing(&self) -> bool {
         self.sync.is_some()
+    }
+
+    /// Opens a request for the clipboard's text at the input time `now`. False while one is
+    /// open already, whose answer is still to come.
+    pub fn request_paste(&mut self, now: f64) -> bool {
+        if self.paste.is_some() {
+            return false;
+        }
+        self.paste = Some(PasteRequest {
+            key: self.key.clone(),
+            at: now,
+        });
+        true
+    }
+
+    /// Takes the answer to the open request out of a frame's `events`: the first pasted text,
+    /// with the song it was asked for. Every other paste stays in the events for the text
+    /// fields. A request without an answer ends after [`PASTE_WAIT`] with an error.
+    pub fn take_paste(&mut self, events: &mut Vec<Event>, now: f64) -> Option<(SongKey, String)> {
+        if now - self.paste.as_ref()?.at >= PASTE_WAIT {
+            self.paste = None;
+            self.error = Some(NO_CLIPBOARD_TEXT.into());
+            return None;
+        }
+        let index = events.iter().position(|e| matches!(e, Event::Paste(_)))?;
+        let Event::Paste(text) = events.remove(index) else {
+            return None;
+        };
+        self.paste.take().map(|request| (request.key, text))
+    }
+
+    /// Time left at `now` for the open request's answer.
+    pub fn paste_wait(&self, now: f64) -> Option<Duration> {
+        let left = self.paste.as_ref()?.at + PASTE_WAIT - now;
+        Some(Duration::from_secs_f64(left.max(0.0)))
     }
 }
 
@@ -619,6 +673,36 @@ fn preview_lines(lyrics: &Lyrics, n: usize) -> Vec<String> {
         .collect()
 }
 
+/// Who sings the shown lyrics, for synced lyrics only: the others have no times to show a
+/// performer at.
+fn performers_label(state: &LyricsState, singers: Option<&Singers>) -> Option<String> {
+    let LyricsState::Found(lyrics) = state else {
+        return None;
+    };
+    if !matches!(**lyrics, Lyrics::Synced(_)) {
+        return None;
+    }
+    Some(singers.map_or_else(
+        || "Signed by the song's artist".into(),
+        |s| format!("Performers: {}", s.names().join(", ")),
+    ))
+}
+
+/// "7 sections · Ana, Bo", the detail of the toast for saved performers.
+fn performers_summary(singers: &Singers) -> String {
+    let n = singers.sections();
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} section{s} · {}", singers.names().join(", "))
+}
+
+/// Why pasted performers were not saved, for the panel's error line.
+fn performers_error(e: &SaveError) -> String {
+    match e {
+        SaveError::Io(e) => format!("Couldn't save the performers: {e}"),
+        SaveError::Paste(_) | SaveError::NoLyrics => e.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Panel
 
@@ -710,6 +794,7 @@ impl LyricsPanel {
         self.theme = *theme;
         let mut out = Output::default();
         self.poll(ctx);
+        self.poll_paste(ctx, env, &mut out);
         let key = self.draft.key.clone();
         let shown = Shown {
             state: env.provider.get(&key),
@@ -736,7 +821,30 @@ impl LyricsPanel {
         theme.scope(ctx, || self.show_modal(ctx, &live, &shown, &mut out));
         self.note_seeks(&out.commands[sent..]);
         self.update_preview(&shown);
+        // A request that nothing answers ends without any input to draw a frame for.
+        if let Some(wait) = self.draft.paste_wait(ctx.input(|i| i.time)) {
+            ctx.request_repaint_after(wait);
+        }
         out
+    }
+
+    /// Saves the performers from the text the clipboard answered with. Runs before the views,
+    /// so that no text field sees that text.
+    fn poll_paste(&mut self, ctx: &egui::Context, env: &Env<'_>, out: &mut Output) {
+        let answer = ctx.input_mut(|i| self.draft.take_paste(&mut i.events, i.time));
+        let Some((key, text)) = answer else {
+            return;
+        };
+        match env.provider.save_singers(&key, &text) {
+            Ok(singers) => {
+                self.draft.error = None;
+                out.toasts.push(
+                    Toast::new("Performers saved", SAVED_TOAST)
+                        .detail(performers_summary(&singers)),
+                );
+            }
+            Err(e) => self.draft.error = Some(performers_error(&e)),
+        }
     }
 
     /// The playback position to show: the latest seek's target while it is on its way to the
@@ -1136,7 +1244,8 @@ impl LyricsPanel {
         }
     }
 
-    /// The lyrics the display shows, with copy, timing and delete buttons.
+    /// The lyrics the display shows, with copy, timing and delete buttons, and their
+    /// performers.
     fn current_card(&mut self, ui: &mut Ui, env: &Env<'_>, shown: &Shown, out: &mut Output) {
         let t = self.theme;
         let width = ui.available_width();
@@ -1179,8 +1288,14 @@ impl LyricsPanel {
                 .collect()
         };
         let lines_height: f32 = lines.iter().map(|g| g.size().y + 3.0).sum();
-        let confirm_row = if self.draft.confirm_delete { 40.0 } else { 0.0 };
-        let height = 2.0 * ENTRY_PAD + ICON_BUTTON + 8.0 + lines_height + confirm_row;
+        // The question about the saved lyrics takes the place of the performers, which have a
+        // "Remove" of their own.
+        let singers = shown.info.as_ref().and_then(|i| i.singers.as_deref());
+        let performers =
+            performers_label(&shown.state, singers).filter(|_| !self.draft.confirm_delete);
+        let has_row = self.draft.confirm_delete || performers.is_some();
+        let row_height = if has_row { CARD_ROW } else { 0.0 };
+        let height = 2.0 * ENTRY_PAD + ICON_BUTTON + 8.0 + lines_height + row_height;
 
         let selectable = text.is_some();
         let (rect, response) = hit(ui, Vec2::new(width, height), selectable);
@@ -1252,8 +1367,11 @@ impl LyricsPanel {
             painter.galley(Pos2::new(left, y), galley, t.body);
             y += h + 3.0;
         }
+        let row = Rect::from_min_size(Pos2::new(left, y + 6.0), Vec2::new(inner, 30.0));
+        if let Some(label) = performers {
+            self.performers_row(ui, row, &label, singers.is_some(), env, out);
+        }
         if self.draft.confirm_delete {
-            let row = Rect::from_min_size(Pos2::new(left, y + 6.0), Vec2::new(inner, 30.0));
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(row)
@@ -1279,6 +1397,56 @@ impl LyricsPanel {
                     .select(Entry::Current, "Current lyrics".into(), text);
             }
         }
+    }
+
+    /// Who sings the lyrics on the left; the chips that paste and remove performers on the
+    /// right.
+    fn performers_row(
+        &mut self,
+        ui: &mut Ui,
+        row: Rect,
+        label: &str,
+        saved: bool,
+        env: &Env<'_>,
+        out: &mut Output,
+    ) {
+        let t = self.theme;
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        child.spacing_mut().item_spacing.x = 8.0;
+        if saved && chip(&mut child, &t, "Remove", false, true).clicked() {
+            match env.provider.delete_singers(&self.draft.key) {
+                Ok(()) => {
+                    self.draft.paste = None;
+                    self.draft.error = None;
+                    out.toasts
+                        .push(Toast::new("Performers removed", NOTICE_TOAST));
+                }
+                Err(e) => self.draft.error = Some(format!("Couldn't remove the performers: {e}")),
+            }
+        }
+        let text = if saved {
+            "Paste again"
+        } else {
+            "Paste performers"
+        };
+        let paste = chip(&mut child, &t, text, false, true)
+            .on_hover_text("Copy the lyrics from the song's Genius page first");
+        if paste.clicked() && self.draft.request_paste(child.input(|i| i.time)) {
+            child
+                .ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        child.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+            let text = egui::RichText::new(label)
+                .font(font_light(14.0))
+                .color(t.body);
+            // Not selectable, so that a click on the text reaches the card.
+            ui.add(egui::Label::new(text).truncate().selectable(false));
+        });
     }
 
     /// Search results and the imported file, or what the search is doing.
@@ -3224,6 +3392,401 @@ mod tests {
         assert_eq!(events.len(), 3);
     }
 
+    const LRC: &str = "[00:01.00]Lanterns over water\n[00:02.00]Paper boats are leaving\n\
+        [00:03.00]Sing the harbour home\n[00:04.00]Every window burning\n";
+    const PASTED: &str = "[Verse 1: Ana]\nLanterns over water\nPaper boats are leaving\n\
+        [Chorus: Bo]\nSing the harbour home\nEvery window burning\n";
+
+    fn pastes(texts: &[&str]) -> Vec<Event> {
+        texts.iter().map(|t| Event::Paste((*t).into())).collect()
+    }
+
+    #[test]
+    fn only_a_requested_paste_is_taken() {
+        let mut d = Draft::new(song("A"));
+        // Not asked for: it stays.
+        let mut events = pastes(&["mine"]);
+        assert_eq!(d.take_paste(&mut events, 10.0), None);
+        assert_eq!(events, pastes(&["mine"]));
+        assert_eq!(d.paste_wait(10.0), None);
+
+        // Asked for: the first of two is taken and the other input stays.
+        assert!(d.request_paste(10.0));
+        assert_eq!(d.paste_wait(10.5), Some(Duration::from_millis(1500)));
+        let mut events = vec![Event::Text("x".into())];
+        assert_eq!(d.take_paste(&mut events, 10.5), None);
+        assert_eq!(events.len(), 1);
+        events.extend(pastes(&["first", "second"]));
+        let taken = d.take_paste(&mut events, 11.9);
+        assert_eq!(taken, Some((song("A").lyrics_key(), "first".into())));
+        assert_eq!(
+            events,
+            [Event::Text("x".into()), Event::Paste("second".into())]
+        );
+        assert!(d.error.is_none());
+
+        // The request is answered: the next one stays, and no error follows.
+        assert_eq!(d.take_paste(&mut events, 20.0), None);
+        assert_eq!(events.len(), 2);
+        assert!(d.error.is_none());
+    }
+
+    #[test]
+    fn a_request_ends_after_two_seconds() {
+        let mut d = Draft::new(song("A"));
+        assert!(d.request_paste(10.0));
+        // Asking again meanwhile neither asks twice nor extends the wait.
+        assert!(!d.request_paste(11.0));
+        assert_eq!(d.take_paste(&mut vec![], 11.99), None);
+        assert!(d.error.is_none());
+        let mut events = pastes(&["late"]);
+        assert_eq!(d.take_paste(&mut events, 12.0), None);
+        assert_eq!(events, pastes(&["late"]));
+        assert_eq!(
+            d.error.as_deref(),
+            Some("There is no text on the clipboard")
+        );
+        assert_eq!(d.paste_wait(12.0), None);
+        assert!(d.request_paste(12.0));
+    }
+
+    #[test]
+    fn a_song_change_forgets_the_request() {
+        let mut d = Draft::new(song("A"));
+        d.request_paste(10.0);
+        assert!(!d.follow(&song("A")));
+        assert!(d.paste_wait(10.0).is_some());
+        assert!(d.follow(&song("B")));
+        let mut events = pastes(&["for A"]);
+        assert_eq!(d.take_paste(&mut events, 10.1), None);
+        assert_eq!(events, pastes(&["for A"]));
+        assert_eq!(d.take_paste(&mut vec![], 13.0), None);
+        assert!(d.error.is_none());
+    }
+
+    #[test]
+    fn performer_texts() {
+        use encore::lyrics::PasteError;
+        let found = |text: &str| LyricsState::Found(Arc::new(parse_lrc(text)));
+        let singers = |pasted: &str| Singers::from_pasted(pasted, &parse_lrc(LRC)).unwrap();
+        let label = |s: Option<&Singers>| performers_label(&found(LRC), s);
+        assert_eq!(label(None).unwrap(), "Signed by the song's artist");
+        let one = singers(&format!("[Verse: Ana]\n{}", PASTED.replace('[', "(")));
+        assert_eq!(label(Some(&one)).unwrap(), "Performers: Ana");
+        assert_eq!(performers_summary(&one), "1 section · Ana");
+        let many = singers(
+            "[A: Ana]\nLanterns over water\n[B: Bo & Cy]\nPaper boats are leaving\n\
+             [C: Ana]\nSing the harbour home\n[D: Dee]\nEvery window burning",
+        );
+        assert_eq!(label(Some(&many)).unwrap(), "Performers: Ana, Bo & Cy, Dee");
+        assert_eq!(performers_summary(&many), "4 sections · Ana, Bo & Cy, Dee");
+
+        // Lyrics without times, and none at all, have no row.
+        for state in [
+            found("Lanterns over water"),
+            LyricsState::Loading,
+            LyricsState::NotFound,
+        ] {
+            assert_eq!(performers_label(&state, None), None);
+        }
+
+        for (error, text) in [
+            (
+                SaveError::Paste(PasteError::NotSynced),
+                "These lyrics have no times",
+            ),
+            (
+                SaveError::Paste(PasteError::TooLong),
+                "The pasted text is too long",
+            ),
+            (
+                SaveError::Paste(PasteError::NoHeadings),
+                "No headings like [Verse 1: Name] in the pasted text",
+            ),
+            (
+                SaveError::Paste(PasteError::NoNames),
+                "The headings name no performers",
+            ),
+            (
+                SaveError::Paste(PasteError::OtherSong),
+                "The pasted lyrics are not this song's",
+            ),
+            (SaveError::NoLyrics, "The song has no lyrics yet"),
+            (
+                SaveError::Io(std::io::Error::other("disk full")),
+                "Couldn't save the performers: disk full",
+            ),
+        ] {
+            assert_eq!(performers_error(&error), text);
+        }
+    }
+
+    /// The panel in an egui context without a window, drawn frame by frame at set times.
+    struct Bench {
+        ctx: egui::Context,
+        panel: LyricsPanel,
+        provider: LyricsProvider,
+        toasts: super::super::toasts::Toasts,
+        dir: std::path::PathBuf,
+    }
+
+    /// What a frame drew and asked for.
+    struct Drawn {
+        /// Every text with its place.
+        texts: Vec<(String, Rect)>,
+        asked: bool,
+        repaint: Duration,
+    }
+
+    impl Drawn {
+        fn find(&self, text: &str) -> Option<Rect> {
+            self.texts.iter().find(|(t, _)| t == text).map(|(_, r)| *r)
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Bench {
+        /// The panel for song "A"; songs "A" and "B" have the same synced lyrics.
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("encore-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = encore::lyrics::LyricsConfig {
+                music_dir: None,
+                local_dir: dir.join("local"),
+                manual_dir: dir.join("manual"),
+                cache_dir: None,
+                online: false,
+            };
+            let provider = LyricsProvider::new(config, Box::new(|| {}));
+            for title in ["A", "B"] {
+                let key = song(title).lyrics_key();
+                provider.save_override(&key, LRC).unwrap();
+            }
+            let ctx = egui::Context::default();
+            crate::ui::install_fonts(&ctx);
+            let mut bench = Self {
+                ctx,
+                panel: LyricsPanel::new(song("A"), false, Arc::new(|| {})),
+                provider,
+                toasts: Default::default(),
+                dir,
+            };
+            // The first frame only measures the panel.
+            bench.frame(0.0, vec![]);
+            bench
+        }
+
+        fn frame(&mut self, time: f64, events: Vec<Event>) -> Drawn {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_ui(input, |ui| {
+                let env = Env {
+                    provider: &self.provider,
+                    elapsed: None,
+                    dock_right: false,
+                    lyrics_visible: true,
+                    playing: false,
+                };
+                let ctx = ui.ctx().clone();
+                let out = self.panel.show(&ctx, &PanelTheme::PLAIN, &env);
+                for toast in out.toasts {
+                    self.toasts.push(toast);
+                }
+                self.toasts.show(&ctx, None);
+            });
+            output.textures_delta.clear();
+            let root = &output.viewport_output[&egui::ViewportId::ROOT];
+            Drawn {
+                texts: output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((
+                            t.galley.text().to_owned(),
+                            Rect::from_min_size(t.pos, t.galley.size()),
+                        )),
+                        _ => None,
+                    })
+                    .collect(),
+                asked: root.commands.contains(&egui::ViewportCommand::RequestPaste),
+                repaint: root.repaint_delay,
+            }
+        }
+
+        /// Clicks the middle of `text` and returns the frame of the release.
+        fn click(&mut self, time: f64, text: &str) -> Drawn {
+            let pos = self.frame(time, vec![]).find(text).expect(text).center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(time, vec![Event::PointerMoved(pos)]);
+            self.frame(time, vec![button(true)]);
+            self.frame(time, vec![button(false)])
+        }
+
+        /// Gives the text field `id` the keyboard, with the cursor in it.
+        fn focus(&mut self, time: f64, id: &'static str) {
+            self.ctx.memory_mut(|m| m.request_focus(Id::unique(id)));
+            self.frame(time, vec![]);
+            self.frame(time, vec![]);
+        }
+
+        fn singers(&self, title: &str) -> Option<Vec<String>> {
+            let info = self.provider.info(&song(title).lyrics_key())?;
+            let singers = info.singers.as_ref()?;
+            Some(singers.names().into_iter().map(str::to_owned).collect())
+        }
+    }
+
+    const EDITOR: &str = "lyrics-editor-text";
+    const SEARCH: &str = "lyrics-search-field";
+
+    #[test]
+    fn the_answer_is_saved_and_other_pastes_reach_the_text_fields() {
+        let mut b = Bench::new("paste-fields");
+        // Before any request.
+        b.focus(1.0, SEARCH);
+        b.frame(1.0, pastes(&["one "]));
+        assert_eq!(b.panel.draft.query, "one ");
+        b.focus(1.0, EDITOR);
+        b.frame(1.0, pastes(&["two "]));
+        assert!(b.panel.draft.editor.contains("two "));
+        assert_eq!(b.singers("A"), None);
+
+        // The answer is saved and reaches neither field, even one that has the keyboard.
+        let before = b.panel.draft.editor.clone();
+        b.panel.draft.error = Some("An earlier error".into());
+        assert!(b.click(2.0, "Paste performers").asked);
+        b.focus(2.1, EDITOR);
+        b.frame(2.2, pastes(&[PASTED]));
+        assert_eq!(b.panel.draft.editor, before);
+        assert_eq!(b.singers("A").unwrap(), ["Ana", "Bo"]);
+        assert!(b.panel.draft.error.is_none());
+        b.frame(2.3, vec![]);
+        let drawn = b.frame(2.6, vec![]);
+        for text in [
+            "Performers saved",
+            "2 sections · Ana, Bo",
+            "Performers: Ana, Bo",
+        ] {
+            assert!(drawn.find(text).is_some(), "{text}");
+        }
+
+        // After the answer, still within the two seconds.
+        b.frame(2.7, pastes(&["three "]));
+        assert!(b.panel.draft.editor.contains("three "));
+        b.focus(2.8, SEARCH);
+        b.frame(2.8, pastes(&["four "]));
+        assert!(b.panel.draft.query.contains("four "));
+
+        // After a request that nothing answered.
+        assert!(b.click(10.0, "Paste again").asked);
+        b.focus(10.1, EDITOR);
+        b.frame(12.0, pastes(&["five "]));
+        assert!(b.panel.draft.editor.contains("five "));
+        b.focus(12.1, SEARCH);
+        b.frame(12.1, pastes(&["six "]));
+        assert!(b.panel.draft.query.contains("six "));
+        assert_eq!(b.singers("A").unwrap(), ["Ana", "Bo"]);
+    }
+
+    #[test]
+    fn an_unanswered_request_wakes_the_panel_for_its_error() {
+        let mut b = Bench::new("paste-wait");
+        // Lets the opening animations end, so that nothing else asks for frames.
+        for i in 0..10 {
+            b.frame(f64::from(i), vec![]);
+        }
+        b.click(20.0, "Paste performers");
+        for _ in 0..5 {
+            b.frame(20.5, vec![]);
+        }
+        let idle = b.frame(21.0, vec![]);
+        assert!(idle.find(NO_CLIPBOARD_TEXT).is_none());
+        let wait = idle.repaint.as_secs_f64();
+        assert!((0.5..=1.0).contains(&wait), "{wait}");
+        assert!(b.frame(22.0, vec![]).find(NO_CLIPBOARD_TEXT).is_some());
+        assert_eq!(b.panel.draft.paste_wait(22.0), None);
+    }
+
+    #[test]
+    fn a_refused_text_keeps_the_saved_performers() {
+        let mut b = Bench::new("paste-refused");
+        b.click(1.0, "Paste performers");
+        b.frame(1.1, pastes(&[PASTED]));
+        b.click(2.0, "Paste again");
+        let text = "Lanterns over water";
+        let drawn = b.frame(2.1, pastes(&[text]));
+        let error = "No headings like [Verse 1: Name] in the pasted text";
+        assert!(drawn.find(error).is_some());
+        assert_eq!(b.singers("A").unwrap(), ["Ana", "Bo"]);
+
+        // Removing them leaves the lyrics, and the row offers to paste.
+        b.click(3.0, "Remove");
+        assert_eq!(b.singers("A"), None);
+        b.frame(3.1, vec![]);
+        let drawn = b.frame(3.5, vec![]);
+        for text in [
+            "Performers removed",
+            "Signed by the song's artist",
+            "Paste performers",
+        ] {
+            assert!(drawn.find(text).is_some(), "{text}");
+        }
+        assert!(drawn.find(error).is_none() && drawn.find("Remove").is_none());
+        let key = song("A").lyrics_key();
+        assert!(matches!(b.provider.get(&key), LyricsState::Found(_)));
+    }
+
+    #[test]
+    fn an_answer_is_never_saved_for_another_song() {
+        let mut b = Bench::new("paste-song");
+        b.click(1.0, "Paste performers");
+        b.panel.follow(&song("B"));
+        b.frame(1.1, pastes(&[PASTED]));
+        assert_eq!((b.singers("A"), b.singers("B")), (None, None));
+        let drawn = b.frame(4.0, vec![]);
+        assert!(drawn.find(NO_CLIPBOARD_TEXT).is_none());
+    }
+
+    #[test]
+    fn an_answer_is_saved_in_every_view() {
+        for (tag, sync) in [("paste-timing", false), ("paste-sync", true)] {
+            let mut b = Bench::new(tag);
+            b.click(1.0, "Paste performers");
+            if sync {
+                b.panel.draft.start_sync();
+            } else {
+                b.panel.draft.timing = true;
+            }
+            b.frame(1.1, pastes(&[PASTED]));
+            assert_eq!(b.singers("A").unwrap(), ["Ana", "Bo"], "{tag}");
+            assert_eq!(b.panel.is_syncing(), sync);
+        }
+    }
+
+    #[test]
+    fn the_performers_leave_the_card_clickable() {
+        let mut b = Bench::new("paste-card");
+        b.panel.draft.import("a.lrc".into(), "[00:01.00]x".into());
+        b.click(1.0, "Paste performers");
+        assert!(b.panel.draft.is_selected(Entry::File));
+        b.click(2.0, "Signed by the song's artist");
+        assert!(b.panel.draft.is_selected(Entry::Current));
+    }
+
     #[test]
     fn stretch_needs_a_length_tag() {
         let info = |synced, length: Option<u64>, can_stretch| LyricsInfo {
@@ -3312,7 +3875,11 @@ mod snapshot {
     /// `ENCORE_LYRICS_PANEL_STATE` picks what it shows: `results` (default), `searching`,
     /// `empty`, `offline`, `failed`, `file`, `timing`, `drop`, `live` for a real search, or the
     /// sync view: `sync` (plain lyrics, nothing stamped), `sync-half` (half the lines stamped)
-    /// or `sync-warn` (a line earlier than the one before).
+    /// or `sync-warn` (a line earlier than the one before). `performers`, `performers-many`
+    /// (many long names) and `performers-error` (a refused text) paste performers for the
+    /// lyrics, `performers-timing` shows them in the timing view and `performers-confirm`
+    /// asks to remove the saved lyrics.
+    /// `ENCORE_LYRICS_PANEL_SIZE=<width>x<height>` sets the size, 1920x1080 by default.
     /// `ENCORE_LYRICS_PANEL_SONG=<file>` loads the art of that MPD file, and
     /// `ENCORE_LYRICS_PANEL_TITLE` / `_ARTIST` / `_SECS` describe the song.
     #[test]
@@ -3472,9 +4039,46 @@ mod snapshot {
             }
         }
 
+        if state.starts_with("performers") {
+            let names: &[&str] = match state.as_str() {
+                "performers-error" => &[],
+                "performers-many" => &[
+                    "Anastasia Winterbourne-Castellanos & Bo",
+                    "The Northern Harbour Community Choir",
+                    "Maximiliana of the Seven Lanterns",
+                    "Bo",
+                    "Ana",
+                ],
+                _ => &["Ana", "Bo"],
+            };
+            let mut pasted = String::new();
+            for (i, line) in preview_lines(&parse_lrc(LRC), usize::MAX)
+                .iter()
+                .enumerate()
+            {
+                if let Some(name) = names.get(i / 2).filter(|_| i % 2 == 0) {
+                    pasted.push_str(&format!("[Verse: {name}]\n"));
+                }
+                pasted.push_str(line);
+                pasted.push('\n');
+            }
+            match provider.save_singers(&key, &pasted) {
+                Ok(_) => assert!(!names.is_empty()),
+                Err(e) => panel.draft.error = Some(performers_error(&e)),
+            }
+            panel.draft.timing = state == "performers-timing";
+            if state == "performers-confirm" {
+                provider.save_override(&key, LRC).unwrap();
+                panel.draft.confirm_delete = true;
+            }
+        }
+
         let elapsed = Duration::from_secs(22);
         let player = PlayerState::snapshot(song.clone(), elapsed, PlayState::Playing);
-        let (w, h) = (1920u32, 1080u32);
+        let (w, h): (u32, u32) = env("SIZE").map_or((1920, 1080), |size| {
+            let (w, h) = size.split_once('x').expect("<width>x<height>");
+            (w.parse().expect("width"), h.parse().expect("height"))
+        });
         let mut r = Renderer::new([w, h]).expect("renderer");
         let art = env("SONG").map(|_| {
             let images = art::load_art_images(&crate::config::Config::from_env(), &song);
