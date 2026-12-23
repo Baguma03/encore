@@ -241,7 +241,9 @@ impl Verdict {
     fn message(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
-            Self::Long => Some("Long clip — exporting takes a while."),
+            Self::Long => {
+                Some("Long clip — exporting takes a while, and WhatsApp status stops at 90 s.")
+            }
             Self::Empty => Some("The end must come after the start."),
             Self::TooLong => Some("Clips are limited to 3 minutes."),
             Self::NoFormat => Some("Pick at least one size."),
@@ -825,8 +827,8 @@ impl ExportPanel {
                 row_label(ui, &t, "Quality");
                 for q in Quality::ALL {
                     let name = match q {
+                        Quality::Share => "Share",
                         Quality::High => "High",
-                        Quality::Small => "Small",
                     };
                     if chip(ui, &t, name, *quality == q, true)
                         .on_hover_text(q.display_name())
@@ -1956,6 +1958,9 @@ mod tests {
     fn verdicts() {
         let s = |n| Duration::from_secs(n);
         assert_eq!(Verdict::of(s(10), s(40), 1), Verdict::Ready);
+        assert_eq!(Verdict::of(s(10), s(100), 1), Verdict::Ready);
+        let just_over = s(100) + Duration::from_millis(100);
+        assert_eq!(Verdict::of(s(10), just_over, 1), Verdict::Long);
         assert_eq!(Verdict::of(s(10), s(110), 1), Verdict::Long);
         assert_eq!(Verdict::of(s(0), s(180), 2), Verdict::Long);
         assert_eq!(Verdict::of(s(0), s(181), 2), Verdict::TooLong);

@@ -506,8 +506,9 @@ impl Worker {
             part,
             aspect.size(),
             fps,
+            clip,
             req.quality,
-            audio.map(|path| (path, req.start, clip)),
+            audio.map(|path| (path, req.start)),
         );
         let mut encoder = Encoder::spawn(&args)?;
         let dt = 1.0 / fps as f32;
@@ -770,8 +771,9 @@ mod tests {
             &out,
             (w, h),
             fps,
+            clip,
             Quality::High,
-            Some((&audio, start, clip)),
+            Some((&audio, start)),
         );
         let mut encoder = Encoder::spawn(&args).expect("ffmpeg");
         let mut renderer = Renderer::new([w, h]).expect("renderer");
@@ -850,7 +852,7 @@ mod tests {
     /// 60), `ENCORE_TEST_FORMATS` (comma-separated labels such as `16x9,1x1`) and
     /// `ENCORE_TEST_NEXT` (the queued song for the Up next card) and
     /// `ENCORE_TEST_ARTIST_BG=on|off` (default on for the Encore Classic style only),
-    /// `ENCORE_TEST_SECONDS` (clip length, default 6), `ENCORE_TEST_QUALITY=small`
+    /// `ENCORE_TEST_SECONDS` (clip length, default 6), `ENCORE_TEST_QUALITY=share`
     /// (default high), `ENCORE_TEST_TINT=off` and `ENCORE_TEST_SKIP_BUTTONS=off`
     /// (both default on), `ENCORE_TEST_LYRICS_ALIGN=left|center|right` (default right),
     /// `ENCORE_TEST_LYRICS_FLOW=classic|stacked` (default stacked), `ENCORE_TEST_DISPLAY_FONT`
@@ -1000,7 +1002,7 @@ mod tests {
                 Err(_) => TextLook::default(),
             },
             quality: match std::env::var("ENCORE_TEST_QUALITY").as_deref() {
-                Ok("small") => Quality::Small,
+                Ok("share") => Quality::Share,
                 _ => Quality::High,
             },
         };
@@ -1183,7 +1185,7 @@ mod tests {
             lyrics_flow: LyricsFlow::Stacked,
             lyrics_writing: LyricsWriting::Ahead,
             text: TextLook::default(),
-            quality: Quality::Small,
+            quality: Quality::Share,
         };
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&calls);

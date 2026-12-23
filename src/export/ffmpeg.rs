@@ -9,61 +9,95 @@ use std::time::Duration;
 const FADE_IN: f64 = 0.4;
 const FADE_OUT: f64 = 0.8;
 
-/// Audio input for a clip: source file, offset into it and clip length.
-pub type AudioInput<'a> = (&'a Path, Duration, Duration);
+/// Audio input for a clip: source file and offset into it.
+pub type AudioInput<'a> = (&'a Path, Duration);
 
 /// Encoder settings of an export.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Quality {
-    /// Close to the rendered frames, for keeping or uploading where the platform re-encodes.
+    /// Average bitrate capped at [`SHARE_TOTAL_KBPS`], for sending over WhatsApp.
     #[default]
+    Share,
+    /// Close to the rendered frames, for keeping or uploading where the platform re-encodes.
     High,
-    /// Capped bitrate that fits messenger limits, such as a 30 s 1080×1920 WhatsApp status
-    /// under 16 MB.
-    Small,
 }
 
-/// Peak video bitrate of [`Quality::Small`] at 1080×1920, in kbit/s; other sizes scale with
-/// their pixel count.
-const SMALL_MAX_KBPS: u64 = 3800;
+/// Highest average bitrate of a [`Quality::Share`] file, in kbit/s, at every frame size.
+///
+/// WhatsApp on Android passes a file of up to about 1.4 Mbit/s on average through unchanged and
+/// re-encodes files above roughly 1.5 Mbit/s to 640x360, whatever their size in bytes. That
+/// behaviour is undocumented and can change.
+const SHARE_TOTAL_KBPS: u64 = 1400;
+const SHARE_AUDIO_KBPS: u64 = 128;
+/// Room for the MP4 container in [`SHARE_TOTAL_KBPS`].
+const CONTAINER_KBPS: u64 = 12;
+/// What is left for the video, with or without audio.
+const SHARE_VIDEO_KBPS: u64 = SHARE_TOTAL_KBPS - SHARE_AUDIO_KBPS - CONTAINER_KBPS;
+/// Size of x264's rate buffer, in seconds at the peak rate.
+const BUFFER_SECS: u64 = 2;
+/// Seconds' worth of the peak rate that x264 may spend on top of it over a whole clip: the
+/// buffer once, which starts 90% full.
+const BURST_SECS: f64 = BUFFER_SECS as f64 * 0.9;
 /// Typical video bitrates at 1080×1920, in kbit/s, for size estimates.
-const HIGH_TYPICAL_KBPS: u64 = 3500;
-const SMALL_TYPICAL_KBPS: u64 = 1600;
+const SHARE_TYPICAL_KBPS: u64 = 1100;
+const HIGH_TYPICAL_KBPS: u64 = 4700;
 
 impl Quality {
-    pub const ALL: [Quality; 2] = [Quality::High, Quality::Small];
+    pub const ALL: [Quality; 2] = [Quality::Share, Quality::High];
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Quality::Share => "For sharing",
             Quality::High => "High quality",
-            Quality::Small => "Small file",
+        }
+    }
+
+    /// x264's tuning, with the options that belong to it.
+    ///
+    /// The animation tune raises the reference frames, and with them the H.264 level to 5.0 at
+    /// 1080p; four of them keep it at 4.0.
+    fn tune(self) -> &'static [&'static str] {
+        match self {
+            Quality::Share => &["animation", "-refs", "4"],
+            Quality::High => &["film"],
         }
     }
 
     fn crf(self) -> u8 {
         match self {
+            Quality::Share => 20,
             Quality::High => 19,
-            Quality::Small => 24,
+        }
+    }
+
+    /// Longest distance between keyframes, in seconds. The picture is mostly still, so keyframes
+    /// dominate the size, and a capped file has few of them.
+    fn keyframe_secs(self) -> u32 {
+        match self {
+            Quality::Share => 10,
+            Quality::High => 2,
         }
     }
 
     fn audio_kbps(self) -> u64 {
         match self {
+            Quality::Share => SHARE_AUDIO_KBPS,
             Quality::High => 192,
-            Quality::Small => 128,
         }
     }
 
-    /// Video bitrate cap for frames of `size`, in kbit/s.
-    fn max_kbps(self, size: (u32, u32)) -> Option<u64> {
-        (self == Quality::Small).then(|| scale_kbps(SMALL_MAX_KBPS, size))
+    /// Peak video bitrate in kbit/s that keeps the average of a clip of `secs` seconds within
+    /// [`SHARE_VIDEO_KBPS`], the initial burst included.
+    fn max_kbps(self, secs: f64) -> Option<u64> {
+        let max = SHARE_VIDEO_KBPS as f64 * secs / (secs + BURST_SECS);
+        (self == Quality::Share).then_some((max as u64).max(1))
     }
 
     /// Rough file size in bytes of a clip of `secs` seconds at `size`.
     pub fn estimate_bytes(self, size: (u32, u32), secs: f64, audio: bool) -> u64 {
         let video = match self {
+            Quality::Share => SHARE_TYPICAL_KBPS,
             Quality::High => HIGH_TYPICAL_KBPS,
-            Quality::Small => SMALL_TYPICAL_KBPS,
         };
         let audio = if audio { self.audio_kbps() } else { 0 };
         ((scale_kbps(video, size) + audio) as f64 * secs * 1000.0 / 8.0) as u64
@@ -76,7 +110,7 @@ fn scale_kbps(kbps: u64, (w, h): (u32, u32)) -> u64 {
 }
 
 /// Arguments (without the program name) that encode `fps` RGBA frames of `size` from stdin to
-/// `out` at `quality`.
+/// `out` at `quality`, for a clip of length `clip`.
 ///
 /// Frames are sRGB, so they are converted to limited-range BT.709 YUV explicitly and tagged as
 /// such; players assume BT.709 for HD video, and an untagged BT.601 conversion shifts colours.
@@ -88,9 +122,11 @@ pub fn build_args(
     out: &Path,
     size: (u32, u32),
     fps: u32,
+    clip: Duration,
     quality: Quality,
     audio: Option<AudioInput<'_>>,
 ) -> Vec<String> {
+    let clip = clip.as_secs_f64();
     let mut args: Vec<String> = [
         "-hide_banner",
         "-loglevel",
@@ -112,19 +148,18 @@ pub fn build_args(
         "-".to_owned(),
     ]);
 
-    if let Some((path, start, dur)) = audio {
-        let dur = dur.as_secs_f64();
+    if let Some((path, start)) = audio {
         args.extend([
             "-ss".to_owned(),
             secs(start.as_secs_f64()),
             "-t".to_owned(),
-            secs(dur),
+            secs(clip),
             "-i".to_owned(),
             path.to_string_lossy().into_owned(),
             "-af".to_owned(),
             format!(
                 "afade=t=in:st=0:d={FADE_IN},afade=t=out:st={}:d={FADE_OUT}",
-                secs((dur - FADE_OUT).max(0.0))
+                secs((clip - FADE_OUT).max(0.0))
             ),
             "-map".to_owned(),
             "0:v".to_owned(),
@@ -143,25 +178,24 @@ pub fn build_args(
             "-preset",
             "medium",
             "-tune",
-            "film",
-            "-crf",
         ]
         .map(str::to_owned),
     );
-    args.push(quality.crf().to_string());
-    if let Some(max) = quality.max_kbps(size) {
+    args.extend(quality.tune().iter().map(|&arg| arg.to_owned()));
+    args.extend(["-crf".to_owned(), quality.crf().to_string()]);
+    if let Some(max) = quality.max_kbps(clip) {
         args.extend([
             "-maxrate".to_owned(),
             format!("{max}k"),
             "-bufsize".to_owned(),
-            format!("{}k", max * 2),
+            format!("{}k", max * BUFFER_SECS),
         ]);
     }
     args.extend([
         "-x264-params".to_owned(),
         "aq-mode=3".to_owned(),
         "-g".to_owned(),
-        (fps * 2).to_string(),
+        (fps * quality.keyframe_secs()).to_string(),
         "-bf".to_owned(),
         "3".to_owned(),
     ]);
@@ -287,7 +321,7 @@ mod tests {
     const VIDEO: &str = "-vf scale=out_color_matrix=bt709:out_range=tv:\
                          flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,\
                          setparams=color_primaries=bt709:color_trc=bt709 \
-                         -c:v libx264 -preset medium -tune film";
+                         -c:v libx264 -preset medium";
     const COLOUR: &str = "-x264-params aq-mode=3";
     const TAGS: &str = "-pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 \
                         -color_trc bt709 -color_range tv";
@@ -298,6 +332,7 @@ mod tests {
             Path::new("/out/clip.mp4"),
             (1080, 1920),
             30,
+            Duration::from_secs(30),
             Quality::High,
             None,
         );
@@ -305,7 +340,7 @@ mod tests {
             joined(&args),
             format!(
                 "-hide_banner -loglevel error -y -f rawvideo -pix_fmt rgba -s 1080x1920 -r 30 -i - \
-                 {VIDEO} -crf 19 {COLOUR} -g 60 -bf 3 {TAGS} \
+                 {VIDEO} -tune film -crf 19 {COLOUR} -g 60 -bf 3 {TAGS} \
                  -movflags +faststart -shortest /out/clip.mp4"
             )
         );
@@ -318,12 +353,9 @@ mod tests {
             Path::new("out.mp4"),
             (1920, 1080),
             60,
+            Duration::from_secs(30),
             Quality::High,
-            Some((
-                audio,
-                Duration::from_millis(65_250),
-                Duration::from_secs(30),
-            )),
+            Some((audio, Duration::from_millis(65_250))),
         );
         assert_eq!(
             joined(&args),
@@ -331,7 +363,7 @@ mod tests {
                 "-hide_banner -loglevel error -y -f rawvideo -pix_fmt rgba -s 1920x1080 -r 60 -i - \
                  -ss 65.250 -t 30.000 -i /music/a b/song.flac \
                  -af afade=t=in:st=0:d=0.4,afade=t=out:st=29.200:d=0.8 -map 0:v -map 1:a \
-                 {VIDEO} -crf 19 {COLOUR} -g 120 -bf 3 {TAGS} -c:a aac -b:a 192k \
+                 {VIDEO} -tune film -crf 19 {COLOUR} -g 120 -bf 3 {TAGS} -c:a aac -b:a 192k \
                  -movflags +faststart -shortest out.mp4"
             )
         );
@@ -340,47 +372,70 @@ mod tests {
     }
 
     #[test]
-    fn small_file_args() {
-        let audio = Path::new("a.flac");
+    fn share_args() {
         let args = build_args(
             Path::new("out.mp4"),
             (1080, 1920),
             30,
-            Quality::Small,
-            Some((audio, Duration::ZERO, Duration::from_secs(30))),
+            Duration::from_secs(30),
+            Quality::Share,
+            Some((Path::new("a.flac"), Duration::ZERO)),
         );
-        let joined = joined(&args);
-        assert!(
-            joined.contains(&format!(
-                "{VIDEO} -crf 24 -maxrate 3800k -bufsize 7600k {COLOUR} -g 60 -bf 3 {TAGS} \
-                 -c:a aac -b:a 128k -movflags +faststart"
-            )),
-            "{joined}"
+        assert_eq!(
+            joined(&args),
+            format!(
+                "-hide_banner -loglevel error -y -f rawvideo -pix_fmt rgba -s 1080x1920 -r 30 -i - \
+                 -ss 0.000 -t 30.000 -i a.flac \
+                 -af afade=t=in:st=0:d=0.4,afade=t=out:st=29.200:d=0.8 -map 0:v -map 1:a \
+                 {VIDEO} -tune animation -refs 4 -crf 20 -maxrate 1188k -bufsize 2376k {COLOUR} \
+                 -g 300 -bf 3 {TAGS} -c:a aac -b:a 128k -movflags +faststart -shortest out.mp4"
+            )
         );
-        // The cap scales with the pixel count.
-        let square = build_args(Path::new("o.mp4"), (1080, 1080), 30, Quality::Small, None);
-        assert!(joined_has(&square, "-maxrate 2137k -bufsize 4274k"));
-        let high = build_args(Path::new("o.mp4"), (1080, 1080), 30, Quality::High, None);
-        assert!(!high.contains(&"-maxrate".to_owned()));
-    }
-
-    fn joined_has(args: &[String], part: &str) -> bool {
-        joined(args).contains(part)
     }
 
     #[test]
-    fn small_file_fits_a_whatsapp_status() {
-        let cap = Quality::Small.max_kbps((1080, 1920)).unwrap();
-        // Capped video plus audio over 30 s, with 3% container overhead, under 16 MB.
-        let bytes = (cap + 128) as f64 * 1000.0 / 8.0 * 30.0 * 1.03;
-        assert!(bytes < 16.0 * 1024.0 * 1024.0, "{bytes}");
-        let high = Quality::High.estimate_bytes((1080, 1920), 30.0, true);
-        let small = Quality::Small.estimate_bytes((1080, 1920), 30.0, true);
-        assert!(small < high);
-        assert_eq!(
-            Quality::Small.estimate_bytes((1080, 1920), 10.0, false),
-            SMALL_TYPICAL_KBPS * 10 * 1000 / 8
-        );
+    fn the_share_cap_is_the_same_for_every_size_and_without_audio() {
+        for size in [(1920, 1080), (1080, 1920), (1080, 1080)] {
+            for audio in [None, Some((Path::new("a"), Duration::ZERO))] {
+                let clip = Duration::from_secs(30);
+                let args = build_args(Path::new("o"), size, 30, clip, Quality::Share, audio);
+                let args = joined(&args);
+                assert!(args.contains("-maxrate 1188k -bufsize 2376k"), "{args}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_share_clip_of_any_length_averages_at_most_1400_kbps() {
+        for secs in [1.0, 5.0, 30.0, 90.0, 180.0] {
+            let max = Quality::Share.max_kbps(secs).expect("cap") as f64;
+            // The peak rate throughout, the 90% full buffer on top, audio and container.
+            let average = max * (secs + 1.8) / secs + 128.0 + 12.0;
+            assert!(average <= 1400.0, "{secs} s: {average}");
+        }
+        assert_eq!(Quality::Share.max_kbps(0.0), Some(1));
+        assert_eq!(Quality::High.max_kbps(30.0), None);
+    }
+
+    #[test]
+    fn share_is_the_default() {
+        assert_eq!(Quality::default(), Quality::Share);
+        assert_eq!(Quality::ALL[0], Quality::Share);
+    }
+
+    #[test]
+    fn size_estimates() {
+        let portrait = (1080, 1920);
+        let bytes = |kbps: u64| kbps * 10 * 1000 / 8;
+        for (quality, size, audio, kbps) in [
+            (Quality::Share, portrait, false, 1100),
+            (Quality::Share, portrait, true, 1100 + 128),
+            (Quality::Share, (540, 960), false, 1100 / 4),
+            (Quality::High, portrait, false, 4700),
+            (Quality::High, portrait, true, 4700 + 192),
+        ] {
+            assert_eq!(quality.estimate_bytes(size, 10.0, audio), bytes(kbps));
+        }
     }
 
     #[test]
@@ -389,8 +444,9 @@ mod tests {
             Path::new("o.mp4"),
             (2, 2),
             30,
+            Duration::from_millis(500),
             Quality::High,
-            Some((Path::new("a"), Duration::ZERO, Duration::from_millis(500))),
+            Some((Path::new("a"), Duration::ZERO)),
         );
         assert!(args
             .iter()
