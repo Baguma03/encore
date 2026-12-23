@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use encore::genius::Page;
 use encore::lyrics::{LyricsState, Singers};
 use log::{info, warn};
 
@@ -76,6 +77,8 @@ pub struct ExportRequest {
     pub lyrics: LyricsState,
     /// Who sings which line of `lyrics`, for the Handwritten style's signature.
     pub singers: Option<Arc<Singers>>,
+    /// The Genius notes on `lyrics`, for the 16:9 clips of a style that shows them.
+    pub notes: Option<Arc<Page>>,
     /// Clip range as song positions.
     pub start: Duration,
     pub end: Duration,
@@ -960,6 +963,7 @@ mod tests {
             next,
             lyrics,
             singers: None,
+            notes: None,
             start: Duration::from_secs(start),
             end: Duration::from_secs(start + secs),
             formats: formats.clone(),
@@ -1164,6 +1168,7 @@ mod tests {
             next: None,
             lyrics: LyricsState::NotFound,
             singers: None,
+            notes: None,
             start: Duration::from_secs(10),
             end: Duration::from_millis(10_500),
             formats: vec![Aspect::Square, Aspect::Square],

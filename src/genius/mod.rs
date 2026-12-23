@@ -522,7 +522,8 @@ impl Shared {
         self.wake.notify_all();
     }
 
-    /// Changes what [`Genius::settled`], [`Genius::page`] or [`Genius::has_nothing`] answer.
+    /// Changes what [`Genius::settled`], [`Genius::is_off`], [`Genius::page`] or
+    /// [`Genius::has_nothing`] answer.
     fn publish(&self, change: impl FnOnce(&mut State)) {
         self.update(change);
         self.notify();
@@ -559,8 +560,8 @@ impl Genius {
     /// `token` is the file with the access token; without one nothing is ever sent or shown.
     /// Answers are kept in the folder `cache`.
     ///
-    /// `on_ready` is called from the threads whenever [`Self::settled`], [`Self::page`] or
-    /// [`Self::has_nothing`] can give a new answer.
+    /// `on_ready` is called from the threads whenever [`Self::settled`], [`Self::is_off`],
+    /// [`Self::page`] or [`Self::has_nothing`] can give a new answer.
     pub fn new(
         token: Option<PathBuf>,
         cache: Option<PathBuf>,
@@ -688,6 +689,11 @@ impl Genius {
         state.access == Access::Off || state.songs.get(&id).is_some_and(|song| song.settled)
     }
 
+    /// Whether there is no token, so that nothing is ever looked up. False until it is known.
+    pub fn is_off(&self) -> bool {
+        self.shared.lock().access == Access::Off
+    }
+
     /// The page of a requested song for `lyrics`: with notes for synced ones, else with the
     /// About text alone. `None` when Genius does not have the song or the page is not ready;
     /// it is built in the background then.
@@ -711,8 +717,14 @@ impl Genius {
         if state.building == Some(source) || state.jobs.iter().any(|job| job.source == source) {
             return None;
         }
-        // Other lyrics of the song are not wanted any more.
-        state.jobs.retain(|job| job.source.texts != source.texts);
+        // The display and the export panel can want two pages of one song at a time. Those for any
+        // other lyrics are not wanted any more.
+        let is_same_song = |job: &Job| job.source.texts == source.texts;
+        if state.jobs.iter().filter(|job| is_same_song(job)).count() > 1 {
+            if let Some(oldest) = state.jobs.iter().position(is_same_song) {
+                state.jobs.remove(oldest);
+            }
+        }
         state.jobs.push(Job {
             source,
             fetched: texts.fetched,
@@ -1911,11 +1923,13 @@ mod tests {
         // Time for a thread to do what it must not.
         thread::sleep(Duration::from_millis(50));
         assert!(!rig.genius().settled(&song));
+        assert!(!rig.genius().is_off(), "that is not known yet");
         assert_eq!(rig.genius().page(&song, None), None);
         assert_eq!(rig.ready(), 0);
 
         rig.token.send(false).unwrap();
         rig.wait_until("the token", || rig.ready() > 0);
+        assert!(rig.genius().is_off());
         assert!(rig.genius().settled(&song));
         rig.genius().request(&song);
         assert!(rig.is_idle());
@@ -1949,6 +1963,7 @@ mod tests {
         let genius = start(Some(path));
         poll_until(|| genius.shared.lock().access != Access::Unknown);
         assert_eq!(genius.shared.lock().access, Access::On);
+        assert!(!genius.is_off());
         assert!(!genius.settled(&song));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2560,6 +2575,70 @@ mod tests {
         assert_eq!(placed(&other.notes), [(1, "It never points to anywhere")]);
         assert_eq!(rig.page(&song, Some(&synced(LINES))), page);
         assert_eq!(rig.searches().len(), 1);
+    }
+
+    /// A song whose answer is known while the threads wait for the token, so that its pages stay
+    /// queued.
+    fn known_before_the_token(rig: &Rig) -> SongKey {
+        let song = by_nora("Harbour");
+        rig.genius().request(&song);
+        let id = Identity::new(&song).unwrap();
+        let mut state = rig.genius().shared.lock();
+        state.set_texts(&id, Some(texts("About.")));
+        state.finish(&id, None);
+        drop(state);
+        song
+    }
+
+    /// Whether the queued pages have notes, in the order they were queued.
+    fn queued(rig: &Rig) -> Vec<bool> {
+        let state = rig.genius().shared.lock();
+        let jobs = state.jobs.iter();
+        jobs.map(|job| job.source.lyrics.is_some()).collect()
+    }
+
+    #[test]
+    fn two_pages_of_a_song_wanted_at_a_time_are_both_built() {
+        let rig = Rig::without_token();
+        let song = known_before_the_token(&rig);
+        let lyrics = synced(LINES);
+        // Each frame asks for both, and neither takes the other's place.
+        for _ in 0..5 {
+            assert_eq!(rig.genius().page(&song, None), None);
+            assert_eq!(rig.genius().page(&song, Some(&lyrics)), None);
+            assert_eq!(queued(&rig), [false, true]);
+        }
+        rig.token.send(true).unwrap();
+        let (bare, noted) = (rig.page(&song, None), rig.page(&song, Some(&lyrics)));
+        assert_eq!((bare.notes.len(), noted.notes.len()), (0, 1));
+        for _ in 0..5 {
+            let again = rig.genius().page(&song, None);
+            assert!(Arc::ptr_eq(&again.unwrap(), &bare));
+            let again = rig.genius().page(&song, Some(&lyrics));
+            assert!(Arc::ptr_eq(&again.unwrap(), &noted));
+        }
+        assert!(rig.is_idle());
+        assert_eq!(rig.genius().shared.lock().pages.len(), 2);
+        assert_eq!(rig.fake.lock().sent, 0);
+    }
+
+    #[test]
+    fn pages_for_lyrics_that_are_gone_do_not_pile_up() {
+        let rig = Rig::without_token();
+        let song = known_before_the_token(&rig);
+        for i in 0..5 {
+            let lyrics = synced([format!("Version {i}").as_str()]);
+            for _ in 0..2 {
+                assert_eq!(rig.genius().page(&song, None), None);
+                assert_eq!(rig.genius().page(&song, Some(&lyrics)), None);
+            }
+            let mut queued = queued(&rig);
+            queued.sort();
+            assert_eq!(queued, [false, true]);
+            let state = rig.genius().shared.lock();
+            let wanted = Some(singers::fingerprint(&lyrics));
+            assert!(state.jobs.iter().any(|job| job.source.lyrics == wanted));
+        }
     }
 
     #[test]

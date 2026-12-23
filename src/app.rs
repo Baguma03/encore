@@ -11,7 +11,7 @@ use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting, Source};
 use crate::export::{self, Aspect, ExportJob, ExportRequest, ExportStatus, Quality};
 use crate::layout::Layout;
 use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
-use crate::ui::export_panel::{ExportPanel, LiveLook, Marks, PanelResult};
+use crate::ui::export_panel::{ExportPanel, LiveLook, Marks, PanelResult, SongNotes};
 use crate::ui::fonts::{self, DisplayFonts, TextLook};
 use crate::ui::handwritten::is_wide;
 use crate::ui::lyrics_panel::{self, LyricsPanel};
@@ -235,21 +235,24 @@ struct PendingSeek {
 /// What is asked of [`Genius`] for a frame.
 #[derive(Debug, Default)]
 struct NotesQuery {
-    /// The songs to look up, in this order. Any other that still waits for its turn is
-    /// withdrawn, so Genius learns of no others; only a lookup under way is finished.
+    /// The songs to request, in this order; Genius serves the last one first. Any other that still
+    /// waits for its turn is withdrawn, so Genius learns of no others; only a lookup under way is
+    /// finished.
     songs: Vec<SongKey>,
-    /// The song whose page is wanted and the lyrics to place its notes on; without lyrics the
-    /// page has the About text alone. Getting a page sends nothing.
+    /// The song whose page the display wants and the lyrics to place its notes on; without lyrics
+    /// the page has the About text alone. Getting a page sends nothing.
     page: Option<(SongKey, Option<Arc<Lyrics>>)>,
 }
 
 /// Decides which songs Genius hears about and which page is shown when `layout` draws `view` in
 /// an area of the size `area`. `previewing` tells that the lyrics of `view` are the lyrics
-/// manager's preview, `settled` whether the answer about a song is known.
+/// manager's preview, `for_export` is the song whose notes an open export panel wants, and
+/// `settled` tells whether the answer about a song is known.
 ///
 /// - No lookup is begun for notes that could not show: in a layout without them, in a window that
 ///   is not wide, or while no song is playing or paused. Songs passed by are not looked up either.
 /// - Otherwise the current song is looked up, and the next one once the current one is settled.
+/// - The export panel's song is looked up whatever the display shows, before the others.
 /// - The page is the one for the lyrics on screen. Without lyrics, or with them switched off, it
 ///   is the one without notes. While the lyrics are loading, or a preview of unsaved timing takes
 ///   their place, there is none.
@@ -258,18 +261,25 @@ fn notes_query(
     area: Vec2,
     view: &View,
     previewing: bool,
+    for_export: Option<SongKey>,
     settled: impl Fn(&SongKey) -> bool,
 ) -> NotesQuery {
     let playing = view.player.state != PlayState::Stopped;
     let song = view.player.current.as_ref().filter(|_| playing);
     let Some(song) = song.filter(|_| layout.shows_notes && is_wide(area)) else {
-        return NotesQuery::default();
+        return NotesQuery {
+            songs: for_export.into_iter().collect(),
+            page: None,
+        };
     };
     let current = song.lyrics_key();
     let mut songs = vec![current.clone()];
     if settled(&current) {
         songs.extend(view.player.next.as_ref().map(SongInfo::lyrics_key));
     }
+    // The song requested last goes first.
+    let for_export = for_export.filter(|song| !songs.contains(song));
+    songs.extend(for_export);
     let page = match &view.lyrics {
         _ if !view.lyrics_enabled => Some((current, None)),
         _ if previewing => None,
@@ -278,6 +288,24 @@ fn notes_query(
         LyricsState::Found(lyrics) => Some((current, Some(Arc::clone(lyrics)))),
     };
     NotesQuery { songs, page }
+}
+
+/// What `genius` has for a clip of `song` that draws `lyrics`. This looks nothing up.
+fn song_notes(genius: &Genius, song: &SongInfo, lyrics: &LyricsState) -> SongNotes {
+    if genius.is_off() {
+        return SongNotes::NoToken;
+    }
+    let lyrics = match lyrics {
+        LyricsState::Loading => return SongNotes::Awaited,
+        LyricsState::NotFound => None,
+        LyricsState::Found(lyrics) => Some(lyrics),
+    };
+    let song = song.lyrics_key();
+    match genius.page(&song, lyrics) {
+        Some(page) => SongNotes::Page(page),
+        None if genius.has_nothing(&song, lyrics) => SongNotes::Nothing,
+        None => SongNotes::Awaited,
+    }
 }
 
 pub struct App {
@@ -616,6 +644,7 @@ impl App {
         };
         let lyrics = self.song_lyrics(panel.song());
         panel.refresh_lyrics(&lyrics, elapsed);
+        panel.refresh_notes(song_notes(&self.genius, panel.song(), panel.lyrics()));
         match panel.show(
             ctx,
             theme,
@@ -817,7 +846,9 @@ impl App {
             .as_ref()
             .is_some_and(|song| self.preview(&song.lyrics_key()).is_some());
         let area = ui.max_rect().size();
-        let query = notes_query(self.layout, area, &view, previewing, |key| {
+        let panel = self.export_panel.as_ref();
+        let for_export = panel.and_then(|panel| panel.song_to_look_up(&self.export_formats));
+        let query = notes_query(self.layout, area, &view, previewing, for_export, |key| {
             self.genius.settled(key)
         });
         self.genius.keep_waiting(&query.songs);
@@ -1371,7 +1402,7 @@ mod tests {
 
     /// The query in the Handwritten layout and a wide window, with every answer known.
     fn shown(view: &View, previewing: bool) -> NotesQuery {
-        notes_query(handwritten(), WIDE, view, previewing, |_| true)
+        notes_query(handwritten(), WIDE, view, previewing, None, |_| true)
     }
 
     #[track_caller]
@@ -1392,7 +1423,8 @@ mod tests {
                 for enabled in [true, false] {
                     let mut view = view(&player, lyrics.clone());
                     view.lyrics_enabled = enabled;
-                    let ask = |layout, area| notes_query(layout, area, &view, false, |_| true);
+                    let ask =
+                        |layout, area| notes_query(layout, area, &view, false, None, |_| true);
                     for layout in Layout::all().filter(|l| *l != handwritten()) {
                         assert_nothing_asked(&ask(layout, WIDE));
                     }
@@ -1413,7 +1445,15 @@ mod tests {
         let mut player = player(PlayState::Playing);
         let ask = |player: &PlayerState, known: &[&str]| {
             let settled = |key: &SongKey| known.contains(&key.title.as_str());
-            notes_query(handwritten(), WIDE, &view(player, found()), false, settled).songs
+            notes_query(
+                handwritten(),
+                WIDE,
+                &view(player, found()),
+                false,
+                None,
+                settled,
+            )
+            .songs
         };
         let (now, next) = (song("Now").lyrics_key(), song("Next").lyrics_key());
         assert_eq!(ask(&player, &[]), slice::from_ref(&now));
@@ -1437,6 +1477,72 @@ mod tests {
                 view.lyrics_enabled = false;
                 assert_nothing_asked(&shown(&view, false));
             }
+        }
+    }
+
+    /// The songs asked for while an export panel wants the notes of the song `for_export`.
+    fn asked_with_panel(
+        layout: Layout,
+        area: Vec2,
+        player: &PlayerState,
+        for_export: &str,
+        settled: bool,
+    ) -> Vec<SongKey> {
+        let view = view(player, found());
+        let key = Some(song(for_export).lyrics_key());
+        notes_query(layout, area, &view, false, key, |_| settled).songs
+    }
+
+    #[test]
+    fn genius_hears_of_the_song_of_the_export_panel_whatever_is_on_screen() {
+        let earlier = [song("Earlier").lyrics_key()];
+        let tall = Vec2::new(1080.0, 1920.0);
+        let mut nothing = player(PlayState::Playing);
+        nothing.current = None;
+        for player in [player(PlayState::Playing), player(PlayState::Paused)] {
+            for layout in Layout::all().filter(|l| *l != handwritten()) {
+                let songs = asked_with_panel(layout, WIDE, &player, "Earlier", true);
+                assert_eq!(songs, earlier, "{layout:?}");
+            }
+            let songs = asked_with_panel(handwritten(), tall, &player, "Earlier", true);
+            assert_eq!(songs, earlier);
+        }
+        for player in [&nothing, &player(PlayState::Stopped)] {
+            let songs = asked_with_panel(handwritten(), WIDE, player, "Earlier", true);
+            assert_eq!(songs, earlier);
+        }
+    }
+
+    #[test]
+    fn the_song_of_the_export_panel_comes_besides_those_of_the_display() {
+        let player = player(PlayState::Playing);
+        let ask = |for_export: &str, settled| -> Vec<String> {
+            let songs = asked_with_panel(handwritten(), WIDE, &player, for_export, settled);
+            songs.into_iter().map(|key| key.title).collect()
+        };
+        assert_eq!(ask("Earlier", false), ["Now", "Earlier"]);
+        assert_eq!(ask("Earlier", true), ["Now", "Next", "Earlier"]);
+        // No song is asked for twice.
+        assert_eq!(ask("Now", false), ["Now"]);
+        assert_eq!(ask("Now", true), ["Now", "Next"]);
+        assert_eq!(ask("Next", false), ["Now", "Next"]);
+        assert_eq!(ask("Next", true), ["Now", "Next"]);
+
+        // The page on the display is its own.
+        let view = view(&player, LyricsState::NotFound);
+        let earlier = Some(song("Earlier").lyrics_key());
+        let query = notes_query(handwritten(), WIDE, &view, false, earlier, |_| true);
+        assert_eq!(query.page, Some((song("Now").lyrics_key(), None)));
+    }
+
+    #[test]
+    fn a_clip_waits_for_no_notes_without_a_token() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let genius = Genius::new(None, None, Box::new(move || _ = tx.send(())));
+        rx.recv_timeout(Duration::from_secs(60)).expect("no token");
+        for lyrics in [LyricsState::Loading, LyricsState::NotFound, found()] {
+            let notes = song_notes(&genius, &song("Now"), &lyrics);
+            assert_eq!(notes, SongNotes::NoToken);
         }
     }
 

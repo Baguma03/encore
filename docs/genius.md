@@ -13,14 +13,14 @@ The [Handwritten layout](layouts.md) can print what [Genius](https://genius.com)
 The file is read once, when Encore starts, so adding, changing or removing it takes effect after a restart. To turn the feature off, remove the file and restart.
 
 ## Where the notes show
-The notes are on the right half of the window, in the Handwritten layout, in windows wider than 1.2 times their height, while a song is playing or paused. [Exported clips](export.md) do not have them.
+The notes are on the right half of the window, in the Handwritten layout, in windows wider than 1.2 times their height, while a song is playing or paused. 16:9 [clips](export.md#look) exported in the Handwritten style have them too, as the display does at the same position in the song, unless the export panel's **Genius notes** switch is off; other clips have none.
 
 - An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next one, or until it has been read and the About text goes on. With an enlarged [Up next card](configuration.md#up-next-card) it can start lower than the line, because the card's place stays free. It is headed by the first line of the words it explains that is, at least by half, in the lyrics line it stands beside, or else by their first line.
 - The **About** text, headed "About this song", opens the song and stays until the first annotation that comes after there was time to read it, or all through a song without annotations. It goes on, where it stopped, when an annotation has been read, if at least 8 seconds are left until the next one or the end of the song and its next sentence can be read in them. Without synced lyrics, or with lyrics hidden (`y`), it is the only note.
 
 Every text stays for as long as it takes to read, at 18 characters a second and for 5 seconds at least, unless the song ends before. A text for which there is more time shows more sentences, up to a limit. A long text is cut after a sentence, or shortened, and set a little smaller if needed. In a window with too little room for it, nothing is shown.
 
-Both kinds end with the credit "Genius". Clicking it opens the song's page on genius.com in the default browser, through `xdg-open`, and does not pause the song; under the pointer it is as clear as the text. When Genius gave no address for the song, it is plain text.
+Both kinds end with the credit "Genius". Clicking it opens the song's page on genius.com in the default browser, through `xdg-open`, and does not pause the song; under the pointer it is as clear as the text. In a clip, or when Genius gave no address for the song, it is plain text.
 
 ## Drawings in place of missing notes
 When Genius has nothing for the song, the small drawings that pass the time [before the first line](layouts.md) take turns in the place of the notes, at about half their usual strength. That is the case when:
@@ -52,7 +52,11 @@ Some songs are missed for this reason, among them:
 - A title like "Tide feat. Ilse" when neither the artist tag nor Genius names Ilse as an artist.
 
 ## What is sent
-Encore's requests go to `api.genius.com` only, over HTTPS, with the token and the user agent `encore/<version>`. They are made only while the Handwritten layout is on screen in a window wider than 1.2 times its height and a song is playing or paused, for that song and, once its lookup has ended, for the next one. A lookup under way is finished when the layout, the window or the song changes, but songs that were still waiting for their turn are not looked up any more. Nothing is sent for a song whose saved answer is still in use.
+Encore's requests go to `api.genius.com` only, over HTTPS, with the token and the user agent `encore/<version>`. They are made in two cases only:
+- While the Handwritten layout is on screen in a window wider than 1.2 times its height and a song is playing or paused: for that song and, once its lookup has ended, for the next one.
+- While the [export panel](export.md#look) is open with the Handwritten style, 16:9 among the sizes and the **Genius notes** switch not turned off: for the panel's song, whatever layout is on screen and whatever is playing by then. The switch is on when the panel opens.
+
+A lookup under way is finished when none of this holds any more, but songs that were still waiting for their turn are not looked up any more. Nothing is sent for a song whose saved answer is still in use.
 
 A search sends the first artist of the artist tag and the title without featured artists and release notes. When several songs fit equally well, or the title is one like "Intro", up to three of them are asked for by their Genius ids, to compare their albums with the album tag. The About text and the annotations are then asked for by the song's Genius id.
 

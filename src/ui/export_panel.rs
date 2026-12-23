@@ -1,6 +1,7 @@
 //! Dialog for choosing a clip range, look and formats to export, plus the range rules behind it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::epaint::{CornerRadius, Shadow};
@@ -9,7 +10,8 @@ use egui::{
     Align, Align2, Color32, CursorIcon, Frame, Id, Margin, Modal, Painter, Pos2, Rect, Response,
     RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
-use encore::lyrics::{LyricLine, Lyrics, LyricsState};
+use encore::genius::Page;
+use encore::lyrics::{LyricLine, Lyrics, LyricsState, SongKey};
 
 use super::fonts::TextLook;
 use super::panel_theme::PanelTheme;
@@ -276,6 +278,18 @@ pub struct LiveLook {
     pub text: TextLook,
 }
 
+/// What is known about the Genius notes for the panel's song and lyrics.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SongNotes {
+    /// The answer, or the page made from it, is still to come.
+    Awaited,
+    /// The page, which can be without texts.
+    Page(Arc<Page>),
+    Nothing,
+    /// Nothing is looked up without a token.
+    NoToken,
+}
+
 /// A drag on the range slider: what it holds, the range and the pointer's song position when
 /// it started.
 #[derive(Clone, Copy, Debug)]
@@ -322,6 +336,9 @@ pub struct ExportPanel {
     lyrics_flow: LyricsFlow,
     lyrics_writing: LyricsWriting,
     text: TextLook,
+    notes: SongNotes,
+    /// Whether the clip is to have the notes when it can.
+    notes_on: bool,
     scroll_to: Option<usize>,
     /// Colours of the frame being drawn.
     theme: PanelTheme,
@@ -366,6 +383,8 @@ impl ExportPanel {
             lyrics_flow: live.lyrics_flow,
             lyrics_writing: live.lyrics_writing,
             text: live.text,
+            notes: SongNotes::Awaited,
+            notes_on: true,
             scroll_to: None,
             theme: PanelTheme::PLAIN,
         };
@@ -403,6 +422,56 @@ impl ExportPanel {
         if loading(&self.lyrics) && !loading(lyrics) {
             self.set_lyrics(lyrics.clone(), elapsed);
         }
+    }
+
+    /// The lyrics the clip draws.
+    pub fn lyrics(&self) -> &LyricsState {
+        &self.lyrics.state
+    }
+
+    /// Takes what is known by now about the notes for [`Self::song`] and [`Self::lyrics`]. Once
+    /// there are texts, they stay.
+    pub fn refresh_notes(&mut self, notes: SongNotes) {
+        if self.page().is_none() {
+            self.notes = notes;
+        }
+    }
+
+    /// The song to look up on Genius: the panel's, when its clip in one of `formats` is to have
+    /// the notes.
+    pub fn song_to_look_up(&self, formats: &[Aspect]) -> Option<SongKey> {
+        let wanted = self.notes_on && self.layout.shows_notes && self.has_room_for_notes(formats);
+        wanted.then(|| self.song.lyrics_key())
+    }
+
+    /// Whether one of the clips has the shape that shows notes.
+    fn has_room_for_notes(&self, formats: &[Aspect]) -> bool {
+        self.layout.formats(formats).contains(&Aspect::Landscape)
+    }
+
+    /// The song's page, if it has any texts.
+    fn page(&self) -> Option<&Arc<Page>> {
+        match &self.notes {
+            SongNotes::Page(page) if !page.is_empty() => Some(page),
+            _ => None,
+        }
+    }
+
+    /// Why the clip cannot have the notes that its style shows, or `None` when it can.
+    fn without_notes(&self, formats: &[Aspect]) -> Option<&'static str> {
+        let reason = match &self.notes {
+            SongNotes::NoToken => "Genius notes need an access token.",
+            _ if !self.has_room_for_notes(formats) => "Genius notes: 16:9 only.",
+            SongNotes::Awaited => "Genius notes are still being looked up.",
+            _ if self.page().is_none() => "No Genius notes for this song.",
+            _ => return None,
+        };
+        Some(reason)
+    }
+
+    /// Whether the clip can have the notes.
+    fn can_have_notes(&self, formats: &[Aspect]) -> bool {
+        self.layout.shows_notes && self.without_notes(formats).is_none()
     }
 
     fn set_lyrics(&mut self, lyrics: SongLyrics, elapsed: Duration) {
@@ -448,6 +517,10 @@ impl ExportPanel {
             next: self.next.clone(),
             lyrics: self.lyrics.state.clone(),
             singers: self.lyrics.singers.clone(),
+            notes: self
+                .page()
+                .filter(|_| self.notes_on && self.can_have_notes(formats))
+                .cloned(),
             start: self.start,
             end: self.end,
             formats: self.layout.formats(formats),
@@ -712,8 +785,20 @@ impl ExportPanel {
                 }
             });
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0 * CELL_GAP;
                 if switch_cell(ui, &t, "Album colours", self.tint, true, cell).clicked() {
                     self.tint = !self.tint;
+                }
+                let can = self.can_have_notes(formats);
+                let on = self.notes_on && can;
+                let switch = switch_cell(ui, &t, "Genius notes", on, can, cell);
+                let switch = if self.layout.shows_notes {
+                    switch
+                } else {
+                    switch.on_hover_text(styles_only(|l| l.shows_notes))
+                };
+                if switch.clicked() {
+                    self.notes_on = !self.notes_on;
                 }
             });
         });
@@ -766,6 +851,9 @@ impl ExportPanel {
             }
             if self.layout.artist_image && !self.has_artist_image {
                 notes.push("No artist image for this artist.".to_owned());
+            }
+            if self.layout.shows_notes {
+                notes.extend(self.without_notes(formats).map(str::to_owned));
             }
             if self.with_audio && !self.audio_found {
                 notes.push("No audio file found — the clip will be silent.".to_owned());
@@ -1537,10 +1625,288 @@ mod tests {
         assert_eq!(grab_at(100.5, 100.0, 102.0, reach), Some(Grab::Start));
     }
 
+    /// A panel opened at 0:12 of a song, with `style` on the display.
+    fn opened(style: &str, lyrics: SongLyrics, marks: Marks) -> ExportPanel {
+        let song = SongInfo {
+            id: 1,
+            file: "x.flac".into(),
+            title: "Title".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: Some(ms(60_000)),
+            origin: crate::player::Origin::Mpd,
+        };
+        let live = LiveLook {
+            layout: Layout::from_id(style).expect("style"),
+            motion: true,
+            artist_bg: HashMap::new(),
+            tint: true,
+            skip_buttons: true,
+            lyrics_align: HashMap::new(),
+            lyrics_flow: LyricsFlow::Stacked,
+            lyrics_writing: LyricsWriting::Ahead,
+            text: TextLook::default(),
+        };
+        ExportPanel::new(song, None, lyrics, ms(12_000), marks, false, live)
+    }
+
+    const WIDE: &[Aspect] = &[Aspect::Landscape, Aspect::Portrait];
+    const NARROW: &[Aspect] = &[Aspect::Portrait, Aspect::Square];
+
+    /// A panel with this style chosen and these notes.
+    fn with_notes(style: &str, notes: SongNotes) -> ExportPanel {
+        let none = SongLyrics {
+            state: LyricsState::NotFound,
+            singers: None,
+        };
+        let mut panel = opened(style, none, Marks::default());
+        panel.refresh_notes(notes);
+        panel
+    }
+
+    /// A page with an About text when `about` is set, and an annotation when `note` is.
+    fn page(about: bool, note: bool) -> Arc<Page> {
+        let text = || vec![vec!["The harbour was drawn from memory.".to_owned()]];
+        let note = note.then(|| encore::genius::Note {
+            line: 0,
+            lemma: "Harbour bells".into(),
+            text: text(),
+            verified: false,
+            votes: 0,
+        });
+        Arc::new(Page {
+            id: 1,
+            url: None,
+            about: if about { text() } else { vec![] },
+            notes: note.into_iter().collect(),
+        })
+    }
+
+    /// The notes of the clip the panel asks for.
+    fn notes_of(panel: &ExportPanel, formats: &[Aspect]) -> Option<Arc<Page>> {
+        panel.request(formats, Quality::default()).notes
+    }
+
+    /// The panel on a screen of its own.
+    struct Screen {
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            crate::ui::install_fonts(&ctx);
+            Self { ctx, time: 0.0 }
+        }
+
+        /// The shapes of the panel once it has come to rest after `events`.
+        fn shapes(
+            &mut self,
+            panel: &mut ExportPanel,
+            formats: &[Aspect],
+            events: Vec<egui::Event>,
+        ) -> Vec<egui::Shape> {
+            let mut shapes = vec![];
+            for events in [events, vec![], vec![], vec![]] {
+                self.time += 0.2;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                    time: Some(self.time),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = self.ctx.run_ui(input, |ui| {
+                    let theme = PanelTheme::PLAIN;
+                    let (mut formats, mut quality) = (formats.to_vec(), Quality::default());
+                    panel.show(ui.ctx(), &theme, &mut formats, &mut quality);
+                });
+                output.textures_delta.clear();
+                shapes = output.shapes.into_iter().map(|s| s.shape).collect();
+            }
+            shapes
+        }
+
+        /// What the panel says about the notes, where their switch is, and whether that is on.
+        fn switch(
+            &mut self,
+            panel: &mut ExportPanel,
+            formats: &[Aspect],
+        ) -> (Vec<String>, Pos2, bool) {
+            let shapes = self.shapes(panel, formats, vec![]);
+            let texts = shapes.iter().filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some((text.galley.text(), text.visual_bounding_rect())),
+                _ => None,
+            });
+            let (labels, reasons): (Vec<_>, Vec<_>) = texts
+                .filter(|(text, _)| text.contains("Genius notes"))
+                .partition(|(text, _)| *text == "Genius notes");
+            let [(_, label)] = labels[..] else {
+                panic!("{labels:?}");
+            };
+            let in_row =
+                |r: Rect| r.y_range().contains(label.center().y) && r.left() > label.right();
+            let track = shapes.iter().find_map(|shape| match shape {
+                egui::Shape::Rect(r) if r.rect.width() == 40.0 && in_row(r.rect) => Some(r.rect),
+                _ => None,
+            });
+            let track = track.expect("switch");
+            let knob = shapes.iter().find_map(|shape| match shape {
+                egui::Shape::Circle(c) if track.contains(c.center) => Some(c.center),
+                _ => None,
+            });
+            let on = knob.expect("knob").x > track.center().x;
+            let reasons = reasons.into_iter().map(|(text, _)| text.to_owned());
+            (reasons.collect(), label.center(), on)
+        }
+
+        fn click(&mut self, panel: &mut ExportPanel, formats: &[Aspect], pos: Pos2) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.shapes(panel, formats, vec![egui::Event::PointerMoved(pos)]);
+            self.shapes(panel, formats, vec![button(true), button(false)]);
+        }
+    }
+
+    #[test]
+    fn a_clip_has_the_notes_unless_they_are_switched_off() {
+        for (about, note) in [(true, true), (true, false), (false, true)] {
+            let page = page(about, note);
+            let mut panel = with_notes("handwritten", SongNotes::Page(Arc::clone(&page)));
+            let mut screen = Screen::new();
+            let (reasons, pos, on) = screen.switch(&mut panel, WIDE);
+            assert_eq!((reasons, on), (vec![], true));
+            assert_eq!(notes_of(&panel, WIDE), Some(Arc::clone(&page)));
+
+            screen.click(&mut panel, WIDE, pos);
+            let (reasons, _, on) = screen.switch(&mut panel, WIDE);
+            assert_eq!((reasons, on), (vec![], false));
+            assert_eq!(notes_of(&panel, WIDE), None);
+
+            screen.click(&mut panel, WIDE, pos);
+            assert!(screen.switch(&mut panel, WIDE).2);
+            assert_eq!(notes_of(&panel, WIDE), Some(page));
+        }
+    }
+
+    #[test]
+    fn the_panel_says_why_a_clip_can_have_no_notes() {
+        let found = || SongNotes::Page(page(true, true));
+        let size = "Genius notes: 16:9 only.";
+        let nothing = "No Genius notes for this song.";
+        let awaited = "Genius notes are still being looked up.";
+        let token = "Genius notes need an access token.";
+        for (name, formats, notes, reason) in [
+            ("vibrant", WIDE, found(), None),
+            ("encore-classic", NARROW, SongNotes::NoToken, None),
+            ("handwritten", NARROW, found(), Some(size)),
+            ("handwritten", &[], found(), Some(size)),
+            ("handwritten", NARROW, SongNotes::Awaited, Some(size)),
+            ("handwritten", WIDE, SongNotes::Nothing, Some(nothing)),
+            (
+                "handwritten",
+                WIDE,
+                SongNotes::Page(page(false, false)),
+                Some(nothing),
+            ),
+            ("handwritten", WIDE, SongNotes::Awaited, Some(awaited)),
+            ("handwritten", WIDE, SongNotes::NoToken, Some(token)),
+            ("handwritten", NARROW, SongNotes::NoToken, Some(token)),
+        ] {
+            let mut panel = with_notes(name, notes);
+            let mut screen = Screen::new();
+            let (reasons, pos, on) = screen.switch(&mut panel, formats);
+            assert_eq!(reasons, Vec::from_iter(reason));
+            assert!(!on, "{reason:?}");
+            assert_eq!(notes_of(&panel, formats), None);
+            // The style is named in a hint once the pointer rests on the switch.
+            screen.shapes(&mut panel, formats, vec![egui::Event::PointerMoved(pos)]);
+            let shapes = screen.shapes(&mut panel, formats, vec![]);
+            let hint = shapes.iter().any(|shape| match shape {
+                egui::Shape::Text(text) => text.galley.text() == "Handwritten style only",
+                _ => false,
+            });
+            assert_eq!(hint, reason.is_none(), "{reason:?}");
+            // A click changes nothing, and nothing holds up the export.
+            screen.click(&mut panel, formats, pos);
+            assert!(panel.notes_on, "{reason:?}");
+            let request = panel.request(formats, Quality::default());
+            let verdict = Verdict::of(request.start, request.end, request.formats.len());
+            assert_eq!(verdict.can_export(), !request.formats.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_choice_about_notes_outlasts_other_styles_and_sizes() {
+        let layout = |id: &str| Layout::from_id(id).expect("layout");
+        for on in [true, false] {
+            let mut panel = with_notes("handwritten", SongNotes::Page(page(true, true)));
+            panel.notes_on = on;
+            for (style, formats) in [("classic", WIDE), ("handwritten", NARROW)] {
+                panel.layout = layout(style);
+                assert!(!Screen::new().switch(&mut panel, formats).2);
+                assert_eq!(notes_of(&panel, formats), None);
+                panel.layout = layout("handwritten");
+                assert_eq!(Screen::new().switch(&mut panel, WIDE).2, on);
+                assert_eq!(notes_of(&panel, WIDE).is_some(), on);
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_arrives_late_stays_with_the_panel() {
+        let mut panel = with_notes("handwritten", SongNotes::Awaited);
+        assert_eq!(notes_of(&panel, WIDE), None);
+        // An answer without texts can still be followed by one with them.
+        for notes in [
+            SongNotes::Nothing,
+            SongNotes::Awaited,
+            SongNotes::Page(page(false, false)),
+        ] {
+            panel.refresh_notes(notes);
+            assert_eq!(notes_of(&panel, WIDE), None);
+        }
+        let first = page(true, false);
+        panel.refresh_notes(SongNotes::Page(Arc::clone(&first)));
+        assert_eq!(notes_of(&panel, WIDE), Some(Arc::clone(&first)));
+        // The player going on to other songs, or a later answer, takes nothing away.
+        for notes in [
+            SongNotes::Awaited,
+            SongNotes::Nothing,
+            SongNotes::Page(page(false, false)),
+            SongNotes::Page(page(true, true)),
+        ] {
+            panel.refresh_notes(notes);
+            assert_eq!(notes_of(&panel, WIDE), Some(Arc::clone(&first)));
+        }
+    }
+
+    #[test]
+    fn only_a_clip_that_is_to_have_notes_has_its_song_looked_up() {
+        for notes in [SongNotes::Awaited, SongNotes::Page(page(true, true))] {
+            let mut panel = with_notes("handwritten", notes);
+            let song = panel.song().lyrics_key();
+            assert_eq!(panel.song_to_look_up(WIDE), Some(song.clone()));
+            assert_eq!(panel.song_to_look_up(NARROW), None);
+            assert_eq!(panel.song_to_look_up(&[]), None);
+            for layout in Layout::all() {
+                panel.layout = layout;
+                let wanted = panel.song_to_look_up(WIDE);
+                assert_eq!(wanted.is_some(), layout.shows_notes, "{layout:?}");
+            }
+            panel.layout = Layout::from_id("handwritten").expect("handwritten");
+            panel.notes_on = false;
+            assert_eq!(panel.song_to_look_up(WIDE), None);
+        }
+    }
+
     #[test]
     fn late_lyrics_bring_their_performers_into_the_request() {
         use encore::lyrics::{lrc::parse_lrc, Singers};
-        use std::sync::Arc;
 
         let lyrics = |last: &str| {
             let text = format!("[00:10.00]Lanterns over water\n[00:20.00]{last}\n");
@@ -1556,29 +1922,7 @@ mod tests {
             state: LyricsState::Loading,
             singers: None,
         };
-        let panel = |lyrics: SongLyrics, marks: Marks| {
-            let song = SongInfo {
-                id: 1,
-                file: "x.flac".into(),
-                title: "Title".into(),
-                artist: "Artist".into(),
-                album: String::new(),
-                duration: Some(ms(60_000)),
-                origin: crate::player::Origin::Mpd,
-            };
-            let live = LiveLook {
-                layout: Layout::from_id("handwritten").expect("handwritten"),
-                motion: true,
-                artist_bg: HashMap::new(),
-                tint: true,
-                skip_buttons: true,
-                lyrics_align: HashMap::new(),
-                lyrics_flow: LyricsFlow::Stacked,
-                lyrics_writing: LyricsWriting::Ahead,
-                text: TextLook::default(),
-            };
-            ExportPanel::new(song, None, lyrics, ms(12_000), marks, false, live)
-        };
+        let panel = |lyrics, marks| opened("handwritten", lyrics, marks);
         let asked = |panel: &ExportPanel| {
             let request = panel.request(&[Aspect::Square], Quality::default());
             let LyricsState::Found(lyrics) = request.lyrics else {
@@ -1641,8 +1985,6 @@ mod tests {
 
 #[cfg(test)]
 mod snapshot {
-    use std::sync::Arc;
-
     use encore::lyrics::lrc::parse_lrc;
 
     use super::*;
@@ -1659,7 +2001,10 @@ mod snapshot {
     /// the panel take their colours from; `ENCORE_EXPORT_PANEL_TINT=off` turns album colours
     /// off. `ENCORE_EXPORT_PANEL_SHORTCUTS=on` draws the shortcuts overlay instead of the panel.
     /// `ENCORE_EXPORT_PANEL_DISPLAY_FONT` sets the layout in another display font, given as a
-    /// display font list entry.
+    /// display font list entry. `ENCORE_EXPORT_PANEL_NOTES` adds 16:9 to the sizes and is what is
+    /// known about the Genius notes: `on` or `off` for a page with the switch on or off,
+    /// `nothing`, `awaited` or `no-token`. `ENCORE_EXPORT_PANEL_FRAME` (`<width>x<height>`) is the
+    /// size of the window.
     #[test]
     #[ignore = "needs a GPU"]
     fn panel_snapshot() {
@@ -1677,10 +2022,10 @@ mod snapshot {
         let lrc: String = (0..14)
             .map(|i| {
                 let text = match i % 4 {
-                    0 => "Love, let's talk about love",
-                    1 => "Is it anything and everything you hoped for?",
+                    0 => "Lanterns over water",
+                    1 => "Would you wait for me where the paper boats go sailing?",
                     2 => "",
-                    _ => "Or do the feeling haunt you?",
+                    _ => "Nobody remembers the harbour",
                 };
                 format!("[00:{:02}.00]{text}\n", 20 + i * 3)
             })
@@ -1735,6 +2080,22 @@ mod snapshot {
                 ..song.clone()
             });
         let mut formats = vec![Aspect::Portrait, Aspect::Square];
+        if let Ok(notes) = std::env::var("ENCORE_EXPORT_PANEL_NOTES") {
+            formats.push(Aspect::Landscape);
+            panel.notes_on = notes != "off";
+            panel.refresh_notes(match notes.as_str() {
+                "on" | "off" => SongNotes::Page(Arc::new(Page {
+                    id: 1,
+                    url: None,
+                    about: vec![vec!["Written over a single winter.".into()]],
+                    notes: vec![],
+                })),
+                "nothing" => SongNotes::Nothing,
+                "awaited" => SongNotes::Awaited,
+                "no-token" => SongNotes::NoToken,
+                other => panic!("no notes are named {other:?}"),
+            });
+        }
         let mut quality = Quality::default();
         let mut toasts = Toasts::default();
         toasts.push(
@@ -1752,7 +2113,10 @@ mod snapshot {
         };
         let player = PlayerState::snapshot(song, Duration::from_secs(30), PlayState::Playing);
 
-        let (w, h) = (1920u32, 1080u32);
+        let frame = std::env::var("ENCORE_EXPORT_PANEL_FRAME");
+        let frame = frame.unwrap_or_else(|_| "1920x1080".into());
+        let (w, h) = frame.split_once('x').expect("<width>x<height>");
+        let (w, h): (u32, u32) = (w.parse().expect("width"), h.parse().expect("height"));
         let mut r = Renderer::new([w, h]).expect("renderer");
         if let Ok(entry) = std::env::var("ENCORE_EXPORT_PANEL_DISPLAY_FONT") {
             let spec = crate::ui::fonts::FontSpec::parse(&entry, None);

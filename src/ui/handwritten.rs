@@ -8,8 +8,8 @@
 //! match the display. The page is signed by whoever sings the line, or by the song's artist when
 //! that is not known. A small drawing passes the time before the first line of synced lyrics where
 //! that is long enough. In wide windows everything below the title and artist keeps to the left half,
-//! and notes about the song are printed on the right one, where small drawings take turns when
-//! Genius has nothing about it.
+//! and notes about the song are printed on the right one, where small drawings take turns on the
+//! display when Genius has nothing about it.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -285,11 +285,11 @@ fn draw_page<'a>(ui: &mut egui::Ui, view: &View<'a>) -> Option<Click<'a>> {
             sign(&painter, &sheet, view, lyrics, &song.artist, 1.0 - written);
         }
     }
-    let has_notes =
-        is_wide(screen.size()) && !view.capture && view.player.state != PlayState::Stopped;
+    let has_notes = is_wide(screen.size()) && view.player.state != PlayState::Stopped;
     let notes_area = notes_area(screen, &sheet, &up_next, view);
     let first = on_page.first.filter(|_| has_lyrics(view));
-    let is_bare = has_notes && view.notes_missing && view.notes.is_none_or(Page::is_empty);
+    let is_bare =
+        has_notes && !view.capture && view.notes_missing && view.notes.is_none_or(Page::is_empty);
     let plan = doodles::Plan::new(song, first, is_bare, view.motion);
     let now = view.player.elapsed().as_secs_f64();
     let drawing = doodles::showing(ui.ctx(), id.with("drawings"), song, plan, now);
@@ -3276,7 +3276,7 @@ mod tests {
             change(&mut view);
             view
         };
-        assert!(!at(WIDE, without(|v| v.capture = true)));
+        assert!(at(WIDE, without(|v| v.capture = true)));
         assert!(!at(WIDE, without(|v| v.notes = None)));
         let nothing = PlayerState::default();
         assert!(!at(WIDE, notes_view(&nothing, &page)));
@@ -4737,6 +4737,34 @@ mod tests {
     }
 
     #[test]
+    fn the_credit_of_a_clip_has_no_area_for_the_pointer() {
+        let page = linked_page();
+        let id = Id::unique("handwritten-credit").with(page.id);
+        for now in [5.0, 25.0, 20.3] {
+            let player = player_at(now, None);
+            let mut view = notes_view(&player, &page);
+            let mut window = Pointed::new(WIDE);
+            let display = window.frame(&view, vec![]).shapes;
+            assert!(window.ctx.read_response(id).is_some());
+
+            view.capture = true;
+            let mut clip = Pointed::new(WIDE);
+            let away = clip.hover(&view, Pos2::new(300.0, 600.0)).shapes;
+            let printed = |shapes: &[ClippedShape]| {
+                let texts = note(shapes).expect("note");
+                texts.map(|t| (t.galley.text().to_owned(), t.pos, t.opacity_factor))
+            };
+            assert_eq!(printed(&away), printed(&display), "at {now}");
+            let pos = text_and_credit(&away)[1].center();
+            let over = clip.hover(&view, pos);
+            assert!(clip.ctx.read_response(id).is_none());
+            assert_eq!(over.cursor, egui::CursorIcon::Default);
+            assert!(over.shapes == away, "at {now}");
+            assert_eq!(clip.click(&view, pos), None);
+        }
+    }
+
+    #[test]
     fn a_panel_over_the_page_takes_the_clicks() {
         let page = linked_page();
         let player = player_at(25.0, None);
@@ -5454,7 +5482,8 @@ mod tests {
     /// `ENCORE_HANDWRITTEN_NOTES` adds notes on the second and the last sung line: `note` short
     /// ones, `long` ones with a long heading and sentence, `about` the About text alone and `both`
     /// that and the short ones; with `missing` Genius has none, and drawings take their place.
-    /// `ENCORE_HANDWRITTEN_POINTER` (`<x>,<y>`) is where the pointer is.
+    /// `ENCORE_HANDWRITTEN_POINTER` (`<x>,<y>`) is where the pointer is, and
+    /// `ENCORE_HANDWRITTEN_CAPTURE=on` draws a frame of a clip.
     #[test]
     #[ignore = "needs a GPU"]
     fn handwritten_snapshot() {
@@ -5591,6 +5620,7 @@ mod tests {
                             notes: notes.as_ref(),
                             notes_missing,
                             now,
+                            capture: env("CAPTURE").as_deref() == Some("on"),
                             motion: case != "still",
                             tint: case != "untinted",
                             sizes: if case == "large" {

@@ -52,7 +52,8 @@ const FADE_OUT: f64 = 0.35;
 
 /// Paints the note for the playback position in `area` at opacity `alpha`. `level` is the
 /// baseline of the line being sung, where an annotation starts. `unit` is the window's shorter
-/// side. Returns the address of the song's page when the credit was clicked.
+/// side. Returns the address of the song's page when the credit was clicked, which a capture has
+/// no area for.
 pub fn paint<'a>(
     ui: &egui::Ui,
     area: Rect,
@@ -118,7 +119,8 @@ pub fn paint<'a>(
     );
     let pos = Pos2::new(area.left(), fitted.top);
     let alpha = alpha * shown;
-    let credit = page.url.as_deref().filter(|_| alpha > 0.0).map(|url| {
+    let can_click = alpha > 0.0 && !view.capture;
+    let credit = page.url.as_deref().filter(|_| can_click).map(|url| {
         // A press on the credit of one page is no click on that of the next. It takes no
         // keyboard focus, as the keys belong to the display.
         let id = Id::unique("handwritten-credit").with(page.id);
