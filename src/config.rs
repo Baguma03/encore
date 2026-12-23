@@ -98,9 +98,9 @@ impl LyricsFlow {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum LyricsWriting {
     /// One line ahead of the song, in fainter ink that brightens as the line is sung.
-    #[default]
     Ahead,
     /// One line ahead of the song, with a highlighter drawn over the line being sung.
+    #[default]
     Highlight,
     /// Each line as it is sung.
     Live,
@@ -392,12 +392,15 @@ impl Config {
             .map(|v| v.to_lowercase())
             .as_deref()
         {
-            Some("ahead") | None => LyricsWriting::Ahead,
+            Some("ahead") => LyricsWriting::Ahead,
             Some("highlight") => LyricsWriting::Highlight,
             Some("live") => LyricsWriting::Live,
+            None => LyricsWriting::default(),
             Some(other) => {
-                warn!("unknown ENCORE_LYRICS_WRITING {other:?}, using ahead");
-                LyricsWriting::Ahead
+                let default = LyricsWriting::default();
+                let name = default.display_name().to_lowercase();
+                warn!("unknown ENCORE_LYRICS_WRITING {other:?}, using {name}");
+                default
             }
         };
 
@@ -688,7 +691,7 @@ mod tests {
         assert_eq!(cfg.lyrics_align, None);
         assert!(Layout::all().all(|l| cfg.lyrics_align(l) == l.lyrics_align));
         assert_eq!(cfg.lyrics_flow, LyricsFlow::Stacked);
-        assert_eq!(cfg.lyrics_writing, LyricsWriting::Ahead);
+        assert_eq!(cfg.lyrics_writing, LyricsWriting::Highlight);
         assert!(cfg.clock);
     }
 
@@ -1019,9 +1022,19 @@ mod tests {
     fn lyrics_writing() {
         let writing = |v| parse(&[("ENCORE_LYRICS_WRITING", v)]).lyrics_writing;
         assert_eq!(writing(" Live "), LyricsWriting::Live);
-        assert_eq!(writing("Highlight"), LyricsWriting::Highlight);
-        assert_eq!(writing("ahead"), LyricsWriting::Ahead);
-        assert_eq!(writing("backwards"), LyricsWriting::Ahead);
+        // A value gives the same from the environment and from the file.
+        let filed = |v: &str| from_file(&format!("lyrics_writing = {v:?}"), &[]).lyrics_writing;
+        for (value, expected) in [
+            ("ahead", LyricsWriting::Ahead),
+            ("Highlight", LyricsWriting::Highlight),
+            ("live", LyricsWriting::Live),
+            ("backwards", LyricsWriting::Highlight),
+        ] {
+            assert_eq!(writing(value), expected, "{value}");
+            assert_eq!(filed(value), expected, "{value}");
+        }
+        assert_eq!(parse(&[]).lyrics_writing, LyricsWriting::Highlight);
+        assert_eq!(from_file("", &[]).lyrics_writing, LyricsWriting::Highlight);
         // The cycle goes through all of them in order.
         let [ahead, highlight, live] = LyricsWriting::ALL;
         assert_eq!(

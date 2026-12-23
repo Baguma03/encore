@@ -61,7 +61,7 @@ const STARTER: &str = r#"# Encore configuration.
 # When the Handwritten layout writes each line: "ahead" (while the line before it is sung),
 # "highlight" (likewise, with a highlighter drawn over the line being sung) or "live" (as it is
 # sung itself).
-# lyrics_writing = "ahead"
+# lyrics_writing = "highlight"
 
 # Moving album art backdrop.
 # motion = true
@@ -634,6 +634,19 @@ mod tests {
         let settings = parse(&format!("{uncommented}\n]\n"));
         assert_eq!(settings.display_fonts.len(), 2);
         assert_eq!(settings.display_fonts[1].sizes.lyrics, 0.7);
+    }
+
+    #[test]
+    fn starter_shows_the_default_way_of_writing() {
+        let text = starter();
+        let line = text
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("# ")
+                    .filter(|l| l.starts_with("lyrics_writing = "))
+            })
+            .expect("the lyrics_writing line");
+        assert_eq!(parse(line).values["ENCORE_LYRICS_WRITING"], "highlight");
     }
 
     #[test]
