@@ -70,7 +70,14 @@ const ARTIST_SIZE: f32 = 0.029;
 /// gets.
 const SIGNATURE_SIZE: f32 = 0.05;
 const MAX_SIGNATURE: f32 = 0.08;
-/// Longest time in seconds for one name to fade into the next.
+/// Where the performer changes: the longest times in seconds for the old name to fade out before
+/// the line and for the new one to be written from there on, and the largest shares of the time
+/// between two changes these take, which leave each name whole for a moment.
+const SIGNATURE_LEAVES: f64 = 0.5;
+const SIGNATURE_WRITING: f64 = 2.5;
+const SIGNATURE_LEAVES_SHARE: f64 = 0.3;
+const SIGNATURE_WRITING_SHARE: f64 = 0.6;
+/// Longest time in seconds for one name to fade into the next without motion.
 const SIGNATURE_FADE: f64 = 0.35;
 /// The date and time, relative to the window's shorter side.
 const CLOCK_SIZE: f32 = 0.024;
@@ -522,8 +529,19 @@ pub(super) fn baseline(galley: &Galley) -> f32 {
     glyph.map_or(galley.size().y, |(r, g)| r.pos.y + g.pos.y)
 }
 
-/// Who signs the page from when on, in seconds into the song. Neighbours have different names.
+/// Who signs the page from when on, in seconds into the song. Neighbours have different names, and
+/// the first one signs from the start.
 struct Signatures(Vec<(f64, String)>);
+
+/// A name's turn to sign the page, in seconds into the song.
+#[derive(Debug, PartialEq)]
+struct Turn<'a> {
+    name: &'a str,
+    from: f64,
+    until: f64,
+    /// The name before it.
+    before: Option<&'a str>,
+}
 
 impl Signatures {
     /// The performers of the lines, and `artist` before the first line and where a line has
@@ -534,6 +552,8 @@ impl Signatures {
             let Some(time) = time.map(|t| t.as_secs_f64()) else {
                 continue;
             };
+            // Nothing changes at the very start.
+            let time = if time > 0.0 { time } else { f64::NEG_INFINITY };
             names.pop_if(|(from, _)| *from == time);
             let name = singers.at(line).unwrap_or(artist);
             if names.last().is_none_or(|(_, last)| *last != name) {
@@ -543,17 +563,34 @@ impl Signatures {
         Self(names.into_iter().map(|(t, n)| (t, n.to_owned())).collect())
     }
 
-    /// The name at `now`, how far it has faded in, and the name that fades out meanwhile.
-    fn at(&self, now: f64) -> (&str, f32, Option<&str>) {
+    /// Whose turn it is at `now`.
+    fn at(&self, now: f64) -> Turn<'_> {
         let next = self.0.partition_point(|(from, _)| *from <= now).max(1);
         let (from, name) = &self.0[next - 1];
-        let Some((_, before)) = next.checked_sub(2).map(|i| &self.0[i]) else {
-            return (name, 1.0, None);
-        };
-        // A name that is soon followed by another is there in full by then.
-        let room = self.0.get(next).map_or(f64::INFINITY, |(t, _)| t - from);
-        let shown = ramp(now, *from, SIGNATURE_FADE.min(room));
-        (name, shown, (shown < 1.0).then_some(before))
+        Turn {
+            name,
+            from: *from,
+            until: self.0.get(next).map_or(f64::INFINITY, |(from, _)| *from),
+            before: next.checked_sub(2).map(|i| self.0[i].1.as_str()),
+        }
+    }
+}
+
+impl Turn<'_> {
+    fn seconds(&self) -> f64 {
+        self.until - self.from.max(0.0)
+    }
+
+    /// When the name starts to fade out, and how long that takes.
+    fn leaves(&self) -> (f64, f64) {
+        let seconds = SIGNATURE_LEAVES.min(self.seconds() * SIGNATURE_LEAVES_SHARE);
+        (self.until - seconds, seconds)
+    }
+
+    /// Time it takes to write the name when the pen needs `seconds` for it at its usual pace.
+    fn writing(&self, seconds: f64) -> Timing {
+        let longest = SIGNATURE_WRITING.min(self.seconds() * SIGNATURE_WRITING_SHARE);
+        Timing::new(self.from, seconds.min(longest))
     }
 }
 
@@ -569,27 +606,76 @@ fn sign(painter: &Painter, sheet: &Sheet, view: &View, lyrics: &Lyrics, artist: 
             fits.then(|| Signatures::new(singers, lyrics, artist))
         })
     });
+    let paint = |name: &str, alpha: f32| {
+        if let Some(name) = signature(painter, sheet, name) {
+            paint_signature(painter, sheet, &name, alpha);
+        }
+    };
     let Some(signatures) = signatures.as_deref().and_then(Option::as_ref) else {
-        paint_signature(painter, sheet, artist, alpha);
+        paint(artist, alpha);
         return;
     };
-    let (name, shown, before) = signatures.at(view.player.elapsed().as_secs_f64());
-    if let Some(before) = before {
-        paint_signature(painter, sheet, before, alpha * (1.0 - shown));
-        keep_writing(painter, view);
-    }
-    paint_signature(painter, sheet, name, alpha * shown);
-}
-
-/// A name signed at the page's bottom right at opacity `alpha`.
-fn paint_signature(painter: &Painter, sheet: &Sheet, name: &str, alpha: f32) {
-    if name.trim().is_empty() {
+    let now = view.player.elapsed().as_secs_f64();
+    let turn = signatures.at(now);
+    if !view.motion {
+        let shown = ramp(now, turn.from, SIGNATURE_FADE.min(turn.seconds()));
+        if let Some(before) = turn.before.filter(|_| shown < 1.0) {
+            paint(before, alpha * (1.0 - shown));
+            keep_writing(painter, view);
+        }
+        paint(turn.name, alpha * shown);
         return;
     }
-    let text = format!("— {name}");
+    let Some(mut name) = signature(painter, sheet, turn.name) else {
+        return;
+    };
+    if now < turn.from + SIGNATURE_WRITING {
+        let row = [shown_letters(&name)];
+        let time = turn.writing(f64::from(strokes(&row)) / PEN_SPEED);
+        let progress = time.progress(now);
+        if progress < 1.0 {
+            keep_writing(painter, view);
+            let Some(written) = written_rows(&row, progress, name.size).pop() else {
+                return;
+            };
+            name.galley = written;
+        }
+    }
+    let (leaves, seconds) = turn.leaves();
+    if now >= leaves {
+        keep_writing(painter, view);
+    }
+    let left = ramp(now, leaves, seconds);
+    paint_signature(painter, sheet, &name, alpha * (1.0 - left));
+}
+
+/// `name` laid out as a signature, unless it is blank.
+fn signature(painter: &Painter, sheet: &Sheet, name: &str) -> Option<Heading> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    let text = format!("~ {name}");
     let width = sheet.page.width();
     let sizes = [sheet.signature_size, sheet.signature_size * MIN_HEADING];
-    let name = Heading::new(painter, &text, handwriting, sizes, width, INK);
+    Some(Heading::new(painter, &text, handwriting, sizes, width, INK))
+}
+
+/// The row of a heading without the letters past its end, on which the pen would spend time
+/// unseen.
+fn shown_letters(heading: &Heading) -> Arc<Galley> {
+    let mut galley = Arc::clone(&heading.galley);
+    if heading.is_cut() {
+        let end = heading.shown_width();
+        for PlacedRow { row, .. } in &mut Arc::make_mut(&mut galley).rows {
+            Arc::make_mut(row).glyphs.retain(|g| g.pos.x < end);
+        }
+    }
+    galley
+}
+
+/// Paints a signature at the page's bottom right at opacity `alpha`. One written in part has the
+/// place of the whole.
+fn paint_signature(painter: &Painter, sheet: &Sheet, name: &Heading, alpha: f32) {
     let x = sheet.page.right() - name.shown_width();
     let pos = Pos2::new(x, sheet.signature - baseline(&name.galley));
     name.paint(painter, pos, QUIET_ALPHA * alpha);
@@ -835,7 +921,8 @@ fn partly_written(galley: &Galley, progress: f32, size: f32) -> Galley {
 }
 
 /// Adds a letter's quad (top left, top right, bottom left, bottom right) in the colours
-/// `colour` gives, cut into columns and rows where they differ. A clear one is left out.
+/// `colour` gives for its points, which have the quad's own colours blended, cut into columns
+/// and rows where they differ. A clear one is left out.
 fn add_quad(
     mesh: &mut Mesh,
     quad: &[Vertex],
@@ -856,7 +943,7 @@ fn add_quad(
     let between = |a: &Vertex, b: &Vertex, t: f32| Vertex {
         pos: a.pos.lerp(b.pos, t),
         uv: a.uv.lerp(b.uv, t),
-        color: a.color,
+        color: a.color.lerp_to_gamma(b.color, t),
     };
     let base = mesh.vertices.len() as u32;
     for i in 0..=columns {
@@ -2728,11 +2815,11 @@ mod tests {
     /// The signatures on the page of a song by "Artist" at `now` seconds.
     fn signed(now: f64, lyrics: &Lyrics, singers: Option<&Singers>, capture: bool) -> Vec<Signed> {
         let found = |shape: ClippedShape| match shape.shape {
-            egui::Shape::Text(text) if text.galley.text().starts_with("— ") => {
+            egui::Shape::Text(text) if text.galley.text().starts_with("~ ") => {
                 let size = text.galley.job.sections[0].format.font_id.size;
                 let shows = Rect::from_min_size(text.pos, text.galley.size());
                 let shows = shows.intersect(shape.clip_rect);
-                let name = text.galley.text().trim_start_matches("— ").to_owned();
+                let name = text.galley.text().trim_start_matches("~ ").to_owned();
                 Some((name, text.opacity_factor / QUIET_ALPHA, size, shows))
             }
             _ => None,
@@ -3178,7 +3265,7 @@ mod tests {
             // Back and forth: only the position counts.
             for (now, name) in [
                 (0.0, "Artist"),
-                (9.9, "Artist"),
+                (9.4, "Artist"),
                 (15.0, "Ana"),
                 (25.0, "Ana"),
                 (35.0, "Bo"),
@@ -3194,32 +3281,310 @@ mod tests {
         }
     }
 
+    /// A name that does not fit on the page at the smallest size.
+    const TOO_LONG: &str =
+        "Marigold Fennimore and the Lanterns with Wilhelmina Montgomery and the Swimmers";
+
+    /// The signatures of [`painted`] with the view as `change` leaves it.
+    fn signatures(
+        ctx: &egui::Context,
+        now: f64,
+        (lyrics, singers): (&Lyrics, &Singers),
+        change: impl Fn(&mut View),
+    ) -> Vec<TextShape> {
+        let player = player_at(now, None);
+        let mut view = View {
+            lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
+            singers: Some(singers),
+            now: Default::default(),
+            ..test_view(&player)
+        };
+        change(&mut view);
+        let shapes = drawn(ctx, Vec2::new(1840.0, 1000.0), 0.0, &view);
+        let signed = shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("~ ") => Some(text),
+            _ => None,
+        });
+        signed.filter(|text| text.opacity_factor > 0.0).collect()
+    }
+
+    /// The only one of them at `now`, with motion.
+    fn signature_at(ctx: &egui::Context, now: f64, song: (&Lyrics, &Singers)) -> Option<TextShape> {
+        let mut all = signatures(ctx, now, song, |_| ());
+        assert!(all.len() <= 1, "{} names at {now}", all.len());
+        all.pop()
+    }
+
+    /// How much of the ink of each letter of a signature shows, spaces left out.
+    fn letters(text: &TextShape) -> Vec<f32> {
+        let row = &text.galley.rows[0].row;
+        let vertices = &row.visuals.mesh.vertices;
+        let starts: Vec<_> = row
+            .glyphs
+            .iter()
+            .filter(|g| !g.uv_rect.is_nothing())
+            .map(|g| g.first_vertex as usize)
+            .collect();
+        let ends = starts.iter().skip(1).copied().chain([vertices.len()]);
+        let ink = |(start, end): (&usize, usize)| {
+            let ink: f32 = vertices[*start..end]
+                .iter()
+                .map(|v| v.color.a() as f32)
+                .sum();
+            ink / (end - start).max(1) as f32 / 255.0
+        };
+        starts.iter().zip(ends).map(ink).collect()
+    }
+
+    /// Checks that a name is written from `from` on, letter by letter and in its place, and is
+    /// as it stays after `seconds` but not at half that time.
+    fn check_writing(ctx: &egui::Context, song: (&Lyrics, &Singers), from: f64, seconds: f64) {
+        assert!(signature_at(ctx, from, song).is_none());
+        let rest = signature_at(ctx, from + 5.0, song).expect("whole name");
+        let whole = letters(&rest);
+        let mut last = vec![0.0; whole.len()];
+        let frames = (seconds * 60.0).ceil() as usize;
+        for i in 1..frames {
+            let Some(text) = signature_at(ctx, from + i as f64 / 60.0, song) else {
+                assert_eq!(i, 1);
+                continue;
+            };
+            assert_eq!(text.pos, rest.pos);
+            assert_eq!(text.galley.text(), rest.galley.text());
+            assert_eq!(text.opacity_factor, rest.opacity_factor);
+            let ink = letters(&text);
+            // Only letters past the page's edge, which never show, may be missing.
+            assert!(whole[ink.len()..].iter().all(|w| *w == 0.0), "{whole:?}");
+            for (k, now) in ink.iter().enumerate() {
+                assert!(*now >= last[k] - 0.01, "letter {k} shrinks in frame {i}");
+                assert!(*now <= whole[k] + 0.01, "letter {k} in frame {i}");
+                assert!(now - last[k] < 0.75, "letter {k} jumps in frame {i}");
+                // Nothing shows until most of the letter two before it does.
+                let before = k
+                    .checked_sub(2)
+                    .map_or(1.0, |b| ink[b] / whole[b].max(0.01));
+                assert!(*now < 0.02 || before > 0.5, "{k} in frame {i}: {ink:?}");
+            }
+            if i == frames / 2 {
+                assert!(ink != whole);
+            }
+            last[..ink.len()].copy_from_slice(&ink);
+        }
+        for (k, (last, whole)) in last.iter().zip(&whole).enumerate() {
+            assert!(whole - last < 0.35, "letter {k} jumps at the end");
+        }
+        assert!(signature_at(ctx, from + seconds, song) == Some(rest));
+    }
+
+    /// Seconds the pen takes for a name at its usual pace.
+    fn pen_seconds(ctx: &egui::Context, name: &str) -> f64 {
+        let mut seconds = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let row = [lay_out(ui.painter(), &format!("~ {name}"), 50.0)];
+            seconds = f64::from(strokes(&row)) / PEN_SPEED;
+        });
+        output.textures_delta.clear();
+        seconds
+    }
+
     #[test]
-    fn names_fade_into_each_other_where_they_change() {
+    fn the_old_name_fades_out_before_the_new_one_is_written() {
         let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
         let singers = performed(&lyrics, &TURNS);
-        let at = |now| signed(now, &lyrics, Some(&singers), false);
-        assert_eq!(names(&at(29.999)), [("Ana", 1.0)]);
-        assert_eq!(names(&at(30.0)), [("Ana", 1.0)]);
-        let halfway = at(30.0 + SIGNATURE_FADE / 2.0);
-        let halfway = names(&halfway);
-        assert_eq!(
-            halfway.iter().map(|n| n.0).collect::<Vec<_>>(),
-            ["Ana", "Bo"]
-        );
-        assert!(
-            halfway.iter().all(|n| (n.1 - 0.5).abs() < 1e-3),
-            "{halfway:?}"
-        );
-        assert_eq!(names(&at(30.0 + SIGNATURE_FADE)), [("Bo", 1.0)]);
+        let (ctx, song) = (with_fonts(), (&lyrics, &singers));
+        let whole = signature_at(&ctx, 25.0, song).expect("signature");
+        assert_eq!(whole.galley.text(), "~ Ana");
+        assert!(signature_at(&ctx, 30.0 - SIGNATURE_LEAVES, song).as_ref() == Some(&whole));
+        let mut last = QUIET_ALPHA;
+        for i in 1..30 {
+            let now = 30.0 - SIGNATURE_LEAVES + f64::from(i) / 60.0;
+            let text = signature_at(&ctx, now, song).expect("fading name");
+            assert!(text.opacity_factor < last, "frame {i}");
+            last = text.opacity_factor;
+            assert!(text.galley == whole.galley && text.pos == whole.pos);
+        }
+        assert!(last < 0.01, "{last}");
+        assert!(signature_at(&ctx, 30.0, song).is_none());
+        let new = signature_at(&ctx, 30.1, song).expect("new name");
+        assert_eq!(new.galley.text(), "~ Bo");
         // The next line has the same performer.
-        for now in [20.0, 20.0 + SIGNATURE_FADE / 2.0] {
-            assert_eq!(names(&at(now)), [("Ana", 1.0)], "at {now}");
+        for now in [19.75, 19.99, 20.0, 20.1, 20.5] {
+            assert!(
+                signature_at(&ctx, now, song).as_ref() == Some(&whole),
+                "{now}"
+            );
         }
     }
 
     #[test]
-    fn a_performer_named_like_the_artist_does_not_fade() {
+    fn names_are_written_letter_by_letter_in_their_place() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let ctx = with_fonts();
+        let shrunk = "Ana Wilhelmina Montgomery & The Swimmers";
+        for name in ["Bo", shrunk, TOO_LONG] {
+            let singers = performed(&lyrics, &["Ana", "Ana", name, "", "Ana"]);
+            let seconds = pen_seconds(&ctx, name).min(SIGNATURE_WRITING);
+            assert_eq!(seconds < SIGNATURE_WRITING, name == "Bo", "{seconds}");
+            check_writing(&ctx, (&lyrics, &singers), 30.0, seconds);
+        }
+    }
+
+    #[test]
+    fn a_name_too_long_for_the_page_is_written_up_to_its_edge() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &["Ana", "Ana", TOO_LONG, "", "Ana"]);
+        let ctx = with_fonts();
+        let ink = |now| letters(&signature_at(&ctx, now, (&lyrics, &singers)).expect("name"));
+        let whole = ink(35.0);
+        let shown = whole.iter().filter(|w| **w > 0.0).count();
+        assert!(shown < whole.len());
+        // The pen is still on the letters that show shortly before its time is over.
+        let late = ink(30.0 + SIGNATURE_WRITING * 0.9);
+        assert!(late[shown - 1] == 0.0 && whole[shown - 1] > 0.0);
+        assert!(late[shown / 2] == whole[shown / 2]);
+    }
+
+    #[test]
+    fn a_change_of_names_depends_on_the_position_only() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &TURNS);
+        let (ctx, song) = (with_fonts(), (&lyrics, &singers));
+        for now in [30.2, 29.8, 40.3, 30.2, 5.0, 29.6, 30.05, 29.8] {
+            let seen = |ctx: &egui::Context| {
+                let text = signature_at(ctx, now, song).expect("name");
+                let name = text.galley.text().to_owned();
+                (name, text.pos, text.opacity_factor, letters(&text))
+            };
+            assert_eq!(seen(&ctx), seen(&with_fonts()), "at {now}");
+        }
+    }
+
+    #[test]
+    fn exported_frames_sign_like_the_display() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &TURNS);
+        let (ctx, song) = (with_fonts(), (&lyrics, &singers));
+        for motion in [true, false] {
+            for now in [0.0, 25.0, 29.7, 30.0, 30.1, 30.3, 35.0] {
+                let [display, clip] = [false, true].map(|capture| {
+                    signatures(&ctx, now, song, |view| {
+                        view.capture = capture;
+                        view.motion = motion;
+                    })
+                });
+                assert!(display == clip, "{now}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_fade_into_each_other_without_motion() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &TURNS);
+        let ctx = with_fonts();
+        let at = |now| {
+            let all = signatures(&ctx, now, (&lyrics, &singers), |view| view.motion = false);
+            for text in &all {
+                assert!(letters(text).iter().all(|ink| *ink == 1.0), "part at {now}");
+            }
+            let name = |t: &TextShape| (t.galley.text().to_owned(), t.opacity_factor / QUIET_ALPHA);
+            all.iter().map(name).collect::<Vec<_>>()
+        };
+        let whole = |name: &str| vec![(format!("~ {name}"), 1.0)];
+        for now in [29.6, 29.999, 30.0] {
+            assert_eq!(at(now), whole("Ana"), "at {now}");
+        }
+        let halfway = at(30.0 + SIGNATURE_FADE / 2.0);
+        assert_eq!(halfway.len(), 2);
+        assert!(halfway[0].0 == "~ Ana" && halfway[1].0 == "~ Bo");
+        assert!(
+            halfway.iter().all(|n| (n.1 - 0.5).abs() < 1e-3),
+            "{halfway:?}"
+        );
+        assert_eq!(at(30.0 + SIGNATURE_FADE), whole("Bo"));
+        for now in [20.0, 20.0 + SIGNATURE_FADE / 2.0] {
+            assert_eq!(at(now), whole("Ana"), "at {now}");
+        }
+    }
+
+    #[test]
+    fn nothing_moves_at_the_start_of_the_song() {
+        let ctx = with_fonts();
+        let from_zero = SUNG.replace("00:10.00", "00:00.00");
+        for (source, name) in [(SUNG, "~ Artist"), (&from_zero, "~ Ana")] {
+            let lyrics = encore::lyrics::lrc::parse_lrc(source);
+            let singers = performed(&lyrics, &TURNS);
+            for motion in [true, false] {
+                let at = |now| {
+                    let mut all =
+                        signatures(&ctx, now, (&lyrics, &singers), |view| view.motion = motion);
+                    assert_eq!(all.len(), 1);
+                    all.remove(0)
+                };
+                let rest = at(5.0);
+                assert_eq!(rest.galley.text(), name);
+                assert_eq!(rest.opacity_factor, QUIET_ALPHA);
+                for now in [0.0, 0.05, 0.2, 1.0] {
+                    assert!(at(now) == rest, "{name} at {now}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frames_are_asked_for_while_a_name_changes_only() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let singers = performed(&lyrics, &TURNS);
+        let ctx = with_fonts();
+        let written = 30.0 + pen_seconds(&ctx, "Bo");
+        let asks = |now: f64, state: PlayState, motion: bool| {
+            let mut player = player_at(now, None);
+            player.state = state;
+            let view = View {
+                singers: Some(&singers),
+                motion,
+                ..test_view(&player)
+            };
+            // What the frame before asked for is answered first.
+            let mut asked = false;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1840.0, 1000.0));
+                    let up_next = UpNext::new(ui, screen, &view);
+                    let sheet = Sheet::new(ui.painter(), screen, &up_next, &view);
+                    sign(ui.painter(), &sheet, &view, &lyrics, "Artist", 1.0);
+                });
+                output.textures_delta.clear();
+                let root = &output.viewport_output[&egui::ViewportId::ROOT];
+                asked = root.repaint_delay.is_zero();
+            }
+            asked
+        };
+        for (now, moving, still) in [
+            (0.0, false, false),
+            (20.1, false, false),
+            (29.45, false, false),
+            (29.55, true, false),
+            (29.95, true, false),
+            (30.0, true, true),
+            (30.3, true, true),
+            (30.36, true, false),
+            (written - 0.02, true, false),
+            (written + 0.01, false, false),
+            (35.0, false, false),
+        ] {
+            assert_eq!(asks(now, PlayState::Playing, true), moving, "at {now}");
+            assert_eq!(
+                asks(now, PlayState::Playing, false),
+                still,
+                "still at {now}"
+            );
+            assert!(!asks(now, PlayState::Paused, true), "paused at {now}");
+        }
+    }
+
+    #[test]
+    fn a_performer_named_like_the_artist_does_not_change() {
         let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
         let singers = performed(&lyrics, &["Artist", "", "Artist", "Bo", "Bo"]);
         let signatures = Signatures::new(&singers, &lyrics, "Artist");
@@ -3233,19 +3598,51 @@ mod tests {
     }
 
     #[test]
-    fn names_that_change_fast_are_each_shown_in_full() {
+    fn names_that_change_fast_are_each_whole_for_a_moment() {
+        let ctx = with_fonts();
+        let long = "Marigold Fennimore and the Lanterns";
+        for gap in [1.0, 0.1] {
+            let at = |i: usize| 10.0 + i as f64 * gap;
+            let source: String = ["Lanterns over water", "Harbour bells ring", "Boats go by"]
+                .iter()
+                .enumerate()
+                .map(|(i, text)| format!("[00:{:05.2}]{text}\n", at(i)))
+                .collect();
+            let lyrics = encore::lyrics::lrc::parse_lrc(&source);
+            let singers = performed(&lyrics, &["Ana", long, "Cy"]);
+            let song = (&lyrics, &singers);
+            for (i, name) in [(0, "Ana"), (1, long)] {
+                let whole = signature_at(&ctx, at(i) + gap * 0.65, song).expect("whole name");
+                assert_eq!(whole.galley.text(), format!("~ {name}"));
+                assert_eq!(whole.opacity_factor, QUIET_ALPHA);
+                assert!(letters(&whole).iter().all(|ink| *ink == 1.0));
+                let leaving = signature_at(&ctx, at(i) + gap * 0.9, song).expect("fading name");
+                assert!(leaving.opacity_factor < QUIET_ALPHA);
+            }
+            let part = signature_at(&ctx, at(1) + gap * 0.3, song).expect("part of a name");
+            assert!(letters(&part).iter().any(|ink| *ink < 1.0));
+            for i in 0..3 {
+                assert!(signature_at(&ctx, at(i), song).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn of_lines_that_start_together_the_last_one_signs() {
         let lyrics = encore::lyrics::lrc::parse_lrc(
-            "[00:10.00]Lanterns over water\n[00:10.10]Harbour bells are ringing\n\
-             [00:20.00]Paper boats go sailing\n[00:20.00]Nobody remembers\n",
+            "[00:10.00]Lanterns over water\n[00:20.00]Paper boats go sailing\n\
+             [00:20.00]Nobody remembers\n",
         );
-        let singers = performed(&lyrics, &["Ana", "Bo", "Ana", "Cy"]);
+        let singers = performed(&lyrics, &["Bo", "Ana", "Cy"]);
         let signatures = Signatures::new(&singers, &lyrics, "Artist");
-        let before = signatures.at(10.0999);
-        assert!(before.0 == "Ana" && before.1 > 0.99, "{before:?}");
-        assert_eq!(signatures.at(10.1), ("Bo", 0.0, Some("Ana")));
-        // Of lines that start together the last one signs.
-        assert_eq!(signatures.at(20.0), ("Cy", 0.0, Some("Bo")));
-        assert_eq!(signatures.at(21.0), ("Cy", 1.0, None));
+        let turn = Turn {
+            name: "Cy",
+            from: 20.0,
+            until: f64::INFINITY,
+            before: Some("Bo"),
+        };
+        assert_eq!(signatures.at(20.0), turn);
+        assert_eq!(signatures.at(19.9).name, "Bo");
     }
 
     #[test]

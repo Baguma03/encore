@@ -230,13 +230,13 @@ mod tests {
     fn clips_are_signed_by_the_performers_of_the_request() {
         let mut req = request(TextLook::default());
         req.layout = Layout::from_id("handwritten").expect("handwritten");
-        font_of(&frame_fonts(&req), "— Current artist");
+        font_of(&frame_fonts(&req), "~ Current artist");
         let LyricsState::Found(lyrics) = &req.lyrics else {
             panic!("no lyrics");
         };
         let singers = Singers::from_pasted("[Verse: Ana]\nThe active line", lyrics);
         req.singers = Some(Arc::new(singers.expect("performers")));
-        font_of(&frame_fonts(&req), "— Ana");
+        font_of(&frame_fonts(&req), "~ Ana");
     }
 
     #[test]
