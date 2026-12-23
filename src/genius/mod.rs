@@ -55,6 +55,13 @@ pub struct Page {
     pub notes: Vec<Note>,
 }
 
+impl Page {
+    /// Whether it has neither an About text nor notes.
+    pub fn is_empty(&self) -> bool {
+        self.about.is_empty() && self.notes.is_empty()
+    }
+}
+
 /// The sentences of a paragraph.
 pub type Paragraph = Vec<String>;
 
@@ -370,6 +377,16 @@ struct Source {
     lyrics: Option<u64>,
 }
 
+impl Source {
+    fn new(texts: &Texts, lyrics: Option<&Arc<Lyrics>>) -> Self {
+        let synced = lyrics.filter(|lyrics| lyrics.is_synced());
+        Self {
+            texts: texts.number,
+            lyrics: synced.map(|lyrics| singers::fingerprint(lyrics)),
+        }
+    }
+}
+
 /// A page to be built.
 struct Job {
     source: Source,
@@ -505,7 +522,7 @@ impl Shared {
         self.wake.notify_all();
     }
 
-    /// Changes what [`Genius::settled`] or [`Genius::page`] answer.
+    /// Changes what [`Genius::settled`], [`Genius::page`] or [`Genius::has_nothing`] answer.
     fn publish(&self, change: impl FnOnce(&mut State)) {
         self.update(change);
         self.notify();
@@ -542,8 +559,8 @@ impl Genius {
     /// `token` is the file with the access token; without one nothing is ever sent or shown.
     /// Answers are kept in the folder `cache`.
     ///
-    /// `on_ready` is called from the threads whenever [`Self::settled`] or [`Self::page`] can
-    /// give a new answer.
+    /// `on_ready` is called from the threads whenever [`Self::settled`], [`Self::page`] or
+    /// [`Self::has_nothing`] can give a new answer.
     pub fn new(
         token: Option<PathBuf>,
         cache: Option<PathBuf>,
@@ -682,10 +699,7 @@ impl Genius {
             song.texts.clone()?
         };
         let lyrics = lyrics.filter(|lyrics| lyrics.is_synced());
-        let source = Source {
-            texts: texts.number,
-            lyrics: lyrics.map(|lyrics| singers::fingerprint(lyrics)),
-        };
+        let source = Source::new(&texts, lyrics);
 
         let mut state = self.shared.lock();
         if let Some(at) = state.pages.iter().position(|(s, _)| *s == source) {
@@ -707,6 +721,30 @@ impl Genius {
         self.shared.wake.notify_all();
         None
     }
+
+    /// Whether there is a token, accepted or not, and still no text for the page that
+    /// [`Self::page`] gives for the same song and lyrics: the song cannot be looked up, Genius
+    /// does not have it, asking has failed, or the finished page is empty. Not while the song is
+    /// first asked for or its page is built. It starts neither of these.
+    pub fn has_nothing(&self, key: &SongKey, lyrics: Option<&Arc<Lyrics>>) -> bool {
+        let id = Identity::new(key);
+        let state = self.shared.lock();
+        if matches!(state.access, Access::Unknown | Access::Off) {
+            return false;
+        }
+        let Some(id) = id else {
+            return true;
+        };
+        let Some(song) = state.songs.get(&id).filter(|song| song.settled) else {
+            return false;
+        };
+        let Some(texts) = &song.texts else {
+            return true;
+        };
+        state.pages.iter().any(|(source, page)| {
+            source.texts == texts.number && page.is_empty() && *source == Source::new(texts, lyrics)
+        })
+    }
 }
 
 impl Drop for Genius {
@@ -717,7 +755,8 @@ impl Drop for Genius {
 
 /// The thread that asks Genius. It ends when the token is refused.
 fn ask(shared: &Shared, api: &dyn Api) {
-    shared.update(|state| state.access = Access::On);
+    // There is nothing for a song that cannot be looked up from here on.
+    shared.publish(|state| state.access = Access::On);
     while let Some((id, key)) = shared.wait_for(State::next_to_ask) {
         let error = match look_up(api, &key) {
             Ok(found) => {
@@ -1927,6 +1966,158 @@ mod tests {
     }
 
     #[test]
+    fn there_is_nothing_for_a_song_that_genius_does_not_have() {
+        let rig = Rig::new();
+        rig.add("Harbour", "About.");
+        let (absent, cached) = (by_nora("Lighthouse"), by_nora("Cached"));
+        rig.cache(&cached, None, 1);
+        let nothing = |song: &SongKey| {
+            [None, Some(synced(LINES))]
+                .map(|lyrics| rig.genius().has_nothing(song, lyrics.as_ref()))
+        };
+        rig.hang(Some("/search"));
+        assert_eq!(nothing(&absent), [false; 2], "never requested");
+        rig.start_asking(&absent);
+        assert_eq!(nothing(&absent), [false; 2], "first asked for");
+        rig.hang(None);
+        rig.look_up(&absent);
+        assert_eq!(nothing(&absent), [true; 2]);
+        rig.look_up(&cached);
+        assert_eq!(nothing(&cached), [true; 2]);
+        // It does not matter whether the song is still wanted.
+        rig.frame(&[]);
+        assert_eq!(nothing(&absent), [true; 2]);
+    }
+
+    #[test]
+    fn there_is_nothing_after_a_failure_until_texts_are_there() {
+        for (status, wait) in [(500, RETRY_FAILED), (429, RETRY_BUSY)] {
+            let rig = Rig::new();
+            rig.add("Harbour", "About.");
+            rig.set_status(status);
+            let song = by_nora("Harbour");
+            let nothing = || rig.genius().has_nothing(&song, None);
+            rig.hang(Some("/search"));
+            rig.start_asking(&song);
+            assert!(!nothing());
+            rig.hang(None);
+            rig.look_up(&song);
+            assert!(nothing());
+
+            // Asked for again, once in vain.
+            for (status, found) in [(status, false), (0, true)] {
+                rig.advance(wait);
+                rig.hang(Some("/search"));
+                rig.start_asking(&song);
+                assert_eq!(rig.step(&song), Some(Step::Asking));
+                assert!(nothing());
+                rig.set_status(status);
+                rig.hang(None);
+                rig.wait_until("the answer", || rig.is_idle());
+                assert_eq!(nothing(), !found);
+            }
+            // Neither while the page is built nor with it.
+            assert_eq!(rig.genius().page(&song, None), None);
+            assert!(!nothing());
+            assert_eq!(about(&rig.page(&song, None)), "About.");
+            assert!(!nothing());
+        }
+    }
+
+    #[test]
+    fn an_outdated_answer_with_texts_counts_when_asking_fails() {
+        for status in [500, 429, 401] {
+            let rig = Rig::new();
+            let (song, missed) = (by_nora("Harbour"), by_nora("Lighthouse"));
+            rig.cache(&song, Some("Old."), 31);
+            rig.cache(&missed, None, 8);
+            rig.set_status(status);
+            for (song, nothing) in [(&song, false), (&missed, true)] {
+                rig.look_up(song);
+                assert_eq!(rig.genius().has_nothing(song, None), nothing, "{status}");
+            }
+            assert_eq!(about(&rig.page(&song, None)), "Old.");
+            assert!(!rig.genius().has_nothing(&song, None));
+        }
+    }
+
+    #[test]
+    fn there_is_nothing_new_with_a_refused_token() {
+        let rig = Rig::new();
+        rig.set_status(401);
+        let (first, later) = (by_nora("Harbour"), by_nora("Lighthouse"));
+        let cached = by_nora("Cached");
+        rig.cache(&cached, Some("Cached."), 1);
+        for song in [&first, &later, &cached] {
+            assert!(!rig.genius().has_nothing(song, None));
+            rig.look_up(song);
+        }
+        assert!(rig.genius().has_nothing(&first, None) && rig.genius().has_nothing(&later, None));
+        assert!(!rig.genius().has_nothing(&cached, None));
+        assert!(rig.genius().has_nothing(&key("", "Harbour", ""), None));
+        assert_eq!(rig.searches().len(), 1);
+    }
+
+    #[test]
+    fn there_is_nothing_for_songs_that_cannot_be_looked_up_once_the_token_is_read() {
+        let songs = [key("", "Harbour", "Tides"), key("Nora Vale", "", "Tides")];
+        for has_token in [true, false] {
+            let rig = Rig::without_token();
+            let nothing = || songs.each_ref().map(|s| rig.genius().has_nothing(s, None));
+            assert_eq!(nothing(), [false; 2]);
+            assert_eq!(rig.ready(), 0);
+            rig.token.send(has_token).unwrap();
+            // Told by `on_ready`, as nothing else follows.
+            rig.wait_until("the token", || rig.ready() == 1);
+            assert_eq!(nothing(), [has_token; 2]);
+            // Without a token there never is an answer.
+            let song = by_nora("Harbour");
+            rig.look_up(&song);
+            assert_eq!(rig.genius().has_nothing(&song, None), has_token);
+        }
+    }
+
+    #[test]
+    fn there_is_nothing_with_an_empty_page_for_the_lyrics() {
+        let rig = Rig::new();
+        let song = by_nora("Harbour");
+        rig.add("Harbour", "");
+        rig.look_up(&song);
+        let nothing = |lyrics| rig.genius().has_nothing(&song, lyrics);
+        let (noted, other) = (synced(LINES), synced(["Nobody sings this"]));
+        // Asking builds no page.
+        for lyrics in [None, Some(&noted), Some(&other)] {
+            assert!(!nothing(lyrics));
+        }
+        assert!(rig.is_idle() && rig.genius().shared.lock().pages.is_empty());
+
+        // Its only annotation is on a line of one of them.
+        assert_eq!(rig.page(&song, Some(&noted)).notes.len(), 1);
+        assert!(!nothing(Some(&noted)) && !nothing(Some(&other)) && !nothing(None));
+        assert!(rig.page(&song, Some(&other)).is_empty());
+        assert!(nothing(Some(&other)) && !nothing(Some(&noted)) && !nothing(None));
+        assert!(rig.page(&song, None).is_empty());
+        assert!(nothing(None) && !nothing(Some(&noted)));
+        // Plain lyrics have the page without any.
+        let plain = Arc::new(Lyrics::Plain(LINES.map(String::from).to_vec()));
+        assert!(nothing(Some(&plain)));
+        assert!(rig.is_idle());
+
+        // Dropped from the kept pages, it is one to be built.
+        rig.genius().shared.lock().pages.clear();
+        assert!(!nothing(None));
+        assert_eq!(rig.genius().page(&song, None), None);
+        assert!(rig.page(&song, None).is_empty() && nothing(None));
+
+        // The About text alone is enough.
+        let about = by_nora("About");
+        rig.cache(&about, Some("About."), 1);
+        rig.look_up(&about);
+        assert!(rig.page(&about, Some(&other)).notes.is_empty());
+        assert!(!rig.genius().has_nothing(&about, Some(&other)));
+    }
+
+    #[test]
     fn latest_request_goes_first() {
         let rig = Rig::without_token();
         for title in ["One", "Two", "Three", "Four"] {
@@ -2431,11 +2622,12 @@ mod tests {
         rig.genius().request(&by_nora("Slow"));
         rig.wait_until("the search", || rig.searches().len() == 2);
         rig.genius().request(&by_nora("Never asked for"));
-        rig.wait_until("the first song", || rig.ready() == 1);
+        // The token and the song.
+        rig.wait_until("the first song", || rig.ready() == 2);
         rig.genius = None;
         rig.hang(None);
         rig.gone.recv_timeout(PATIENCE).unwrap();
         assert_eq!(rig.searches().len(), 2);
-        assert_eq!(rig.ready(), 1);
+        assert_eq!(rig.ready(), 2);
     }
 }

@@ -131,6 +131,8 @@ pub struct View<'a> {
     pub singers: Option<&'a Singers>,
     /// The annotations and the About text of the song, for the layouts that show them.
     pub notes: Option<&'a Page>,
+    /// Whether it is known that Genius has neither for the song.
+    pub notes_missing: bool,
     /// Wall-clock time shown by the clock.
     pub now: chrono::DateTime<chrono::Local>,
     /// Off-screen rendering for exports: no clock, no hover effects and no interaction, and
@@ -585,6 +587,7 @@ mod tests {
                         lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
                         singers: None,
                         notes: None,
+                        notes_missing: false,
                         now,
                         capture: env("CAPTURE").is_some(),
                         motion: false,

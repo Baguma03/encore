@@ -22,6 +22,16 @@ Every text stays for as long as it takes to read, at 18 characters a second and 
 
 Both kinds end with the credit "Genius". Clicking it opens the song's page on genius.com in the default browser, through `xdg-open`, and does not pause the song; under the pointer it is as clear as the text. When Genius gave no address for the song, it is plain text.
 
+## Drawings in place of missing notes
+When Genius has nothing for the song, the small drawings that pass the time [before the first line](layouts.md) take turns in the place of the notes, at about half their usual strength. That is the case when:
+- the song was not found, or has no artist or title to look it up by;
+- it has neither an About text nor an annotation that could be placed on the lyrics;
+- it could not be asked for: without a connection, after too many requests, or because Genius refused the token.
+
+There are none without a token, while the song or its lyrics are still looked up, or when there are texts that find no time to show. In [exported clips](export.md) and in windows without notes there are none either.
+
+They begin 2 seconds after the drawing before the first line has gone, or 0.4 seconds into the song where there is none. Each has 40 seconds, then the next one follows, starting with the one after the song's own. When less than 15 seconds would be left for the last one, the one before it stays until the end of the song. When a later attempt finds texts, the drawing fades out before they appear. With motion off (`b`), the first drawing stands still for the whole song.
+
 ## Which annotations are used
 Only annotations that the artist wrote or confirmed, or that Genius marks as accepted, are used, one for each annotated passage. Web addresses, picture captions and quotations introduced by a colon are left out of the texts.
 

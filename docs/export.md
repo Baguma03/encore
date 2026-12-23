@@ -20,7 +20,7 @@ The **Style** chips (**Encore Classic**, **Classic**, **Vibrant**, **Blend** and
 - **Artist background**: the artist image as the background; it starts at the live setting of the chosen style's layout and is disabled for the Blend and Handwritten styles, which have no artist background, and, with a note, when the [artists folder](artist-backgrounds.md) has no image for the song's artist.
 - **Album colours**: [album colours](layouts.md#album-colours), taken from the artist image when it is the clip's background and from the cover otherwise, or the plain look when off.
 
-Handwritten clips are signed as the display is, with the [performers](lyrics.md#performers) saved for the lyrics or else the artist's name, and have the display's drawing where they show the time before the first line. They carry no [Genius notes](genius.md), neither annotations nor the About text, though the lyrics of a 16:9 clip keep to the left half as in a wide window.
+Handwritten clips are signed as the display is, with the [performers](lyrics.md#performers) saved for the lyrics or else the artist's name, and have the display's drawing where they show the time before the first line. They carry no [Genius notes](genius.md), neither annotations nor the About text, and no drawings in their place, though the lyrics of a 16:9 clip keep to the left half as in a wide window.
 
 Encore Classic clips also follow the display's skip-button setting (`s`), and every clip sets its text as the display does when the panel opens: in the [display font](layouts.md#display-font) with its [text sizes](configuration.md#text-sizes), and with the [Up next card's](configuration.md#up-next-card) font and size. Sizes are multipliers, so they look the same at every format's resolution.
 

@@ -795,6 +795,7 @@ impl App {
             lyrics: lyrics.state.clone(),
             singers: lyrics.singers.as_deref(),
             notes: None,
+            notes_missing: false,
             now: chrono::Local::now(),
             capture: false,
             motion: self.motion,
@@ -825,8 +826,13 @@ impl App {
         }
         let page = query
             .page
-            .and_then(|(song, lyrics)| self.genius.page(&song, lyrics.as_ref()));
+            .as_ref()
+            .and_then(|(song, lyrics)| self.genius.page(song, lyrics.as_ref()));
         view.notes = page.as_deref();
+        view.notes_missing = query
+            .page
+            .as_ref()
+            .is_some_and(|(song, lyrics)| self.genius.has_nothing(song, lyrics.as_ref()));
         let cmd = (self.layout.draw)(ui, &view);
         // The panels' backdrops and the shortcuts overlay block clicks; this guards against any
         // that slip through.
@@ -1343,6 +1349,7 @@ mod tests {
             lyrics,
             singers: None,
             notes: None,
+            notes_missing: false,
             now: Default::default(),
             capture: false,
             motion: true,

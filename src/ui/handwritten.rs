@@ -8,7 +8,8 @@
 //! match the display. The page is signed by whoever sings the line, or by the song's artist when
 //! that is not known. A small drawing passes the time before the first line of synced lyrics where
 //! that is long enough. In wide windows everything below the title and artist keeps to the left half,
-//! and notes about the song are printed on the right one.
+//! and notes about the song are printed on the right one, where small drawings take turns when
+//! Genius has nothing about it.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -27,6 +28,7 @@ use encore::lyrics::{singers, Lyrics, LyricsState, Singers};
 
 use super::backdrop::grain;
 use super::classic;
+use super::doodles::Place;
 use super::flowing_lyrics::{trio_scale, SIDE_SCALE, STACK_SCROLL};
 use super::fonts::HANDWRITING;
 use super::scheme::{contrast, from_hsl, mix, to_hsl, Ink};
@@ -283,15 +285,21 @@ fn draw_page<'a>(ui: &mut egui::Ui, view: &View<'a>) -> Option<Click<'a>> {
             sign(&painter, &sheet, view, lyrics, &song.artist, 1.0 - written);
         }
     }
-    let stay = on_page
-        .first
-        .filter(|_| has_lyrics(view))
-        .and_then(|first| doodles::Stay::before(first, doodles::of_song(song)));
-    let place = id.with("before-the-lyrics");
+    let has_notes =
+        is_wide(screen.size()) && !view.capture && view.player.state != PlayState::Stopped;
+    let notes_area = notes_area(screen, &sheet, &up_next, view);
+    let first = on_page.first.filter(|_| has_lyrics(view));
+    let is_bare = has_notes && view.notes_missing && view.notes.is_none_or(Page::is_empty);
+    let plan = doodles::Plan::new(song, first, is_bare, view.motion);
     let now = view.player.elapsed().as_secs_f64();
-    if let Some((stay, shown)) = doodles::showing(ui.ctx(), place, song, stay, now) {
-        let alpha = shown * (1.0 - written);
-        doodles::paint(&painter, sheet.page, unit, view, stay, alpha);
+    let drawing = doodles::showing(ui.ctx(), id.with("drawings"), song, plan, now);
+    if let Some((stay, shown)) = drawing {
+        let paint = |area, alpha| doodles::paint(&painter, area, unit, view, stay, alpha);
+        match stay.place {
+            Place::Lyrics => paint(sheet.page, shown * (1.0 - written)),
+            Place::Notes if has_notes => paint(notes_area, shown),
+            Place::Notes => {}
+        }
     }
     up_next.paint(
         &painter,
@@ -299,14 +307,12 @@ fn draw_page<'a>(ui: &mut egui::Ui, view: &View<'a>) -> Option<Click<'a>> {
         &up_next::Colors::from_ink(&ink, QUIET_ALPHA, 0.0),
     );
 
-    let has_notes =
-        is_wide(screen.size()) && !view.capture && view.player.state != PlayState::Stopped;
-    let page = view.notes.filter(|_| has_notes);
+    // Notes wait until a drawing in their place has gone.
+    let is_free = drawing.is_none_or(|(stay, _)| stay.place != Place::Notes);
+    let page = view.notes.filter(|_| has_notes && is_free);
     let arrived = notes_arrived(ui.ctx(), id.with("notes"), page);
-    let credit = page.and_then(|_| {
-        let area = notes_area(screen, &sheet, &up_next, view);
-        notes::paint(ui, area, on_page.level, unit, view, arrived)
-    });
+    let credit =
+        page.and_then(|_| notes::paint(ui, notes_area, on_page.level, unit, view, arrived));
 
     credit.map(Click::Credit).or_else(background_click)
 }
@@ -4046,6 +4052,510 @@ mod tests {
         }
     }
 
+    /// The shapes on the left and on the right half of a page of this width that belong to a
+    /// drawing, where the lyrics are not highlighted.
+    fn halves(shapes: &[ClippedShape], width: f32) -> [Vec<&Mesh>; 2] {
+        let is_left = |mesh: &&Mesh| mesh.calc_bounds().center().x < width / 2.0;
+        let (left, right) = doodle(shapes).into_iter().partition(is_left);
+        [left, right]
+    }
+
+    /// How much of the ink the strongest line among `meshes` has over the page of a song without
+    /// art.
+    fn strength(meshes: &[&Mesh]) -> f32 {
+        let [page, ink] = [PLAIN_PAPER, INK].map(|c| f32::from(c.r()));
+        let vertices = meshes.iter().flat_map(|m| &m.vertices);
+        let of = |colour: Color32| {
+            let covered = page * f32::from(colour.a()) / 255.0;
+            (f32::from(colour.r()) - covered) / (ink - page)
+        };
+        vertices.map(|v| of(v.color)).fold(0.0, f32::max)
+    }
+
+    /// The number of the drawing that `meshes`, all of its shapes without the cover, belong to.
+    /// The record's grooves come first and have one middle, and only the whale has stars.
+    fn number_of(meshes: &[&Mesh]) -> usize {
+        let middle = |mesh: &Mesh| mesh.calc_bounds().center();
+        if middle(meshes[0]).distance(middle(meshes[1])) < 5.0 {
+            return 0;
+        }
+        let is_star = |mesh: &&&Mesh| mesh.calc_bounds().size().max_elem() < 25.0;
+        if meshes.iter().filter(is_star).count() > 8 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// A view as [`before_view`] gives it of a song about which Genius has nothing.
+    fn missing_view(player: &PlayerState, lyrics: LyricsState) -> View<'_> {
+        View {
+            notes_missing: true,
+            ..before_view(player, lyrics, LyricsWriting::Ahead)
+        }
+    }
+
+    /// Lyrics that leave no time for a drawing before them.
+    fn at_once() -> LyricsState {
+        sung_from(1, "Lanterns over water")
+    }
+
+    /// The opacity of the drawings on the left and the right half and of the note.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Shown {
+        left: f32,
+        right: f32,
+        note: Option<f32>,
+    }
+
+    /// What shows in frames 0.05 s apart by the clock, the first at `from` seconds into the song
+    /// with the drawing of this number, each with a view that `change` has changed. No frame has
+    /// two drawings, or a drawing and a note on the right. Genius has `page`, or nothing.
+    fn both_by_the_clock(
+        ctx: &egui::Context,
+        page: Option<&Page>,
+        number: usize,
+        from: f64,
+        frames: u32,
+        change: impl Fn(&mut View),
+    ) -> Vec<Shown> {
+        let start = ctx.input(|i| i.time) + 0.05;
+        let frame = |i| {
+            let passed = f64::from(i) * 0.05;
+            let player = player_with(number, from + passed, Some(200.0));
+            let mut view = missing_view(&player, sung_from(30, "Lanterns over water"));
+            view.notes = page;
+            view.notes_missing = page.is_none();
+            change(&mut view);
+            let shapes = drawn(ctx, WIDE, start + passed, &view);
+            let [left, right] = halves(&shapes, WIDE.x);
+            assert!(left.is_empty() || right.is_empty(), "two drawings at {i}");
+            assert!(right.is_empty() || note(&shapes).is_none(), "both at {i}");
+            Shown {
+                left: strength(&left),
+                right: strength(&right),
+                note: headed(&shapes).map(|(_, shown)| shown),
+            }
+        };
+        (0..frames).map(frame).collect()
+    }
+
+    #[test]
+    fn drawings_show_in_place_of_missing_notes() {
+        let ctx = with_fonts();
+        let plain = Lyrics::Plain(vec!["Lanterns over water".into(), "Harbour bells".into()]);
+        for number in 0..doodles::count() {
+            // Without synced lyrics after a long intro they begin at 0.4 s.
+            for (lyrics, enabled) in [
+                (at_once(), true),
+                (sung_from(6, "Lanterns over water"), true),
+                (LyricsState::Found(Arc::new(plain.clone())), true),
+                (LyricsState::NotFound, true),
+                (sung_from(30, "Lanterns over water"), false),
+            ] {
+                let displays = [with_fonts(), with_fonts()];
+                let at = |now: f64, missing: bool| {
+                    let ctx = &displays[usize::from(missing)];
+                    let player = player_with(number, now, Some(200.0));
+                    let mut view = missing_view(&player, lyrics.clone());
+                    view.lyrics_enabled = enabled;
+                    view.notes_missing = missing;
+                    let shapes = drawn(ctx, WIDE, 0.0, &view);
+                    let [left, right] = halves(&shapes, WIDE.x);
+                    assert!(left.is_empty(), "{lyrics:?} at {now}");
+                    let shown = strength(&right);
+                    (shown, (shown > 0.0).then(|| number_of(&right)))
+                };
+                assert_eq!(at(0.39, true), (0.0, None));
+                for (now, turn) in [(3.0, 1), (20.0, 1), (39.0, 1), (43.0, 2), (83.0, 3)] {
+                    let (shown, which) = at(now, true);
+                    assert!((shown - 0.55).abs() < 0.01, "{shown} at {now}");
+                    assert_eq!(which, Some((number + turn) % 3), "{number} at {now}");
+                    // Whatever the reason, without the answer there is nothing.
+                    assert_eq!(at(now, false), (0.0, None), "{now}");
+                }
+                assert!((at(39.8, true).0 - 0.275).abs() < 0.02);
+            }
+            // After the one on the left, which is as strong as ever.
+            let mut turned = 0;
+            for i in 0..100 {
+                let now = 24.0 + f64::from(i) * 0.1;
+                let player = player_with(number, now, Some(200.0));
+                let view = missing_view(&player, sung_from(30, "Lanterns over water"));
+                let shapes = drawn(&ctx, WIDE, 0.0, &view);
+                let [left, right] = halves(&shapes, WIDE.x);
+                assert!(left.is_empty() || right.is_empty(), "{now}");
+                turned += u32::from(left.is_empty() && right.is_empty());
+                if i == 0 {
+                    assert!(strength(&left) > 0.99);
+                }
+                if i == 99 {
+                    assert_eq!(number_of(&right), (number + 1) % 3);
+                    assert!((strength(&right) - 0.55).abs() < 0.01);
+                }
+            }
+            assert!((19..=24).contains(&turned), "{turned} tenths between them");
+        }
+    }
+
+    #[test]
+    fn only_a_page_without_texts_leaves_room_for_drawings() {
+        let empty = Page {
+            about: vec![],
+            notes: vec![],
+            ..notes_page(true)
+        };
+        let about = Page {
+            notes: vec![],
+            ..notes_page(true)
+        };
+        // Its notes come later than 0:05, and nothing shows until then.
+        let noted = notes_page(false);
+        let both = notes_page(true);
+        for number in 0..doodles::count() {
+            for (page, missing, drawing, printed) in [
+                (None, true, true, false),
+                (None, false, false, false),
+                (Some(&empty), true, true, false),
+                (Some(&empty), false, false, false),
+                // An answer that has changed since the page was asked for makes no difference.
+                (Some(&about), true, false, true),
+                (Some(&about), false, false, true),
+                (Some(&noted), true, false, false),
+                (Some(&noted), false, false, false),
+                (Some(&both), true, false, true),
+            ] {
+                let player = player_with(number, 5.0, Some(200.0));
+                let mut view = missing_view(&player, at_once());
+                view.notes = page;
+                view.notes_missing = missing;
+                let shapes = drawn(&with_fonts(), WIDE, 0.0, &view);
+                let case = format!("{page:?} {missing}");
+                assert_eq!(!halves(&shapes, WIDE.x)[1].is_empty(), drawing, "{case}");
+                assert_eq!(note(&shapes).is_some(), printed, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn drawings_in_place_of_notes_need_a_wide_window_and_a_song() {
+        for number in 0..doodles::count() {
+            let shown = |size: Vec2, state: PlayState, capture: bool| {
+                let mut player = player_with(number, 10.0, Some(200.0));
+                player.state = state;
+                let mut view = missing_view(&player, at_once());
+                view.capture = capture;
+                !doodle(&drawn(&with_fonts(), size, 0.0, &view)).is_empty()
+            };
+            for size in [WIDE, Vec2::new(1440.0, 1080.0), Vec2::new(2560.0, 1080.0)] {
+                assert!(shown(size, PlayState::Playing, false), "{size}");
+                assert!(shown(size, PlayState::Paused, false), "{size}");
+                assert!(!shown(size, PlayState::Playing, true), "{size}");
+                assert!(!shown(size, PlayState::Stopped, false), "{size}");
+            }
+            for size in [
+                Vec2::new(1290.0, 1080.0),
+                Vec2::splat(1080.0),
+                Vec2::new(1080.0, 1920.0),
+            ] {
+                assert!(!shown(size, PlayState::Playing, false), "{size}");
+            }
+            // One on the page is gone at once in a window that has become narrow.
+            let ctx = with_fonts();
+            let player = player_with(number, 10.0, Some(200.0));
+            let view = missing_view(&player, at_once());
+            assert!(!doodle(&drawn(&ctx, WIDE, 0.0, &view)).is_empty());
+            let tall = drawn(&ctx, Vec2::new(1080.0, 1920.0), 0.05, &view);
+            assert!(doodle(&tall).is_empty());
+        }
+    }
+
+    #[test]
+    fn drawings_in_place_of_notes_change_nothing_else_and_keep_to_their_area() {
+        for number in 0..doodles::count() {
+            for size in [WIDE, Vec2::new(1440.0, 1080.0), Vec2::new(2560.0, 1080.0)] {
+                for card in [1.0, 3.0] {
+                    let displays = [with_fonts(), with_fonts(), with_fonts()];
+                    for now in [5.0, 38.0, 60.0] {
+                        let mut player = player_with(number, now, Some(200.0));
+                        player.next = player.current.clone();
+                        let mut view = missing_view(&player, at_once());
+                        view.lyrics_writing = LyricsWriting::Highlight;
+                        view.up_next_size = card;
+                        let (up_next, sheet) = laid_out(&displays[0], size, &view);
+                        let screen = Rect::from_min_size(Pos2::ZERO, size);
+                        let area = notes_area(screen, &sheet, &up_next, &view);
+                        let mut with = drawn(&displays[1], size, 0.0, &view);
+                        view.notes_missing = false;
+                        let without = drawn(&displays[2], size, 0.0, &view);
+                        let is_drawing = |s: &ClippedShape| match &s.shape {
+                            egui::Shape::Mesh(mesh) => {
+                                let bounds = mesh.calc_bounds();
+                                bounds.center().x > size.x / 2.0 && area.contains_rect(bounds)
+                            }
+                            _ => false,
+                        };
+                        let all = with.len();
+                        with.retain(|s| !is_drawing(s));
+                        assert!(all > with.len() + 5, "{number} {size} {now}");
+                        assert!(with == without, "{number} {size} {card} {now}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drawings_in_place_of_notes_follow_the_position_alone() {
+        let ctx = with_fonts();
+        let at = |ctx: &egui::Context, now: f64, time: f64, motion: bool| {
+            let player = player_with(1, now, Some(200.0));
+            let mut view = missing_view(&player, at_once());
+            view.motion = motion;
+            let shapes = drawn(ctx, WIDE, time, &view);
+            let meshes = halves(&shapes, WIDE.x)[1].clone();
+            meshes.into_iter().cloned().collect::<Vec<_>>()
+        };
+        // Into both sides of a change, back over it, to the end and past it.
+        for (i, now) in [20.0, 39.9, 40.5, 40.8, 39.7, 90.0, 199.5, 250.0, 5.0, 5.0]
+            .into_iter()
+            .enumerate()
+        {
+            let seen = at(&ctx, now, i as f64 * 0.05, true);
+            assert!(seen == at(&with_fonts(), now, 0.0, true), "{now}");
+            assert_eq!(seen.is_empty(), now == 250.0, "{now}");
+        }
+        // Without motion one picture stays through the times of the changes.
+        let ctx = with_fonts();
+        let rest = at(&ctx, 5.0, 0.0, false);
+        assert!(!rest.is_empty());
+        for (i, now) in [5.1, 39.9, 40.5, 100.0, 198.0].into_iter().enumerate() {
+            assert!(at(&ctx, now, 1.0 + i as f64, false) == rest, "{now}");
+        }
+        let half = at(&with_fonts(), 0.7, 0.0, false);
+        assert!((strength(&half.iter().collect::<Vec<_>>()) - 0.275).abs() < 0.02);
+    }
+
+    #[test]
+    fn an_answer_that_arrives_late_fades_in_the_drawing_whose_turn_it_is() {
+        for number in 0..doodles::count() {
+            for (now, turn) in [(20.0, 1), (60.0, 2)] {
+                let ctx = with_fonts();
+                let change = |missing: bool| {
+                    move |view: &mut View| {
+                        view.lyrics = at_once();
+                        view.notes_missing = missing;
+                    }
+                };
+                let before = both_by_the_clock(&ctx, None, number, now, 10, change(false));
+                assert!(before.iter().all(|s| s.right == 0.0));
+                let after = both_by_the_clock(&ctx, None, number, now + 0.5, 20, change(true));
+                let seen: Vec<f32> = after.iter().map(|s| s.right).collect();
+                assert_eq!(seen[0], 0.0);
+                assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+                assert!((seen[6] - 0.275).abs() < 0.03, "{seen:?}");
+                assert!((seen[13] - 0.55).abs() < 0.01, "{seen:?}");
+                let player = player_with(number, now + 2.0, Some(200.0));
+                let view = missing_view(&player, at_once());
+                let time = ctx.input(|i| i.time) + 0.05;
+                let shapes = drawn(&ctx, WIDE, time, &view);
+                assert_eq!(number_of(&halves(&shapes, WIDE.x)[1]), (number + turn) % 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawing_and_a_note_change_places_one_after_the_other() {
+        let page = notes_page(true);
+        for number in 0..doodles::count() {
+            // Also in the middle of a change of turns.
+            for now in [50.0, 39.6] {
+                let ctx = with_fonts();
+                let lyrics = |view: &mut View| view.lyrics = at_once();
+                let before = both_by_the_clock(&ctx, None, number, now - 2.0, 40, lyrics);
+                assert!(before.iter().all(|s| s.note.is_none()));
+                assert!(before[0].right > 0.54);
+                // Texts arrive: the drawing goes, and the note comes after it.
+                let found = both_by_the_clock(&ctx, Some(&page), number, now, 30, lyrics);
+                let come = found.iter().position(|s| s.note.is_some()).expect("note");
+                assert!((7..=8).contains(&come), "{found:?}");
+                let (going, coming) = found.split_at(come);
+                assert!(going.windows(2).all(|w| w[0].right >= w[1].right));
+                assert!(going[3].right > 0.0, "{going:?}");
+                assert!(coming.iter().all(|s| s.right == 0.0));
+                let notes: Vec<f32> = coming.iter().filter_map(|s| s.note).collect();
+                assert_eq!((notes.len(), notes[0]), (coming.len(), 0.0));
+                assert!(notes.windows(2).all(|w| w[0] <= w[1]), "{notes:?}");
+                assert!(
+                    (0.2..0.8).contains(&notes[6]) && notes[14] == 1.0,
+                    "{notes:?}"
+                );
+                // They are gone again, and the drawing comes.
+                let gone = both_by_the_clock(&ctx, None, number, now + 5.0, 20, lyrics);
+                assert!(gone.iter().all(|s| s.note.is_none()));
+                assert_eq!(gone[0].right, 0.0);
+                assert!(gone.windows(2).all(|w| w[0].right <= w[1].right));
+                assert!((gone[6].right - 0.275).abs() < 0.03, "{gone:?}");
+                assert!(gone[13].right > 0.54, "{gone:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paused_song_changes_from_a_drawing_to_a_note() {
+        let page = notes_page(true);
+        let ctx = with_fonts();
+        let player = player_with(1, 5.0, Some(200.0));
+        let mut time = 0.0;
+        let mut frame = |found: bool| {
+            time += 0.05;
+            let mut view = missing_view(&player, at_once());
+            if found {
+                view.notes = Some(&page);
+                view.notes_missing = false;
+            }
+            let (shapes, asks) = drawn_and_asks(&ctx, time, &view);
+            let right = !halves(&shapes, WIDE.x)[1].is_empty();
+            assert!(!right || note(&shapes).is_none());
+            (right, headed(&shapes).map(|h| h.1), asks)
+        };
+        let settled = (0..40).map(|_| frame(false)).last().expect("frame");
+        assert_eq!(settled, (true, None, false));
+        // Every frame on the way asks for the next one, and the last one does not.
+        for i in 0..40 {
+            let (_, note, asks) = frame(true);
+            assert!(asks || note == Some(1.0), "frame {i}");
+        }
+        assert_eq!(frame(true), (false, Some(1.0), false));
+    }
+
+    #[test]
+    fn switching_lyrics_in_the_intro_never_shows_two_drawings() {
+        for number in 0..doodles::count() {
+            // Without lyrics Genius may have to build the page for them first.
+            for known in [true, false] {
+                let ctx = with_fonts();
+                let off = |view: &mut View| view.lyrics_enabled = false;
+                let first = both_by_the_clock(&ctx, None, number, 8.0, 3, |_| {});
+                assert!(first[2].left > 0.99 && first[2].right == 0.0);
+                if !known {
+                    let waiting = both_by_the_clock(&ctx, None, number, 8.15, 2, |view| {
+                        view.lyrics_enabled = false;
+                        view.notes_missing = false;
+                    });
+                    assert!(waiting[1].left > 0.0);
+                }
+                let seen = both_by_the_clock(&ctx, None, number, 8.25, 30, off);
+                let come = seen.iter().position(|s| s.right > 0.0).expect("drawing");
+                assert!((5..=10).contains(&come), "{seen:?}");
+                assert!(seen[0].left > 0.0 && seen[come - 1].left == 0.0);
+                assert!(seen.windows(2).all(|w| w[0].left >= w[1].left));
+                assert!(seen[come..].windows(2).all(|w| w[0].right <= w[1].right));
+                assert!((seen[29].right - 0.55).abs() < 0.01, "{seen:?}");
+                // And back.
+                let seen = both_by_the_clock(&ctx, None, number, 10.0, 30, |_| {});
+                let come = seen.iter().position(|s| s.left > 0.0).expect("drawing");
+                assert!((7..=11).contains(&come), "{seen:?}");
+                assert!(seen[0].right > 0.5 && seen[come - 1].right == 0.0);
+                assert!(seen[come..].windows(2).all(|w| w[0].left <= w[1].left));
+                assert!(seen[29].left > 0.99 && seen[29].right == 0.0, "{seen:?}");
+                // Switched on again at once, the one that was going comes back.
+                both_by_the_clock(&ctx, None, number, 12.0, 3, off);
+                let back = both_by_the_clock(&ctx, None, number, 12.15, 14, |_| {});
+                assert!(back.iter().all(|s| s.right == 0.0 && s.left > 0.0));
+                assert!(back[13].left > 0.99, "{back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_to_a_song_that_is_waited_for_takes_the_drawing_away_at_once() {
+        for number in 0..doodles::count() {
+            let ctx = with_fonts();
+            let shown = both_by_the_clock(&ctx, None, number, 60.0, 3, |_| {});
+            assert!(shown[2].right > 0.54);
+            let next = player_with((number + 1) % doodles::count(), 0.0, Some(100.0));
+            let mut view = missing_view(&next, LyricsState::Loading);
+            view.notes_missing = false;
+            let time = ctx.input(|i| i.time) + 0.05;
+            assert!(doodle(&drawn(&ctx, WIDE, time, &view)).is_empty());
+        }
+    }
+
+    /// The shapes of a frame drawn `time` seconds after the start, and whether it asks for the
+    /// next one at once.
+    fn drawn_and_asks(ctx: &egui::Context, time: f64, view: &View) -> (Vec<ClippedShape>, bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WIDE)),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| draw(ui, view));
+        });
+        output.textures_delta.clear();
+        let root = &output.viewport_output[&egui::ViewportId::ROOT];
+        (output.shapes, root.repaint_delay.is_zero())
+    }
+
+    #[test]
+    fn a_drawing_in_place_of_notes_asks_for_frames_around_a_change_only() {
+        for number in 0..doodles::count() {
+            for motion in [true, false] {
+                let ctx = with_fonts();
+                let mut time = 0.0;
+                let mut asks = |now: f64, state: PlayState, missing: bool, frames: u32| {
+                    let mut asked = false;
+                    for _ in 0..frames {
+                        time += 0.05;
+                        let mut player = player_with(number, now, Some(200.0));
+                        player.state = state;
+                        let mut view = missing_view(&player, LyricsState::NotFound);
+                        view.motion = motion;
+                        view.notes_missing = missing;
+                        asked = drawn_and_asks(&ctx, time, &view).1;
+                    }
+                    asked
+                };
+                let playing = PlayState::Playing;
+                // Long enough for everything else to settle. The title is written by then.
+                asks(20.0, playing, true, 40);
+                for now in [20.0, 39.0, 41.6, 60.0, 78.9] {
+                    assert!(!asks(now, playing, true, 3), "{now}");
+                }
+                for now in [39.5, 40.2, 40.6, 41.2, 79.5] {
+                    assert_eq!(asks(now, playing, true, 3), motion, "{now}");
+                    assert!(!asks(now, PlayState::Paused, true, 3), "{now}");
+                }
+                assert!(asks(199.5, playing, true, 3));
+                // A fade by the clock runs to its end also while paused.
+                for state in [playing, PlayState::Paused] {
+                    assert!(!asks(20.0, state, true, 3));
+                    assert!(asks(20.0, state, false, 3));
+                    assert!(!asks(20.0, state, false, 20));
+                    assert!(asks(20.0, state, true, 3));
+                    assert!(!asks(20.0, state, true, 20));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_drawing_in_place_of_notes_pauses() {
+        for number in 0..doodles::count() {
+            let player = player_with(number, 20.0, Some(200.0));
+            let view = missing_view(&player, at_once());
+            let shapes = drawn(&with_fonts(), WIDE, 0.0, &view);
+            let [_, meshes] = halves(&shapes, WIDE.x);
+            assert!(meshes.len() > 5);
+            let mut window = Pointed::new(WIDE);
+            for mesh in meshes.into_iter().step_by(3) {
+                let at = mesh.calc_bounds().center();
+                assert_eq!(window.click(&view, at), Some(Click::Page));
+            }
+        }
+    }
+
     const ADDRESS: &str = "https://genius.com/Artist-title-lyrics";
 
     /// [`notes_page`] with an About text and the address of the song's page.
@@ -4755,6 +5265,7 @@ mod tests {
             lyrics: LyricsState::Loading,
             singers: None,
             notes: None,
+            notes_missing: false,
             now: chrono::Local::now(),
             capture: false,
             motion: true,
@@ -4936,13 +5447,14 @@ mod tests {
     /// `ENCORE_HANDWRITTEN_FIRST` seconds, 10 by default, and lines are
     /// `ENCORE_HANDWRITTEN_INTERVAL` seconds apart, 5 by default.
     /// `ENCORE_HANDWRITTEN_FONT` is a font list entry, `ENCORE_HANDWRITTEN_TITLE` a title, which
-    /// decides the drawing before the first line, `ENCORE_HANDWRITTEN_ARTIST` an artist and
+    /// decides the drawings, `ENCORE_HANDWRITTEN_ARTIST` an artist and
     /// `ENCORE_HANDWRITTEN_WRITING` is `ahead`, `highlight` or `live`.
     /// `ENCORE_HANDWRITTEN_SINGERS` lists performers separated by `|`, who take turns every two
     /// sung lines and sign the page in place of the artist; an empty name is the artist's turn.
     /// `ENCORE_HANDWRITTEN_NOTES` adds notes on the second and the last sung line: `note` short
     /// ones, `long` ones with a long heading and sentence, `about` the About text alone and `both`
-    /// that and the short ones. `ENCORE_HANDWRITTEN_POINTER` (`<x>,<y>`) is where the pointer is.
+    /// that and the short ones; with `missing` Genius has none, and drawings take their place.
+    /// `ENCORE_HANDWRITTEN_POINTER` (`<x>,<y>`) is where the pointer is.
     #[test]
     #[ignore = "needs a GPU"]
     fn handwritten_snapshot() {
@@ -5017,7 +5529,11 @@ mod tests {
             }
             _ => None,
         };
-        let notes = env("NOTES").map(|which| snapshot_notes(&which, &lyrics));
+        let notes = env("NOTES");
+        let notes_missing = notes.as_deref() == Some("missing");
+        let notes = notes
+            .filter(|_| !notes_missing)
+            .map(|which| snapshot_notes(&which, &lyrics));
         let at: Vec<f64> = env("AT")
             .unwrap_or_else(|| "17".into())
             .split(',')
@@ -5073,6 +5589,7 @@ mod tests {
                             lyrics: lyrics.clone(),
                             singers: singers.as_ref(),
                             notes: notes.as_ref(),
+                            notes_missing,
                             now,
                             motion: case != "still",
                             tint: case != "untinted",

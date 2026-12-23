@@ -542,6 +542,7 @@ mod tests {
             lyrics: LyricsState::NotFound,
             singers: None,
             notes: Some(page),
+            notes_missing: false,
             now: Default::default(),
             capture: false,
             motion: true,

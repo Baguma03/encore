@@ -8,10 +8,11 @@ use std::f32::consts::{PI, TAU};
 use std::hash::{Hash, Hasher};
 
 use egui::emath::Rot2;
-use egui::{Color32, Id, Mesh, Painter, Pos2, Rect, TextureHandle, Vec2};
+use egui::{Color32, Id, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, Vec2};
 
 use super::classic::square_uv;
 use super::handwritten::{add_grid, keep_writing, mark_colour, noise, page_colour, ramp, INK};
+use super::scheme::mix;
 use super::widgets::lerp;
 use super::{with_alpha, View};
 use crate::player::SongInfo;
@@ -22,13 +23,25 @@ const CANVAS: f32 = 1080.0;
 const MIN_SCALE: f32 = 0.35;
 const MAX_SCALE: f32 = 1.25;
 
-/// Seconds into the song when a drawing appears before the first line, how long before that line
-/// is written it is gone, how long it takes to fade out, and the shortest time it is worth
-/// showing for.
+/// Seconds into the song when the first drawing appears, how long before the first line is
+/// written the one there is gone, how long it takes to fade out, and the shortest time a drawing
+/// is worth showing for.
 const APPEARS: f64 = 0.4;
 const CLEAR: f64 = 0.3;
 const FADE_OUT: f64 = 0.9;
 const MIN_STAY: f64 = 5.0;
+/// Seconds between the drawing before the first line and those in place of notes, how long each
+/// of these has with its fades, the shortest time that is left to the last one, and how long
+/// they take to fade out.
+const PAUSE: f64 = 2.0;
+const TURN: f64 = 40.0;
+const MIN_LAST: f64 = 15.0;
+const TURN_FADE_OUT: f64 = 1.2;
+/// Seconds in which a drawing in place of notes has mostly drawn itself. After them it asks for
+/// no frames until it fades out.
+const DRAWS_ITSELF: f64 = 1.0;
+/// Opacity of the drawings in place of notes, each as a whole.
+const QUIET: f32 = 0.55;
 /// Seconds to appear without motion, and the moment a drawing stands still at.
 const STILL_FADE: f64 = 0.6;
 const STILL: (f32, f32) = (6.0, 0.5);
@@ -117,9 +130,19 @@ fn song_key(song: &SongInfo) -> u64 {
     hasher.finish()
 }
 
+/// What a drawing stands in for, which decides its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Place {
+    /// The lyrics before their first line, on the left.
+    Lyrics,
+    /// Notes that Genius does not have, on the right.
+    Notes,
+}
+
 /// When a drawing is on the page, in seconds into the song.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Stay {
+    pub place: Place,
     /// Its number in the list.
     doodle: usize,
     from: f64,
@@ -132,6 +155,7 @@ impl Stay {
     pub fn before(first: f64, doodle: usize) -> Option<Self> {
         let until = first - CLEAR;
         (until - APPEARS >= MIN_STAY).then_some(Self {
+            place: Place::Lyrics,
             doodle,
             from: APPEARS,
             until,
@@ -142,13 +166,20 @@ impl Stay {
         (self.from..self.until).contains(&now)
     }
 
+    fn fade_out(self) -> f64 {
+        match self.place {
+            Place::Lyrics => FADE_OUT,
+            Place::Notes => TURN_FADE_OUT,
+        }
+    }
+
     /// The seconds and the share of the stay that have passed at `now`, and the drawing's opacity.
     /// It draws itself as it appears; without `motion` it fades in as it stands.
     fn at(self, now: f64, motion: bool) -> Option<((f32, f32), f32)> {
         if !self.contains(now) {
             return None;
         }
-        let left = 1.0 - ramp(now, self.until - FADE_OUT, FADE_OUT);
+        let left = 1.0 - ramp(now, self.until - self.fade_out(), self.fade_out());
         if !motion {
             return Some((STILL, left * ramp(now, self.from, STILL_FADE)));
         }
@@ -156,13 +187,104 @@ impl Stay {
         let share = seconds / (self.until - self.from);
         Some(((seconds as f32, share as f32), left))
     }
+
+    /// Whether the next frame is due at once at `now`. The app draws often enough while playing
+    /// for a drawing beside the lyrics, but for its start and its end.
+    fn is_urgent(self, now: f64) -> bool {
+        self.place == Place::Lyrics
+            || now < self.from + DRAWS_ITSELF
+            || now >= self.until - self.fade_out()
+    }
 }
 
-/// The stay on show in one place of the page, and how far it has faded in by the clock.
+/// The drawings in place of notes, which take turns in the order of the list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turns {
+    /// The number of the first drawing.
+    doodle: usize,
+    from: f64,
+    /// Infinite in a song of unknown duration.
+    until: f64,
+    /// The number of the last turn, counted from 0. It is the one that may be longer or shorter.
+    last: f64,
+}
+
+impl Turns {
+    /// The turns from `from` on in a song of this `duration`. Without `motion` the first one
+    /// takes all the time.
+    fn new(doodle: usize, from: f64, duration: Option<f64>, motion: bool) -> Option<Self> {
+        let until = duration.filter(|d| *d > 0.0).unwrap_or(f64::INFINITY);
+        let turns = (until - from) / TURN;
+        let last = if !motion {
+            0.0
+        } else if turns.fract() * TURN < MIN_LAST {
+            (turns.floor() - 1.0).max(0.0)
+        } else {
+            turns.floor()
+        };
+        (until - from >= MIN_STAY).then_some(Self {
+            doodle,
+            from,
+            until,
+            last,
+        })
+    }
+
+    /// The turn at `now`.
+    fn at(self, now: f64) -> Option<Stay> {
+        let turn = ((now - self.from) / TURN).floor().clamp(0.0, self.last);
+        let from = self.from + turn * TURN;
+        let stay = Stay {
+            place: Place::Notes,
+            doodle: (self.doodle + turn as usize) % DOODLES.len(),
+            from,
+            until: if turn == self.last {
+                self.until
+            } else {
+                from + TURN
+            },
+        };
+        stay.contains(now).then_some(stay)
+    }
+}
+
+/// All drawings a song has on the page: the one before its first line, and those in place of
+/// notes, which begin after it. So there are never two at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Plan {
+    before: Option<Stay>,
+    turns: Option<Turns>,
+}
+
+impl Plan {
+    /// The drawings of `song` when its first line is written from `first` on, if it has synced
+    /// lyrics on the page. `in_place_of_notes` is set where there are none and could be.
+    pub fn new(song: &SongInfo, first: Option<f64>, in_place_of_notes: bool, motion: bool) -> Self {
+        let own = of_song(song);
+        let before = first.and_then(|first| Stay::before(first, own));
+        let turns = in_place_of_notes.then(|| {
+            let from = before.map_or(APPEARS, |stay| stay.until + PAUSE);
+            let duration = song.duration.map(|d| d.as_secs_f64());
+            Turns::new((own + 1) % DOODLES.len(), from, duration, motion)
+        });
+        Self {
+            before,
+            turns: turns.flatten(),
+        }
+    }
+
+    /// The drawing on the page at `now`.
+    fn at(self, now: f64) -> Option<Stay> {
+        let before = self.before.filter(|stay| stay.contains(now));
+        before.or_else(|| self.turns?.at(now))
+    }
+}
+
+/// The drawings of the song on the page, and how far they have faded in by the clock.
 #[derive(Clone, Copy)]
 struct Showing {
     song: u64,
-    stay: Option<Stay>,
+    plan: Plan,
     /// From 0 to 1.
     level: f32,
     /// Whether it was coming or staying in the last frame, rather than going, and the time then.
@@ -170,28 +292,28 @@ struct Showing {
     time: f64,
 }
 
-/// The stay to show at `now` seconds into the song in the place `id` stands for, and its opacity,
-/// when `wanted` is the one that belongs there. When that changes in the middle of a stay, the
-/// old one fades out by the clock before the new one fades in. A song's drawing never fades into
-/// another song.
+/// The stay to show at `now` seconds into the song, and its opacity, when `wanted` are the
+/// drawings that belong on the page. `id` stands for the page. When those change so that another
+/// one is due, or none, the one on the page fades out by the clock before another one fades in,
+/// wherever that is. A song's drawing never fades into another song.
 pub(super) fn showing(
     ctx: &egui::Context,
     id: Id,
     song: &SongInfo,
-    wanted: Option<Stay>,
+    wanted: Plan,
     now: f64,
 ) -> Option<(Stay, f32)> {
     let (time, song) = (ctx.input(|i| i.time), song_key(song));
-    let on_show = |stay: Option<Stay>| stay.is_some_and(|s| s.contains(now));
     let before = ctx.data(|d| d.get_temp::<Showing>(id));
     let mut showing = before.filter(|s| s.song == song).unwrap_or(Showing {
         song,
-        stay: wanted,
+        plan: wanted,
         level: 1.0,
         stays: true,
         time,
     });
-    let stays = showing.stay == wanted;
+    let (old, new) = (showing.plan.at(now), wanted.at(now));
+    let stays = old == new;
     // The frame before a change may be long ago.
     if stays == showing.stays {
         let step = (time - showing.time).max(0.0) as f32;
@@ -200,14 +322,17 @@ pub(super) fn showing(
     }
     showing.stays = stays;
     showing.time = time;
-    if !stays && (showing.level == 0.0 || !on_show(showing.stay)) {
-        showing.stay = wanted;
+    if stays {
+        // Other times to come make no difference to the one on the page.
+        showing.plan = wanted;
+    } else if showing.level == 0.0 || old.is_none() {
+        showing.plan = wanted;
         showing.stays = true;
         // One that is still to appear does so by itself.
-        showing.level = if on_show(wanted) { 0.0 } else { 1.0 };
+        showing.level = if new.is_some() { 0.0 } else { 1.0 };
     }
     ctx.data_mut(|d| d.insert_temp(id, showing));
-    let stay = showing.stay.filter(|s| s.contains(now))?;
+    let stay = showing.plan.at(now)?;
     if showing.level < 1.0 || !showing.stays {
         ctx.request_repaint();
     }
@@ -225,19 +350,27 @@ pub(super) fn paint(painter: &Painter, area: Rect, unit: f32, view: &View, stay:
     let Some(scale) = fit(doodle.bounds.size(), area.size(), unit) else {
         return;
     };
-    keep_writing(painter, view);
+    if stay.is_urgent(now) {
+        keep_writing(painter, view);
+    }
+    let page = page_colour(view);
     let pen = Pen {
         painter,
         origin: area.center() - doodle.bounds.center().to_vec2() * scale,
         turn: Rot2::IDENTITY,
         scale,
         alpha: alpha * shown,
+        page,
+        strength: match stay.place {
+            Place::Lyrics => 1.0,
+            Place::Notes => QUIET,
+        },
         frame: (seconds * TREMBLES).floor() as u32,
     };
     let colours = Colours {
         ink: INK,
         mark: mark_colour(view),
-        page: page_colour(view),
+        page,
         cover: view.art.current.map(|art| &art.cover),
     };
     (doodle.paint)(&pen, seconds, share, &colours);
@@ -467,6 +600,10 @@ struct Pen<'a> {
     /// Points a unit of the drawing takes.
     scale: f32,
     alpha: f32,
+    /// The page's colour and the share of its own that every shape keeps. The rest is the page's,
+    /// so that a drawing is as faint as a whole and no shape shows through another.
+    page: Color32,
+    strength: f32,
     /// Changes whenever the lines tremble.
     frame: u32,
 }
@@ -487,6 +624,11 @@ impl Pen<'_> {
             alpha: self.alpha * alpha,
             ..self
         }
+    }
+
+    /// `colour` as this pen paints it at opacity `alpha`.
+    fn tone(&self, colour: Color32, alpha: f32) -> Color32 {
+        with_alpha(mix(colour, self.page, self.strength), alpha)
     }
 
     fn place(&self, at: Vec2) -> Pos2 {
@@ -510,7 +652,7 @@ impl Pen<'_> {
         if line.drawn <= 0.0 || ink < FAINTEST || spots.len() < 2 {
             return;
         }
-        let colour = with_alpha(line.colour, ink);
+        let colour = self.tone(line.colour, ink);
         let (inner, outer) = ((half - soft).max(0.0), half.max(soft) + soft);
         let mut mesh = Mesh::default();
         for (spot, [left, right]) in spots.iter().zip(room_beside(&spots, outer)) {
@@ -568,7 +710,7 @@ impl Pen<'_> {
     /// Fills `path`, which must not cross itself, up to the middle of the line drawn along it
     /// with the same `seed`. One that is open is filled up to the straight line between its ends.
     fn fill(&self, path: &Path, colour: Color32, seed: u32) {
-        let colour = with_alpha(colour, self.alpha * FILL_ALPHA);
+        let colour = self.tone(colour, self.alpha * FILL_ALPHA);
         if let Some(mesh) = self.filling(path, colour, seed) {
             self.painter.add(mesh);
         }
@@ -576,8 +718,14 @@ impl Pen<'_> {
 
     /// Fills a circle with the middle of `picture`, which stays upright however the pen leans.
     fn picture(&self, centre: Vec2, radius: f32, picture: &TextureHandle, seed: u32) {
-        let colour = with_alpha(Color32::WHITE, self.alpha);
-        let Some(mut mesh) = self.filling(&Path::circle(centre, radius), colour, seed) else {
+        let circle = Path::circle(centre, radius);
+        if self.strength < 1.0 {
+            let page = with_alpha(self.page, self.alpha);
+            self.painter
+                .extend(self.filling(&circle, page, seed).map(Shape::from));
+        }
+        let colour = with_alpha(Color32::WHITE, self.alpha * self.strength);
+        let Some(mut mesh) = self.filling(&circle, colour, seed) else {
             return;
         };
         mesh.texture_id = picture.id();
@@ -979,7 +1127,6 @@ fn whale(pen: &Pen, t: f32, colours: &Colours) {
 mod tests {
     use super::*;
     use crate::player::Origin;
-    use egui::Shape;
 
     fn song(n: usize) -> SongInfo {
         SongInfo {
@@ -1003,6 +1150,8 @@ mod tests {
                 turn: Rot2::IDENTITY,
                 scale,
                 alpha: 1.0,
+                page: COLOURS.page,
+                strength: 1.0,
                 frame,
             });
         });
@@ -1135,6 +1284,146 @@ mod tests {
         }
         assert!((at(11.95).1 - 0.5).abs() < 1e-3);
         assert_eq!((stay.at(0.39, false), stay.at(12.4, false)), (None, None));
+    }
+
+    /// The drawings in place of notes for a song of this duration without synced lyrics.
+    fn turns(duration: Option<f64>, motion: bool) -> Plan {
+        let song = SongInfo {
+            duration: duration.map(std::time::Duration::from_secs_f64),
+            ..song(5)
+        };
+        Plan::new(&song, None, true, motion)
+    }
+
+    /// The number of the turn at `now`, counted by its drawing from the one after the song's own,
+    /// and the seconds passed, the share of the turn and the opacity.
+    fn turn_at(plan: Plan, now: f64) -> Option<(usize, f32, f32, f32)> {
+        let stay = plan.at(now)?;
+        assert_eq!(stay.place, Place::Notes);
+        let count = DOODLES.len();
+        let number = (stay.doodle + count - (of_song(&song(5)) + 1) % count) % count;
+        let ((seconds, share), shown) = stay.at(now, true)?;
+        Some((number, seconds, share, shown))
+    }
+
+    #[test]
+    fn drawings_in_place_of_notes_take_turns_of_forty_seconds() {
+        let count = DOODLES.len();
+        // From 0.4 s to the end in five turns and one of 20 s.
+        for duration in [Some(220.4), None, Some(0.0)] {
+            let plan = turns(duration, true);
+            assert_eq!(plan.at(0.39), None);
+            for k in 0..5 {
+                let from = 0.4 + 40.0 * k as f64;
+                let check = |passed: f64, opacity: f32| {
+                    let (number, seconds, share, shown) =
+                        turn_at(plan, from + passed).expect("a turn");
+                    assert_eq!(number, k % count, "{passed} s into turn {k}");
+                    assert!((f64::from(seconds) - passed).abs() < 1e-3);
+                    assert!((f64::from(share) - passed / 40.0).abs() < 1e-4);
+                    assert!((shown - opacity).abs() < 1e-3, "{shown} at {passed}");
+                };
+                check(1e-6, 1.0);
+                check(20.0, 1.0);
+                check(38.79, 1.0);
+                check(39.4, 0.5);
+                check(39.9999, 0.0);
+            }
+            let (number, seconds, share, _) = turn_at(plan, 210.4).expect("the sixth");
+            assert_eq!(number, 5 % count);
+            assert!((seconds - 10.0).abs() < 1e-3);
+            let whole = if duration == Some(220.4) { 20.0 } else { 40.0 };
+            assert!((share - 10.0 / whole).abs() < 1e-4);
+        }
+        // They go on for good without a duration.
+        assert_eq!(
+            turn_at(turns(None, true), 40_020.4).map(|t| t.0),
+            Some(1000 % count)
+        );
+    }
+
+    #[test]
+    fn the_last_turn_is_never_short_and_ends_with_the_song() {
+        // With the duration, how many turns there are and how long the last one is.
+        for (duration, count, last) in [
+            (30.4, 1, 30.0),
+            (40.4, 1, 40.0),
+            (55.3, 1, 54.9),
+            (55.5, 2, 15.1),
+            (95.3, 2, 54.9),
+            (95.5, 3, 15.1),
+            (120.4, 3, 40.0),
+        ] {
+            let plan = turns(Some(duration), true);
+            let end = plan.at(duration - 0.01).expect("the last turn");
+            assert!((end.until - duration).abs() < 1e-6, "{duration}");
+            assert!(
+                (end.until - end.from - last).abs() < 1e-6,
+                "{duration}: {end:?}"
+            );
+            let begun = 0.4 + 40.0 * f64::from(count - 1);
+            assert!((end.from - begun).abs() < 1e-6, "{duration}: {end:?}");
+            assert_eq!(plan.at(end.from + 1e-3), Some(end));
+            // Faded out as the song ends.
+            assert!(end.at(duration - 1e-4, true).expect("end").1 < 1e-3);
+            assert!((end.at(duration - 0.6, true).expect("fade").1 - 0.5).abs() < 1e-3);
+            assert_eq!(plan.at(duration), None);
+        }
+        // Nothing for a moment only.
+        assert_eq!(turns(Some(5.0), true).turns, None);
+        assert_eq!(turns(Some(0.2), true).turns, None);
+        assert!(turns(Some(5.5), true).turns.is_some());
+    }
+
+    #[test]
+    fn drawings_in_place_of_notes_begin_after_the_one_before_the_lyrics() {
+        let song = song(5);
+        let begins = |first: Option<f64>| {
+            let plan = Plan::new(&song, first, true, true);
+            // Never two at once, as there is one answer for each moment.
+            let from = plan.turns.expect("turns").from;
+            assert_eq!(plan.at(from + 1.0).map(|s| s.place), Some(Place::Notes));
+            assert_eq!(plan.at(from - 1e-3), None);
+            (from, plan.at(3.0).map(|s| s.place))
+        };
+        let (from, early) = begins(Some(20.0));
+        assert!((from - 21.7).abs() < 1e-9);
+        assert_eq!(early, Some(Place::Lyrics));
+        for first in [None, Some(0.0), Some(5.6)] {
+            assert_eq!(begins(first), (0.4, Some(Place::Notes)));
+        }
+        let plan = Plan::new(&song, Some(20.0), false, true);
+        assert_eq!((plan.turns, plan.at(60.0)), (None, None));
+        assert_eq!(plan.at(3.0).map(|s| s.doodle), Some(of_song(&song)));
+    }
+
+    #[test]
+    fn without_motion_the_first_turn_takes_the_whole_song() {
+        for duration in [Some(200.0), None] {
+            let plan = turns(duration, false);
+            let first = plan.at(0.4);
+            for now in [1.0, 50.0, 100.0, 199.9] {
+                assert_eq!(plan.at(now), first, "{now}");
+            }
+            let first = first.expect("a drawing");
+            assert_eq!(first.doodle, (of_song(&song(5)) + 1) % DOODLES.len());
+            assert_eq!(first.at(0.4, false), Some((STILL, 0.0)));
+            assert!((first.at(0.7, false).expect("fade").1 - 0.5).abs() < 1e-3);
+            assert_eq!(first.at(100.0, false), Some((STILL, 1.0)));
+            assert_eq!(plan.at(200.0).is_some(), duration.is_none());
+        }
+    }
+
+    #[test]
+    fn a_drawing_in_place_of_notes_is_urgent_around_a_change_only() {
+        let plan = turns(Some(300.0), true);
+        let urgent = |now: f64| plan.at(now).expect("a turn").is_urgent(now);
+        for now in [0.4, 1.3, 39.3, 40.3, 40.5, 41.3, 79.3, 81.3, 299.0] {
+            assert!(urgent(now), "{now}");
+        }
+        for now in [1.5, 20.0, 39.1, 41.5, 60.0, 79.1, 81.5, 298.7] {
+            assert!(!urgent(now), "{now}");
+        }
     }
 
     #[test]
@@ -1484,6 +1773,43 @@ mod tests {
         let ink = with_alpha(COLOURS.mark, FILL_ALPHA);
         let is_filled = |v: &egui::epaint::Vertex| v.color == ink || v.color.a() == 0;
         assert!(without.vertices.iter().all(is_filled));
+    }
+
+    #[test]
+    fn a_faint_drawing_is_mixed_with_the_page_and_not_seen_through() {
+        let cover = cover([80, 80]);
+        let line = Line::new(6.0, Color32::WHITE, 1);
+        let circle = Path::circle(Vec2::ZERO, 50.0);
+        let paint = |pen: &Pen, strength: f32| {
+            let pen = Pen { strength, ..*pen };
+            pen.line(&circle, line);
+            pen.fill(&circle, Color32::YELLOW, 1);
+            pen.picture(Vec2::ZERO, 50.0, &cover, 1);
+        };
+        let strongest = |mesh: &Mesh| {
+            let inked = mesh.vertices.iter().map(|v| v.color);
+            inked.max_by_key(|c| c.a()).expect("vertices")
+        };
+        // The page is blue.
+        let [line, fill, under, picture] = &drawn(1.0, 0, |pen| paint(pen, 0.6))[..] else {
+            panic!("four shapes");
+        };
+        assert_eq!(strongest(line), Color32::from_rgb(153, 153, 255));
+        let mixed = Color32::from_rgb(153, 153, 102);
+        assert_eq!(strongest(fill), with_alpha(mixed, FILL_ALPHA));
+        // Nothing behind the cover shows, which can only be painted fainter.
+        assert_eq!(strongest(under), Color32::BLUE);
+        assert_eq!(under.calc_bounds(), picture.calc_bounds());
+        assert_eq!(picture.texture_id, cover.id());
+        assert_eq!(strongest(picture), with_alpha(Color32::WHITE, 0.6));
+        // At full strength the shapes have their own colours.
+        let [line, _, picture] = &drawn(1.0, 0, |pen| paint(pen, 1.0))[..] else {
+            panic!("three shapes");
+        };
+        assert_eq!(
+            (strongest(line), strongest(picture)),
+            (Color32::WHITE, Color32::WHITE)
+        );
     }
 
     #[test]
