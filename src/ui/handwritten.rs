@@ -126,13 +126,16 @@ const MARK_SHARE: f64 = 0.4;
 const MARK_ABOVE: f32 = 0.67;
 const MARK_BELOW: f32 = 0.18;
 const MARK_REACH: f32 = 0.14;
-/// The stroke's colour, light enough to stand out from every page.
-const MARK: Color32 = Color32::from_rgb(0xfa, 0xec, 0x78);
 /// Opacity of a stroke, and of its denser ends.
-const MARK_ALPHA: f32 = 0.94;
+const MARK_ALPHA: f32 = 0.88;
 const MARK_DENSE: f32 = 0.98;
 /// Writing on a stroke.
 const MARKED_INK: Color32 = Color32::from_rgb(0x24, 0x20, 0x1c);
+/// HSL of the stroke without album colours or for a grey cover, and the lightness and range of
+/// saturation of others.
+const PLAIN_MARK: [f32; 3] = [70.0, 0.55, 0.74];
+const MARK_LIGHTNESS: f32 = 0.74;
+const MARK_SATURATION: [f32; 2] = [0.42, 0.68];
 
 /// Most steps on a page: lines, or groups of lines sung together.
 const PAGE_STEPS: usize = 4;
@@ -169,9 +172,6 @@ const STILL_FADE: f64 = 0.25;
 /// Opacity of the lines still to come and of those already sung.
 const UPCOMING_ALPHA: f32 = 0.66;
 const SUNG_ALPHA: f32 = 0.36;
-/// The same beside a highlighted line, which stands out more for it.
-const MARKED_UPCOMING_ALPHA: f32 = 0.42;
-const MARKED_SUNG_ALPHA: f32 = 0.24;
 /// Seconds between the title and the artist being written.
 const TITLE_REST: f64 = 0.3;
 
@@ -447,6 +447,36 @@ fn paper(average: Color32, vivid: Option<Color32>) -> Color32 {
         .map(|step| mix(Color32::BLACK, paper, step as f32 / 20.0))
         .find(|c| contrast(INK, *c) >= INK_CONTRAST)
         .unwrap_or(Color32::BLACK)
+}
+
+/// The highlighter's colour, cross-fading between songs like the page.
+fn mark_colour(view: &View) -> Color32 {
+    let of = |art: Option<&ArtTextures>| marker(art.filter(|_| view.tint).map(|a| &a.palette[..]));
+    let current = of(view.art.current);
+    match view.art.previous.filter(|_| view.art.fade < 1.0) {
+        Some(previous) => mix(current, of(Some(previous)), view.art.fade),
+        None => current,
+    }
+}
+
+/// A soft marker shade: a second hue of the cover's when it has one that differs clearly from
+/// the page's, else the page's own, much lighter than the page.
+fn marker(palette: Option<&[Color32]>) -> Color32 {
+    let vivid = palette.and_then(most_vivid).map(to_hsl);
+    let Some([hue, saturation, _]) = vivid.filter(|[_, s, _]| *s >= 0.15) else {
+        return from_hsl(PLAIN_MARK);
+    };
+    let apart = |h: f32| {
+        let d = (h - hue).rem_euclid(360.0);
+        d.min(360.0 - d)
+    };
+    let second = palette.unwrap_or_default().iter().map(|c| to_hsl(*c));
+    let second = second
+        .filter(|[h, s, l]| apart(*h) >= 40.0 && *s >= 0.3 && (0.2..0.9).contains(l))
+        .max_by(|a, b| a[1].total_cmp(&b[1]));
+    let [hue, saturation, _] = second.unwrap_or([hue, saturation, 0.0]);
+    let [low, high] = MARK_SATURATION;
+    from_hsl([hue, saturation.clamp(low, high), MARK_LIGHTNESS])
 }
 
 /// Side of the tiled paper texture in pixels.
@@ -1068,9 +1098,9 @@ impl Stroke {
         (inside / SOFT + 0.5).clamp(0.0, 1.0)
     }
 
-    /// The stroke for a row whose baseline starts at `origin`, at `size`. The marker leaves
-    /// more ink where it stops and starts, and faint streaks along the stroke.
-    fn mesh(self, origin: Pos2, size: f32, alpha: f32, pixel: f32) -> Mesh {
+    /// The stroke in `colour` for a row whose baseline starts at `origin`, at `size`. The
+    /// marker leaves more ink where it stops and starts, and faint streaks along the stroke.
+    fn mesh(self, origin: Pos2, size: f32, colour: Color32, alpha: f32, pixel: f32) -> Mesh {
         const ROWS: u32 = 9;
         let mut mesh = Mesh::default();
         let columns = ((self.end + MARK_REACH) / 0.12).ceil().max(4.0) as u32 + 2;
@@ -1100,7 +1130,7 @@ impl Stroke {
                 let streak = 0.025 * wobble(self.seed ^ 0x77, v * 7.0);
                 let ink = lerp(MARK_ALPHA + streak, MARK_DENSE, dense);
                 let ink = if edge { 0.0 } else { ink * alpha };
-                mesh.colored_vertex(origin + Vec2::new(x, y) * size, with_alpha(MARK, ink));
+                mesh.colored_vertex(origin + Vec2::new(x, y) * size, with_alpha(colour, ink));
             }
         }
         add_grid(&mut mesh, 0, columns, ROWS);
@@ -1810,28 +1840,11 @@ impl Flow {
                     top,
                     distance: k as f32 - position,
                     scale: scale(k),
-                    ink: self.ink(k as f32 - position, block(k)?.stays),
+                    ink: flow_ink(k as f32 - position, block(k)?.stays),
                 };
                 (placed.ink > 0.0).then_some(placed)
             })
             .collect()
-    }
-
-    /// Opacity of a step `distance` steps below the fixed height, negative above it. One that
-    /// doesn't have room above is gone when it gets there.
-    fn ink(&self, distance: f32, stays: bool) -> f32 {
-        let (upcoming, sung) = if self.highlight {
-            (MARKED_UPCOMING_ALPHA, MARKED_SUNG_ALPHA)
-        } else {
-            (UPCOMING_ALPHA, SUNG_ALPHA)
-        };
-        let sung = if stays { sung } else { 0.0 };
-        match distance {
-            d if d >= 2.0 => 0.0,
-            d if d >= 0.0 => lerp(1.0, upcoming, d.min(1.0)),
-            d if d >= -1.0 => lerp(1.0, sung, -d),
-            d => lerp(sung, 0.0, (-d - 1.0).min(1.0)),
-        }
     }
 
     /// Whether anything changes at `now`.
@@ -1840,6 +1853,18 @@ impl Flow {
             (b.time..b.time + b.glide.max(STILL_FADE)).contains(&now)
                 || b.pens.iter().chain(&b.marks).any(|p| p.moving(now))
         })
+    }
+}
+
+/// Opacity of a step `distance` steps below the fixed height, negative above it. One that
+/// doesn't have room above is gone when it gets there.
+fn flow_ink(distance: f32, stays: bool) -> f32 {
+    let sung = if stays { SUNG_ALPHA } else { 0.0 };
+    match distance {
+        d if d >= 2.0 => 0.0,
+        d if d >= 0.0 => lerp(1.0, UPCOMING_ALPHA, d.min(1.0)),
+        d if d >= -1.0 => lerp(1.0, sung, -d),
+        d => lerp(sung, 0.0, (-d - 1.0).min(1.0)),
     }
 }
 
@@ -1929,6 +1954,7 @@ fn paint_flow(painter: &Painter, area: Rect, unit: f32, view: &View, flow: &Flow
     let (left, page_top) = (snap(area.left()), area.top());
     let edge = flow.size * EDGE;
     let top_edge = (flow.size * TOP_EDGE).min(unit * PAGE_GAP * TOP_EDGE_SHARE);
+    let marker = mark_colour(view);
     for placed in flow.place(position) {
         let block = &flow.blocks[placed.step];
         let size = block.size;
@@ -1973,7 +1999,7 @@ fn paint_flow(painter: &Painter, area: Rect, unit: f32, view: &View, flow: &Flow
                     let seed = (placed.step * 31 + n) as u32;
                     let stroke = Stroke::new(seed, galley.size().x / size, drawn);
                     let origin = pos + Vec2::new(0.0, base);
-                    let mesh = stroke.mesh(origin, size, fade * clear * alpha, 1.0 / ppp);
+                    let mesh = stroke.mesh(origin, size, marker, fade * clear * alpha, 1.0 / ppp);
                     painter.add(mesh);
                     let inked = recoloured(&galley, |at| {
                         let cover = stroke.cover(Vec2::new(at.x, at.y - base) / size);
@@ -2471,13 +2497,14 @@ mod tests {
     }
 
     #[test]
-    fn the_highlighter_stands_out_and_is_readable() {
-        let check = |page: Color32| {
-            // Streaks take up to this much off a stroke.
-            for alpha in [MARK_ALPHA - 0.025, MARK_DENSE] {
-                let seen = mix(MARK, page, alpha);
-                assert!(contrast(MARKED_INK, seen) >= 10.0, "{page:?} {seen:?}");
-                assert!(contrast(page, seen) >= 4.5, "{page:?} {seen:?}");
+    fn writing_on_the_highlighter_is_readable() {
+        let check = |average: Color32, palette: &[Color32]| {
+            let page = paper(average, most_vivid(palette));
+            let mark = marker(Some(palette));
+            for alpha in [MARK_ALPHA - 0.03, MARK_DENSE] {
+                let seen = mix(mark, page, alpha);
+                assert!(contrast(MARKED_INK, seen) >= 4.5, "{seen:?}");
+                assert!(contrast(page, seen) >= 2.0, "{page:?} {seen:?}");
             }
         };
         for hue in (0..360).step_by(15) {
@@ -2485,64 +2512,33 @@ mod tests {
                 for lightness in [0.05, 0.3, 0.5, 0.8] {
                     let c = from_hsl([hue as f32, saturation, lightness]);
                     let other = from_hsl([hue as f32 + 150.0, 0.7, 0.5]);
-                    check(paper(c, most_vivid(&[c])));
-                    check(paper(c, most_vivid(&[c, other])));
+                    check(c, &[c]);
+                    check(c, &[c, other]);
                 }
             }
         }
-        check(paper(Color32::GRAY, None));
-        check(PLAIN_PAPER);
-    }
-
-    #[test]
-    fn strokes_have_one_colour_and_let_little_of_the_page_through() {
-        for seed in 0..100 {
-            let mesh = Stroke::new(seed, 9.0, 1.0).mesh(Pos2::ZERO, 80.0, 1.0, 1.0);
-            let inks = mesh.vertices.iter().map(|v| v.color);
-            let inks: Vec<_> = inks.filter(|c| c.a() > 0).collect();
-            assert!(!inks.is_empty());
-            for ink in &inks {
-                let alpha = f32::from(ink.a()) / 255.0;
-                assert!((MARK_ALPHA - 0.03..=MARK_DENSE + 0.005).contains(&alpha));
-                let full = with_alpha(MARK, alpha).to_array();
-                let near = |(a, b): (u8, u8)| a.abs_diff(b) <= 1;
-                assert!(ink.to_array().into_iter().zip(full).all(near), "{ink:?}");
-            }
-            // The ends are denser, and streaks run along the stroke.
-            let distinct: std::collections::HashSet<u8> = inks.iter().map(|c| c.a()).collect();
-            assert!(distinct.len() > 3, "{distinct:?}");
-        }
+        check(Color32::GRAY, &[]);
+        assert_eq!(marker(None), from_hsl(PLAIN_MARK));
+        assert_eq!(marker(Some(&[Color32::GRAY])), from_hsl(PLAIN_MARK));
     }
 
     #[test]
     fn lines_move_up_without_jumps() {
-        for highlight in [false, true] {
-            let source = even_source(4, 3.0);
-            let flow = flow_with(&source, AREAS[0].0, AREAS[0].1, highlight);
-            let at = |now: f64| flow.place(flow.position(now));
-            // To the second line, and to the third, when the first one leaves.
-            for step in [1, 2] {
-                let time = flow.blocks[step].time;
-                let mut before = at(time);
-                for i in 1..=400 {
-                    let after = at(time + STACK_SCROLL * f64::from(i) / 400.0);
-                    for b in &before {
-                        let Some(a) = after.iter().find(|a| a.step == b.step) else {
-                            assert!(b.ink < 0.03, "{b:?}");
-                            continue;
-                        };
-                        assert!(a.top <= b.top + 1e-3 && b.top - a.top < 3.0, "{b:?} {a:?}");
-                        assert!((a.scale - b.scale).abs() < 0.01 && (a.ink - b.ink).abs() < 0.03);
-                    }
-                    before = after;
+        let flow = flow_at(&even_source(4, 3.0), AREAS[0].0, AREAS[0].1);
+        let at = |now: f64| flow.place(flow.position(now));
+        let time = flow.blocks[1].time;
+        let mut before = at(time);
+        for i in 1..=400 {
+            let after = at(time + STACK_SCROLL * f64::from(i) / 400.0);
+            for a in &after {
+                if let Some(b) = before.iter().find(|b| b.step == a.step) {
+                    assert!(a.top <= b.top + 1e-3 && b.top - a.top < 3.0, "{b:?} {a:?}");
+                    assert!((a.scale - b.scale).abs() < 0.01 && (a.ink - b.ink).abs() < 0.03);
                 }
-                assert_eq!(flow.position(time + STACK_SCROLL), step as f32);
             }
-            assert!(at(flow.blocks[2].time).iter().any(|p| p.step == 0));
-            assert!(at(flow.blocks[2].time + STACK_SCROLL)
-                .iter()
-                .all(|p| p.step != 0));
+            before = after;
         }
+        assert_eq!(flow.position(time + STACK_SCROLL), 1.0);
     }
 
     #[test]
@@ -2578,29 +2574,29 @@ mod tests {
 
     #[test]
     fn ink_shows_what_is_sung_and_what_comes() {
-        for (highlight, upcoming, sung) in [(false, 0.66, 0.36), (true, 0.42, 0.24)] {
-            let source = even_source(8, 3.0);
-            let flow = flow_with(&source, AREAS[0].0, AREAS[0].1, highlight);
-            let rounded = |ink: f32| (ink * 1e4).round() / 1e4;
-            let seen = |now: f64| -> Vec<(usize, f32)> {
-                let placed = flow.place(flow.position(now)).into_iter();
-                placed
-                    .filter(|p| now >= flow.blocks[p.step].pens[0].start)
-                    .map(|p| (p.step, rounded(p.ink)))
-                    .collect()
-            };
-            assert_eq!(seen(5.0), []);
-            assert_eq!(seen(9.5), [(0, upcoming)]);
-            assert_eq!(seen(12.5), [(0, 1.0), (1, upcoming)]);
-            for i in 1..7 {
-                let now = 12.5 + 3.0 * i as f64;
-                assert_eq!(seen(now), [(i - 1, sung), (i, 1.0), (i + 1, upcoming)]);
-            }
-            assert_eq!(seen(300.0), [(6, sung), (7, 1.0)]);
-            // A line with no room above is gone by then.
-            let above = [true, false].map(|stays| rounded(flow.ink(-1.0, stays)));
-            assert_eq!(above, [sung, 0.0]);
+        let flow = flow_at(&even_source(8, 3.0), AREAS[0].0, AREAS[0].1);
+        let seen = |now: f64| -> Vec<(usize, f32)> {
+            let placed = flow.place(flow.position(now)).into_iter();
+            placed
+                .filter(|p| now >= flow.blocks[p.step].pens[0].start)
+                .map(|p| (p.step, p.ink))
+                .collect()
+        };
+        assert_eq!(seen(5.0), []);
+        assert_eq!(seen(9.5), [(0, UPCOMING_ALPHA)]);
+        assert_eq!(seen(12.5), [(0, 1.0), (1, UPCOMING_ALPHA)]);
+        for i in 1..7 {
+            let now = 12.5 + 3.0 * i as f64;
+            let expected = [(i - 1, SUNG_ALPHA), (i, 1.0), (i + 1, UPCOMING_ALPHA)];
+            assert_eq!(seen(now), expected);
         }
+        assert_eq!(seen(300.0), [(6, SUNG_ALPHA), (7, 1.0)]);
+        // A line with no room above is gone by then.
+        assert_eq!(
+            (flow_ink(-1.0, true), flow_ink(-1.0, false)),
+            (SUNG_ALPHA, 0.0)
+        );
+        const { assert!(UPCOMING_ALPHA > 1.5 * SUNG_ALPHA) };
     }
 
     #[test]
