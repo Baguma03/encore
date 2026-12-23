@@ -8,8 +8,9 @@ use std::f32::consts::{PI, TAU};
 use std::hash::{Hash, Hasher};
 
 use egui::emath::Rot2;
-use egui::{Color32, Id, Mesh, Painter, Pos2, Rect, Vec2};
+use egui::{Color32, Id, Mesh, Painter, Pos2, Rect, TextureHandle, Vec2};
 
+use super::classic::square_uv;
 use super::handwritten::{add_grid, keep_writing, mark_colour, noise, page_colour, ramp, INK};
 use super::widgets::lerp;
 use super::{with_alpha, View};
@@ -42,11 +43,24 @@ const TREMBLE: f32 = 1.5;
 const FILL_ALPHA: f32 = 0.9;
 /// How far a line reaches at most towards the inside of a bend, relative to its radius.
 const INSIDE: f32 = 0.6;
+/// The same towards another part of the line, relative to half the way there.
+const BETWEEN: f32 = 0.95;
+/// How far a point trembles at most in a tight bend, relative to its radius.
+const STEADY: f32 = 0.2;
+/// The same relative to the square of the distance to the next point, which keeps the waves of the
+/// line wider than the line.
+const RAGGED: f32 = 0.03;
 /// Opacity below which nothing would be seen.
 const FAINTEST: f32 = 0.01;
-/// Parts of a curve from one point of a path to the next, and of a line's round end.
+/// Parts of a curve from one point of a path to the next, at least, and how long one is and how
+/// far it turns at most.
 const CURVE_STEPS: usize = 6;
+const STEP_LENGTH: f32 = 6.0;
+const STEP_TURN: f32 = 0.27;
+/// Parts of a line's round end.
 const CAP_STEPS: u32 = 8;
+/// How far from a sharp corner of a closed curve its rounding begins.
+const CORNER: f32 = 10.0;
 
 /// A drawing. Lengths are in points of a window with a shorter side of [`CANVAS`].
 struct Doodle {
@@ -57,16 +71,34 @@ struct Doodle {
     paint: fn(&Pen, f32, f32, &Colours),
 }
 
-static DOODLES: &[Doodle] = &[Doodle {
-    bounds: Rect::from_min_max(Pos2::new(200.0, 245.0), Pos2::new(860.0, 840.0)),
-    paint: record_player,
-}];
+static DOODLES: &[Doodle] = &[
+    Doodle {
+        bounds: Rect::from_min_max(Pos2::new(200.0, 245.0), Pos2::new(860.0, 840.0)),
+        paint: record_player,
+    },
+    Doodle {
+        bounds: Rect::from_min_max(Pos2::new(75.0, 230.0), Pos2::new(945.0, 850.0)),
+        paint: album_balloon,
+    },
+    Doodle {
+        bounds: Rect::from_min_max(Pos2::new(51.0, 220.0), Pos2::new(935.0, 890.0)),
+        paint: sky_whale,
+    },
+];
 
-/// The colours drawings are made of: the writing's, the highlighter's and the page's.
-struct Colours {
+/// What drawings are made of: the colours of the writing, the highlighter and the page, and the
+/// song's cover once one has loaded.
+struct Colours<'a> {
     ink: Color32,
     mark: Color32,
     page: Color32,
+    cover: Option<&'a TextureHandle>,
+}
+
+/// How many drawings there are.
+#[cfg(test)]
+pub(super) fn count() -> usize {
+    DOODLES.len()
 }
 
 /// The number of the drawing that belongs to a song.
@@ -206,6 +238,7 @@ pub(super) fn paint(painter: &Painter, area: Rect, unit: f32, view: &View, stay:
         ink: INK,
         mark: mark_colour(view),
         page: page_colour(view),
+        cover: view.art.current.map(|art| &art.cover),
     };
     (doodle.paint)(&pen, seconds, share, &colours);
 }
@@ -249,6 +282,27 @@ impl Path {
         Self::curve(points)
     }
 
+    /// Straight lines from corner to corner and back to the first.
+    fn polygon(corners: &[Vec2]) -> Self {
+        let around: Vec<_> = corners.iter().chain(&corners[..1]).copied().collect();
+        let mut path = Self::straight(&around);
+        path.points.pop();
+        path.closed = true;
+        path
+    }
+
+    /// A closed curve through points with a corner at the first of them.
+    fn cornered(mut points: Vec<Vec2>) -> Self {
+        let (corner, next, last) = (points[0], points[1], points[points.len() - 1]);
+        let beside = |to: Vec2| corner + (to - corner).normalized() * CORNER;
+        points.insert(1, beside(next));
+        points.push(beside(last));
+        Self {
+            points,
+            closed: true,
+        }
+    }
+
     /// Part of a circle, by the angles in radians from its rightmost point down.
     fn arc(centre: Vec2, radius: f32, from: f32, to: f32) -> Self {
         let parts = arc_parts(radius);
@@ -283,8 +337,28 @@ impl Path {
         let seed = seed
             .wrapping_mul(0x9E37_79B9)
             .wrapping_add(frame.wrapping_mul(0x6C8E_9CF5));
+        // How far the point may move: less next to a near one, where the line would be ragged,
+        // and in a bend so tight that the curve would cross itself.
+        let tremble = |i: usize| {
+            let [before, at, after] = [i + n - 1, i, i + 1].map(|i| points[i % n]);
+            if !self.closed && (i == 0 || i == n - 1) {
+                let next = if i == 0 { after } else { before };
+                return TREMBLE.min((next - at).length_sq() * RAGGED);
+            }
+            // The curve turns from one direction to the other and is tightest where it is slowest.
+            let (from, to) = (at - before, after - at);
+            let turn = to - from;
+            let slowest = (-from.dot(turn) / turn.length_sq().max(f32::EPSILON)).clamp(0.0, 1.0);
+            let bend = (from.x * to.y - from.y * to.x).abs().max(f32::EPSILON);
+            let radius = (from + turn * slowest).length().powi(3) / bend;
+            let near = from.length_sq().min(to.length_sq());
+            TREMBLE.min(radius * STEADY).min(near * RAGGED)
+        };
         // Each point with its distance from the still curve.
-        let point = |i: usize| (points[i % n], TREMBLE * noise(seed, (i % n) as i32));
+        let point = |i: usize| {
+            let i = i % n;
+            (points[i], tremble(i) * noise(seed, i as i32))
+        };
         let between = |i: usize| {
             let (a, b) = (point(i), point(i + 1));
             ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
@@ -306,10 +380,15 @@ impl Path {
         let mut spots: Vec<Spot> = Vec::with_capacity(pieces.len() * CURVE_STEPS + 1);
         let last = pieces.len() - 1;
         for (i, [a, c, b]) in pieces.into_iter().enumerate() {
-            for k in 0..CURVE_STEPS + usize::from(i == last) {
-                let t = k as f32 / CURVE_STEPS as f32;
+            let (from, to) = (c.0 - a.0, b.0 - c.0);
+            let turn = (from.x * to.y - from.y * to.x).atan2(from.dot(to));
+            let length = from.length() + to.length();
+            let steps = (length / STEP_LENGTH).max(turn.abs() / STEP_TURN).ceil() as usize;
+            let steps = steps.max(CURVE_STEPS);
+            for k in 0..steps + usize::from(i == last) {
+                let t = k as f32 / steps as f32;
                 let (u, v, w) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
-                let along = ((c.0 - a.0) * (1.0 - t) + (b.0 - c.0) * t).normalized();
+                let along = (from * (1.0 - t) + to * t).normalized();
                 if along == Vec2::ZERO {
                     continue;
                 }
@@ -434,7 +513,7 @@ impl Pen<'_> {
         let colour = with_alpha(line.colour, ink);
         let (inner, outer) = ((half - soft).max(0.0), half.max(soft) + soft);
         let mut mesh = Mesh::default();
-        for (spot, [left, right]) in spots.iter().zip(room_beside(&spots)) {
+        for (spot, [left, right]) in spots.iter().zip(room_beside(&spots, outer)) {
             let mut add = |aside: f32, colour: Color32| {
                 let at = spot.at + spot.along.rot90() * aside;
                 mesh.colored_vertex(self.place(at), colour);
@@ -486,16 +565,47 @@ impl Pen<'_> {
         }
     }
 
-    /// Fills `path`, whose whole outline has to be visible from its middle, up to the middle of
-    /// the line drawn along it with the same `seed`.
+    /// Fills `path`, which must not cross itself, up to the middle of the line drawn along it
+    /// with the same `seed`. One that is open is filled up to the straight line between its ends.
     fn fill(&self, path: &Path, colour: Color32, seed: u32) {
+        let colour = with_alpha(colour, self.alpha * FILL_ALPHA);
+        if let Some(mesh) = self.filling(path, colour, seed) {
+            self.painter.add(mesh);
+        }
+    }
+
+    /// Fills a circle with the middle of `picture`, which stays upright however the pen leans.
+    fn picture(&self, centre: Vec2, radius: f32, picture: &TextureHandle, seed: u32) {
+        let colour = with_alpha(Color32::WHITE, self.alpha);
+        let Some(mut mesh) = self.filling(&Path::circle(centre, radius), colour, seed) else {
+            return;
+        };
+        mesh.texture_id = picture.id();
+        let crop = square_uv(picture.size_vec2());
+        // The outline trembles a little past the radius.
+        let across = 2.0 * (radius + TREMBLE) * self.scale;
+        let around = Rect::from_center_size(self.place(centre), Vec2::splat(across));
+        for vertex in &mut mesh.vertices {
+            let at = (vertex.pos - around.min) / around.size();
+            vertex.uv = crop.clamp(crop.min + at * crop.size());
+        }
+        self.painter.add(mesh);
+    }
+
+    /// The mesh that fills `path` with `colour`.
+    fn filling(&self, path: &Path, colour: Color32, seed: u32) -> Option<Mesh> {
         let mut spots = path.trace(seed, self.frame);
         if path.closed {
             // The start again.
             spots.pop();
+        } else if let [first, .., last] = &mut spots[..] {
+            // Corners with the straight line that closes it.
+            let back = (first.at - last.at).normalized();
+            first.along = (first.along + back).normalized();
+            last.along = (last.along + back).normalized();
         }
         if spots.len() < 3 || self.alpha < FAINTEST {
-            return;
+            return None;
         }
         let count = spots.len();
         let middle = spots.iter().fold(Vec2::ZERO, |sum, s| sum + s.at) / count as f32;
@@ -505,7 +615,6 @@ impl Pen<'_> {
             a.x * b.y - a.y * b.x
         };
         let out = (0..count).map(around).sum::<f32>().signum();
-        let colour = with_alpha(colour, self.alpha * FILL_ALPHA);
         let soft = self.half_pixel();
         let mut mesh = Mesh::default();
         for spot in spots.iter().chain(&spots[..1]) {
@@ -513,14 +622,22 @@ impl Pen<'_> {
             mesh.colored_vertex(self.place(spot.at - aside), colour);
             mesh.colored_vertex(self.place(spot.at + aside), Color32::TRANSPARENT);
         }
-        let count = count as u32;
-        add_grid(&mut mesh, 0, count, 1);
-        let centre = mesh.vertices.len() as u32;
-        mesh.colored_vertex(self.place(middle), colour);
-        for i in 0..count {
-            mesh.add_triangle(centre, 2 * i, 2 * i + 2);
+        add_grid(&mut mesh, 0, count as u32, 1);
+        if (0..count).all(|i| around(i) * out > 0.0) {
+            // All of the outline is visible from the middle.
+            let centre = mesh.vertices.len() as u32;
+            mesh.colored_vertex(self.place(middle), colour);
+            for i in 0..count as u32 {
+                mesh.add_triangle(centre, 2 * i, 2 * i + 2);
+            }
+        } else {
+            let outline: Vec<_> = mesh.vertices.iter().step_by(2).map(|v| v.pos).collect();
+            for corners in triangulate(&outline[..count]) {
+                let [a, b, c] = corners.map(|i| 2 * i as u32);
+                mesh.add_triangle(a, b, c);
+            }
         }
-        self.painter.add(mesh);
+        Some(mesh)
     }
 
     /// Draws the line around a closed `path` over a filling of the same colour.
@@ -555,10 +672,48 @@ impl Pen<'_> {
     }
 }
 
-/// How far a line may reach to the left and right of each spot of a curve without folding over
-/// itself where the curve bends that way.
-fn room_beside(spots: &[Spot]) -> Vec<[f32; 2]> {
-    let mut room = vec![[f32::INFINITY; 2]; spots.len()];
+/// Triangles between the corners of an outline that does not cross itself, which together fill it.
+/// Cuts off one corner after another that has no part of the outline within it.
+fn triangulate(outline: &[Pos2]) -> Vec<[usize; 3]> {
+    // Positive when the way from a over b to c turns clockwise.
+    let turn = |[a, b, c]: [usize; 3]| {
+        let (ab, ac) = (outline[b] - outline[a], outline[c] - outline[a]);
+        ab.x * ac.y - ab.y * ac.x
+    };
+    let around: f32 = (2..outline.len()).map(|i| turn([0, i - 1, i])).sum();
+    let mut left: Vec<usize> = (0..outline.len()).collect();
+    let mut triangles = Vec::with_capacity(outline.len());
+    while left.len() >= 3 {
+        let count = left.len();
+        let corner = |i: usize| {
+            [
+                left[(i + count - 1) % count],
+                left[i],
+                left[(i + 1) % count],
+            ]
+        };
+        let is_free = |i: &usize| {
+            let [a, b, c] = corner(*i);
+            let within = |p: usize| {
+                let sides = [[a, b, p], [b, c, p], [c, a, p]];
+                sides.iter().all(|side| turn(*side) * around >= 0.0)
+            };
+            let mut others = left.iter().filter(|p| ![a, b, c].contains(*p));
+            turn([a, b, c]) * around >= 0.0 && !others.any(|p| within(*p))
+        };
+        let Some(free) = (0..count).find(is_free) else {
+            break;
+        };
+        triangles.push(corner(free));
+        left.remove(free);
+    }
+    triangles
+}
+
+/// How far a line may reach to the left and right of each spot of a curve, at most `reach`,
+/// without lying over itself where the curve bends that way or comes near itself again.
+fn room_beside(spots: &[Spot], reach: f32) -> Vec<[f32; 2]> {
+    let mut room = vec![[reach; 2]; spots.len()];
     for (i, pair) in spots.windows(2).enumerate() {
         let ahead = pair[1].at - pair[0].at;
         let bend = (pair[1].along - pair[0].along).rot90().dot(ahead);
@@ -566,6 +721,19 @@ fn room_beside(spots: &[Spot]) -> Vec<[f32; 2]> {
         let side = usize::from(bend < 0.0);
         for room in &mut room[i..i + 2] {
             room[side] = room[side].min(radius * INSIDE);
+        }
+    }
+    for (spot, room) in spots.iter().zip(&mut room) {
+        for other in spots {
+            let way = other.at - spot.at;
+            let aside = spot.along.rot90().dot(way);
+            // Two that are further apart leave each other enough.
+            if way.length_sq() < 4.0 * reach * reach && aside.abs() > 1e-4 {
+                // To where the other one is as near.
+                let halfway = way.length_sq() / (2.0 * aside.abs());
+                let side = usize::from(aside > 0.0);
+                room[side] = room[side].min(halfway * BETWEEN);
+            }
         }
     }
     room
@@ -630,6 +798,183 @@ fn record_player(pen: &Pen, t: f32, _share: f32, colours: &Colours) {
     }
 }
 
+/// Points given as pairs of numbers.
+fn points<const N: usize>(points: [[f32; 2]; N]) -> Vec<Vec2> {
+    points.map(Vec2::from).into()
+}
+
+/// A cloud around the pen's origin.
+fn cloud(pen: Pen, colour: Color32, seed: u32) {
+    let outline = Path::cornered(points([
+        [-80.0, 20.0],
+        [-92.0, -8.0],
+        [-62.0, -26.0],
+        [-46.0, -56.0],
+        [-4.0, -58.0],
+        [16.0, -34.0],
+        [52.0, -46.0],
+        [82.0, -16.0],
+        [78.0, 18.0],
+        [0.0, 24.0],
+    ]));
+    pen.line(&outline, Line::new(5.0, colour, seed));
+}
+
+/// A hot-air balloon that carries the cover across the page, past a few clouds.
+fn album_balloon(pen: &Pen, t: f32, share: f32, colours: &Colours) {
+    const FLAME: Color32 = Color32::from_rgb(0xf7, 0xc6, 0x6b);
+    let (ink, mark) = (colours.ink, colours.mark);
+    let there = pen.faded(smooth(t / 1.2));
+    for (x, way, y, size, alpha, seed) in [
+        (860.0, 312.0, 430.0, 1.0, 0.5, 3),
+        (310.0, 144.0, 520.0, 0.7, 0.35, 5),
+        (870.0, 456.0, 820.0, 0.85, 0.4, 8),
+    ] {
+        let at = Vec2::new(x - way * share, y);
+        cloud(there.at(at, 0.0, size).faded(alpha), ink, seed);
+    }
+
+    let sway = (t * 0.9).sin();
+    let at = Vec2::new(230.0 + 520.0 * share, 560.0 + 26.0 * sway - 84.0 * share);
+    let pen = there.at(at, 0.06 * sway, 1.0);
+    let (middle, radius) = (Vec2::new(0.0, -60.0), 150.0);
+    let envelope = Path::circle(middle, radius);
+    match colours.cover {
+        Some(cover) => pen.picture(middle, radius, cover, 2),
+        None => pen.fill(&envelope, mark, 2),
+    }
+    pen.line(&envelope, Line::new(6.0, ink, 2));
+    for side in [-1.0, 1.0] {
+        let seam = [[0.0, -210.0], [70.0, -130.0], [70.0, 10.0], [34.0, 86.0]];
+        let seam = Path::curve(points(seam.map(|[x, y]| [x * side, y])));
+        pen.faded(0.5).line(&seam, Line::new(3.0, ink, 1));
+    }
+    for (side, seed) in [(-1.0, 3), (1.0, 4)] {
+        let rope = points([[88.0 * side, 60.0], [36.0 * side, 150.0]]);
+        pen.line(&Path::straight(&rope), Line::new(4.0, ink, seed));
+    }
+    let basket = [[-38.0, 150.0], [38.0, 150.0], [30.0, 200.0], [-30.0, 200.0]];
+    let basket = Path::polygon(&points(basket));
+    pen.fill(&basket, mark, 5);
+    pen.line(&basket, Line::new(6.0, ink, 5));
+    let tip = 128.0 - 34.0 * (1.0 + 0.25 * (t * 9.0).sin());
+    let flame = Path::curve(points([[-10.0, 128.0], [0.0, tip], [10.0, 128.0]]));
+    pen.line(&flame, Line::new(5.0, FLAME, 1));
+}
+
+/// A whale that swims through the sky, between stars and clouds, and blows music notes.
+fn sky_whale(pen: &Pen, t: f32, share: f32, colours: &Colours) {
+    const STARS: [[f32; 2]; 9] = [
+        [626.0, 320.0],
+        [736.0, 394.0],
+        [576.0, 313.0],
+        [887.0, 368.0],
+        [839.0, 483.0],
+        [769.0, 346.0],
+        [862.0, 323.0],
+        [715.0, 390.0],
+        [641.0, 387.0],
+    ];
+    let (ink, mark) = (colours.ink, colours.mark);
+    let there = pen.faded(smooth(t / 1.2));
+    for (x, way, y, size, alpha, seed) in [
+        (300.0, 96.0, 860.0, 0.9, 0.4, 2),
+        (840.0, -168.0, 800.0, 0.7, 0.35, 4),
+    ] {
+        let at = Vec2::new(x + way * share, y);
+        cloud(there.at(at, 0.0, size).faded(alpha), ink, seed);
+    }
+    for (i, star) in STARS.into_iter().enumerate() {
+        let pen = there.at(star.into(), 0.0, 1.0);
+        let pen = pen.faded(0.6 * (t + i as f32).sin().abs());
+        for (k, arm) in [Vec2::new(6.0, 0.0), Vec2::new(0.0, 6.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let line = Line::new(4.0, ink, (i * 5 + k) as u32);
+            pen.line(&Path::curve(vec![-arm, arm]), line);
+        }
+    }
+
+    let at = Vec2::new(330.0 + 380.0 * share, 650.0 + 34.0 * (t * 0.9).sin());
+    whale(&there.at(at, 0.09 * (t * 0.9).cos(), 1.15), t, colours);
+
+    for (i, u) in in_the_air(t, 1.0, 0.75, 2.6) {
+        let (n, pair) = (i as f32, i % 2 == 1);
+        let side = if pair { 1.0 } else { -1.0 };
+        let from_whale = Vec2::new(
+            40.0 + side * (20.0 + 80.0 * u * u) + 20.0 * (t + n).sin(),
+            -130.0 - 230.0 * (u * PI * 0.62).sin(),
+        );
+        let note = pen.at(at + from_whale, side * u * 0.8, 0.62);
+        let shown = smooth(u / 0.15) * smooth((1.0 - u) / 0.35);
+        let colour = if i % 3 == 0 { mark } else { ink };
+        note.faded(shown).note(pair, colour, i);
+    }
+}
+
+/// The whale's tail, which moves up and down by `beat`.
+fn tail(beat: f32) -> Path {
+    Path::curve(points([
+        [-150.0, 10.0],
+        [-205.0, -10.0 + beat * 0.5],
+        // Two points for a tip that is round enough for its line.
+        [-235.5, -48.0 + beat],
+        [-229.0, -56.0 + beat],
+        [-214.0, -44.0 + beat],
+        [-196.0, -74.0 + beat],
+        [-186.0, -24.0 + beat * 0.5],
+        [-140.0, -30.0],
+    ]))
+}
+
+/// The whale itself, around the pen's origin.
+fn whale(pen: &Pen, t: f32, colours: &Colours) {
+    let (ink, mark, page) = (colours.ink, colours.mark, colours.page);
+    let beat = (t * 2.2).sin() * 28.0;
+    let filled = |path: &Path, colour: Color32, line: Line| {
+        pen.fill(path, colour, line.seed);
+        pen.line(path, line);
+    };
+    filled(&tail(beat), page, Line::new(7.0, ink, 3));
+    let body = Path::cornered(points([
+        [-160.0, 0.0],
+        [-90.0, -62.0],
+        [20.0, -96.0],
+        [130.0, -78.0],
+        [186.0, -20.0],
+        [180.0, 40.0],
+        [110.0, 82.0],
+        [0.0, 84.0],
+        [-90.0, 48.0],
+    ]));
+    filled(&body, page, Line::new(7.0, ink, 2));
+
+    let mouth = [[186.0, 14.0], [120.0, 20.0], [60.0, 50.0], [20.0, 80.0]];
+    pen.line(&Path::curve(points(mouth)), Line::new(5.0, ink, 1));
+    for i in 0..4 {
+        let (n, back) = (i as f32, i as f32 * 26.0);
+        let fold = [
+            [150.0 - back, 34.0 + n * 3.0],
+            [130.0 - back, 54.0 + n * 4.0],
+            [104.0 - back, 76.0],
+        ];
+        let line = Line::new(3.0, ink, i);
+        pen.faded(0.6).line(&Path::curve(points(fold)), line);
+    }
+    let eye = Vec2::new(118.0, -22.0);
+    pen.solid(&Path::circle(eye, 8.0), Line::new(6.0, ink, 1));
+    let brow = Path::arc(eye, 20.0, PI * 1.1, PI * 1.8);
+    pen.line(&brow, Line::new(4.0, ink, 1));
+    let fin = Path::curve(points([
+        [30.0, 52.0],
+        [4.0, 104.0 + beat * 0.6],
+        [-44.0, 118.0 + beat * 0.6],
+        [-12.0, 58.0],
+    ]));
+    filled(&fin, mark, Line::new(6.0, ink, 6));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,11 +1014,33 @@ mod tests {
         output.shapes.into_iter().filter_map(mesh).collect()
     }
 
-    const COLOURS: Colours = Colours {
+    const COLOURS: Colours<'static> = Colours {
         ink: Color32::WHITE,
         mark: Color32::YELLOW,
         page: Color32::BLUE,
+        cover: None,
     };
+
+    /// A cover of this size.
+    fn cover(size: [usize; 2]) -> TextureHandle {
+        let image = egui::ColorImage::filled(size, Color32::RED);
+        egui::Context::default().load_texture("cover", image, Default::default())
+    }
+
+    /// What a drawing paints at `t` seconds of a stay of `stay`, and what it does with a cover.
+    fn paintings(doodle: &Doodle, t: f32, stay: f32) -> Vec<Mesh> {
+        let cover = cover([80, 80]);
+        let with_cover = Colours {
+            cover: Some(&cover),
+            ..COLOURS
+        };
+        let frame = (t * TREMBLES) as u32;
+        let of = |colours| drawn(1.0, frame, |pen| (doodle.paint)(pen, t, t / stay, colours));
+        let mut meshes = of(&COLOURS);
+        let is_picture = |mesh: &Mesh| mesh.texture_id != egui::TextureId::default();
+        meshes.extend(of(&with_cover).into_iter().filter(is_picture));
+        meshes
+    }
 
     /// The corners of the triangles of `mesh`, and the box around each.
     fn triangles(mesh: &Mesh) -> Vec<([Pos2; 3], Rect)> {
@@ -698,10 +1065,14 @@ mod tests {
 
     /// Whether no part of `mesh` lies over another.
     fn is_flat(mesh: &Mesh) -> bool {
-        let triangles = triangles(mesh);
+        let mut triangles = triangles(mesh);
+        triangles.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        let widest = triangles.iter().map(|t| t.1.width()).fold(0.0, f32::max);
         triangles.iter().all(|([a, b, c], _)| {
-            let middle = (a.to_vec2() + b.to_vec2() + c.to_vec2()) / 3.0;
-            layers(&triangles, middle.to_pos2()) <= 1
+            let middle = ((a.to_vec2() + b.to_vec2() + c.to_vec2()) / 3.0).to_pos2();
+            let from = triangles.partition_point(|t| t.1.left() < middle.x - widest);
+            let to = triangles.partition_point(|t| t.1.left() <= middle.x);
+            layers(&triangles[from..to], middle) <= 1
         })
     }
 
@@ -768,11 +1139,10 @@ mod tests {
 
     #[test]
     fn no_shape_of_a_drawing_has_darker_spots() {
-        for i in 0..40 {
-            let t = i as f32 * 0.31;
+        for i in 0..60 {
+            let t = i as f32 * 0.207;
             for doodle in DOODLES {
-                let paint = |pen: &Pen| (doodle.paint)(pen, t, t / 12.4, &COLOURS);
-                for (n, mesh) in drawn(1.0, i, paint).iter().enumerate() {
+                for (n, mesh) in paintings(doodle, t, 12.4).iter().enumerate() {
                     assert!(mesh.is_valid() && is_flat(mesh), "shape {n} at {t}");
                 }
             }
@@ -815,6 +1185,36 @@ mod tests {
                     assert!(is_flat(mesh), "path {i}, {drawn_so_far}, frame {frame}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_line_with_sharp_corners_does_not_lie_over_itself() {
+        let wedge = points([[-60.0, 0.0], [60.0, -50.0], [60.0, 50.0]]);
+        let basket = points([[-38.0, 0.0], [38.0, 0.0], [30.0, 50.0], [-30.0, 50.0]]);
+        for path in [
+            Path::cornered(wedge),
+            Path::polygon(&basket),
+            tail(-28.0),
+            tail(28.0),
+        ] {
+            for frame in 0..40 {
+                let line = Line::new(7.0, Color32::WHITE, 3);
+                let mesh = &drawn(1.0, frame, |pen| pen.line(&path, line))[0];
+                assert!(mesh.is_valid() && is_flat(mesh), "frame {frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_through_near_points_keeps_its_width() {
+        // A piece of a large circle, whose points are close together.
+        let path = Path::arc(Vec2::ZERO, 170.0, 0.0, 0.45);
+        for frame in 0..40 {
+            let spots = path.trace(12, frame);
+            let narrowest = room_beside(&spots, 2.5).into_iter().flatten();
+            let narrowest = narrowest.fold(f32::INFINITY, f32::min);
+            assert!(narrowest > 0.6, "frame {frame}: {narrowest}");
         }
     }
 
@@ -911,6 +1311,225 @@ mod tests {
             let of = |i: &u32| if i % 2 == 1 { 6 } else { 4 };
             numbers(100.0).iter().map(of).sum::<usize>()
         });
+    }
+
+    #[test]
+    fn notes_of_the_whale_keep_coming() {
+        let notes = |t: f32| -> Vec<u32> { in_the_air(t, 1.0, 0.75, 2.6).map(|n| n.0).collect() };
+        assert_eq!(notes(30.0), [36, 37, 38]);
+        // Without the stars and the clouds, and with them.
+        let whale = drawn(1.0, 0, |pen| whale(pen, 30.0, &COLOURS)).len();
+        let stars = |t: f32| (0..9).filter(move |i| (t + *i as f32).sin().abs() * 0.6 >= FAINTEST);
+        let rest = whale + 2 + 2 * stars(30.0).count();
+        let meshes = drawn(1.0, 0, |pen| sky_whale(pen, 30.0, 0.75, &COLOURS));
+        // An eighth has two for its head and two lines, a pair four and two.
+        assert_eq!(meshes.len() - rest, 4 + 6 + 4);
+        // They come out of the whale, which is at 615, and rise.
+        for mesh in &meshes[rest..] {
+            let bounds = mesh.calc_bounds();
+            assert!((bounds.center().x - 655.0).abs() < 170.0, "{bounds}");
+            assert!(bounds.bottom() < 600.0, "{bounds}");
+        }
+    }
+
+    /// The area an outline surrounds.
+    fn area(outline: &[Pos2]) -> f32 {
+        let next = outline.iter().cycle().skip(1);
+        let parts = outline.iter().zip(next).map(|(a, b)| a.x * b.y - a.y * b.x);
+        parts.sum::<f32>().abs() / 2.0
+    }
+
+    /// Whether a point is within an outline.
+    fn is_within(outline: &[Pos2], at: Pos2) -> bool {
+        let next = outline.iter().cycle().skip(1);
+        let crossed = outline.iter().zip(next).filter(|(a, b)| {
+            (a.y > at.y) != (b.y > at.y) && at.x < a.x + (b.x - a.x) * (at.y - a.y) / (b.y - a.y)
+        });
+        crossed.count() % 2 == 1
+    }
+
+    #[test]
+    fn the_filling_of_the_tail_stays_inside_its_outline() {
+        for i in 0..=112 {
+            let (path, frame) = (tail(i as f32 / 2.0 - 28.0), i);
+            let outline: Vec<_> = path
+                .trace(3, frame)
+                .iter()
+                .map(|s| s.at.to_pos2())
+                .collect();
+            let mesh = &drawn(1.0, frame, |pen| pen.fill(&path, Color32::WHITE, 3))[0];
+            assert!(mesh.is_valid() && is_flat(mesh), "{i}");
+            let is_opaque = |corners: &&[u32]| {
+                corners
+                    .iter()
+                    .all(|v| mesh.vertices[*v as usize].color.a() > 0)
+            };
+            let mut filled = 0.0;
+            for corners in mesh.indices.chunks(3).filter(is_opaque) {
+                let corners = [0, 1, 2].map(|i| mesh.vertices[corners[i] as usize].pos);
+                filled += area(&corners);
+                let [a, b, c] = corners.map(|p| p.to_vec2());
+                for at in [
+                    (a + b + c) / 3.0,
+                    (a + b) / 2.0,
+                    (b + c) / 2.0,
+                    (c + a) / 2.0,
+                ] {
+                    // The soft edge is half a pixel to each side of the outline.
+                    let at = at.to_pos2();
+                    let near = outline.iter().any(|p| p.distance(at) < 3.0);
+                    assert!(is_within(&outline, at) || near, "{i}: {at}");
+                }
+            }
+            let whole = area(&outline);
+            assert!(
+                (0.88..1.0).contains(&(filled / whole)),
+                "{i}: {filled} of {whole}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_outline_is_filled_whole() {
+        let corners =
+            |points: &[[f32; 2]]| -> Vec<Pos2> { points.iter().map(|p| (*p).into()).collect() };
+        let comb = corners(&[
+            [0.0, 0.0],
+            [50.0, 0.0],
+            [50.0, 30.0],
+            [40.0, 30.0],
+            [40.0, 10.0],
+            [30.0, 10.0],
+            [30.0, 30.0],
+            [20.0, 30.0],
+            [20.0, 10.0],
+            [10.0, 10.0],
+            [10.0, 30.0],
+            [0.0, 30.0],
+        ]);
+        let backwards = comb.iter().rev().copied().collect();
+        for outline in [
+            comb,
+            backwards,
+            corners(&[[0.0, 0.0], [9.0, 0.0], [0.0, 9.0]]),
+        ] {
+            let triangles = triangulate(&outline);
+            assert_eq!(triangles.len(), outline.len() - 2);
+            let filled: f32 = triangles.iter().map(|t| area(&t.map(|i| outline[i]))).sum();
+            assert!((filled - area(&outline)).abs() < 1e-3);
+            for corners in triangles {
+                let sum = corners
+                    .iter()
+                    .fold(Vec2::ZERO, |sum, i| sum + outline[*i].to_vec2());
+                assert!(is_within(&outline, (sum / 3.0).to_pos2()));
+            }
+        }
+        assert!(triangulate(&[]).is_empty());
+    }
+
+    /// The balloon's picture, or what it has in place of one.
+    fn envelope(scale: f32, t: f32, share: f32, cover: Option<&TextureHandle>) -> Mesh {
+        let colours = Colours { cover, ..COLOURS };
+        let meshes = drawn(scale, 0, |pen| album_balloon(pen, t, share, &colours));
+        // It follows the three clouds.
+        meshes[3].clone()
+    }
+
+    #[test]
+    fn the_balloon_carries_the_cover_upright_in_a_circle() {
+        for size in [[80, 80], [160, 80], [60, 90]] {
+            let cover = cover(size);
+            let crop = square_uv(cover.size_vec2());
+            // The scale in a window of 1920x1080 and at most in one of 3840x2160, leaning to one
+            // side and to the other.
+            for (scale, t) in [(1.0, 1.75), (2.5, 1.75), (2.5, 5.24)] {
+                let mesh = envelope(scale, t, 0.5, Some(&cover));
+                assert_eq!(mesh.texture_id, cover.id());
+                let sway = (t * 0.9).sin();
+                let lean = Rot2::from_angle(0.06 * sway) * Vec2::new(0.0, -60.0);
+                let middle = Vec2::new(490.0, 518.0 + 26.0 * sway) + lean;
+                let middle = (middle * scale).to_pos2();
+                let (inked, clear): (Vec<&egui::epaint::Vertex>, Vec<_>) =
+                    mesh.vertices.iter().partition(|v| v.color.a() > 0);
+                assert!(clear.len() >= 64);
+                assert!(inked.iter().all(|v| v.color == Color32::WHITE));
+                for vertex in &clear {
+                    let radius = vertex.pos.distance(middle) / scale;
+                    assert!((147.0..152.5).contains(&radius), "{radius}");
+                }
+                for vertex in &mesh.vertices {
+                    // A step to the right or down on the page is one in the picture.
+                    let at = (vertex.pos - middle) / (303.0 * scale);
+                    let uv = crop.center() + at * crop.size();
+                    assert!((vertex.uv - uv).length() < 0.005, "{:?} {uv}", vertex.uv);
+                    assert!(crop.contains(vertex.uv));
+                }
+                // The soft rim is one pixel wide.
+                for pair in mesh.vertices[..2 * clear.len()].chunks(2) {
+                    assert!((pair[0].pos.distance(pair[1].pos) - 1.0).abs() < 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_balloon_has_the_highlighters_colour_without_a_cover() {
+        let cover = cover([80, 80]);
+        let (with, without) = (
+            envelope(1.0, 3.0, 0.5, Some(&cover)),
+            envelope(1.0, 3.0, 0.5, None),
+        );
+        assert_eq!(without.texture_id, egui::TextureId::default());
+        assert_eq!(without.calc_bounds(), with.calc_bounds());
+        let ink = with_alpha(COLOURS.mark, FILL_ALPHA);
+        let is_filled = |v: &egui::epaint::Vertex| v.color == ink || v.color.a() == 0;
+        assert!(without.vertices.iter().all(is_filled));
+    }
+
+    #[test]
+    fn what_travels_makes_its_way_once() {
+        // The clouds in front, and the balloon after its three or the whale by its body, the
+        // largest shape.
+        let balloon = |meshes: &[Mesh]| meshes[3].calc_bounds().center().x;
+        let whale = |meshes: &[Mesh]| {
+            let widths = meshes.iter().map(|m| m.calc_bounds());
+            let widest = widths.max_by(|a, b| a.width().total_cmp(&b.width()));
+            widest.expect("whale").center().x - 13.0 * 1.15
+        };
+        type Place = fn(&[Mesh]) -> f32;
+        let ways: [(usize, usize, Place, f32, f32); 2] =
+            [(1, 3, balloon, 230.0, 750.0), (2, 2, whale, 330.0, 710.0)];
+        for (number, clouds, place, from, to) in ways {
+            for stay in [6.0, 60.0] {
+                let at = |share: f32| {
+                    let t = share * stay;
+                    let paint = |pen: &Pen| (DOODLES[number].paint)(pen, t, share, &COLOURS);
+                    let meshes = drawn(1.0, 0, paint);
+                    let mut places = vec![place(&meshes)];
+                    places.extend(meshes[..clouds].iter().map(|m| m.calc_bounds().center().x));
+                    places
+                };
+                for share in [0.05, 0.3, 0.5, 0.8, 1.0] {
+                    let way = lerp(from, to, share);
+                    let there = at(share)[0];
+                    assert!(
+                        (there - way).abs() < 12.0,
+                        "{number} {stay}: {there} for {way}"
+                    );
+                }
+                // The clouds are where they are by the share alone, too.
+                let (start, end) = (at(0.05), at(1.0));
+                let ways: &[f32] = if number == 1 {
+                    &[-312.0, -144.0, -456.0]
+                } else {
+                    &[96.0, -168.0]
+                };
+                for (i, way) in ways.iter().enumerate() {
+                    let gone = end[i + 1] - start[i + 1];
+                    assert!((gone - way * 0.95).abs() < 0.5, "{number} {stay}: {gone}");
+                }
+            }
+        }
     }
 
     #[test]
