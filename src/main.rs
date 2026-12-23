@@ -13,6 +13,13 @@ use simple_logger::SimpleLogger;
 
 use crate::config::Config;
 
+/// The app icon, for desktops that do not take the window's icon from the desktop entry.
+const WINDOW_ICON: &[u8] = include_bytes!("../assets/icon/hicolor/256x256/apps/encore.png");
+
+fn window_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(WINDOW_ICON).expect("the built-in icon is a valid PNG")
+}
+
 /// The level a value of `RUST_LOG` stands for: trace unless it names another one.
 fn log_level(rust_log: &OsStr) -> LevelFilter {
     let value = rust_log.to_str().map(str::to_lowercase);
@@ -67,6 +74,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title("Encore")
             .with_app_id("encore")
+            .with_icon(window_icon())
             .with_inner_size([1280.0, 720.0])
             .with_fullscreen(true),
         ..Default::default()
@@ -91,6 +99,17 @@ mod tests {
     fn enabled(rust_log: Option<&str>, target: &str, level: Level) -> bool {
         let metadata = Metadata::builder().target(target).level(level).build();
         logger(rust_log.map(OsStr::new)).enabled(&metadata)
+    }
+
+    #[test]
+    fn the_built_in_icon_is_a_square_picture() {
+        let icon = window_icon();
+        assert!(icon.width > 0);
+        assert_eq!(icon.width, icon.height);
+        assert_eq!(
+            icon.rgba.len(),
+            4 * icon.width as usize * icon.height as usize
+        );
     }
 
     #[test]

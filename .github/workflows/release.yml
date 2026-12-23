@@ -89,10 +89,11 @@ jobs:
         run: |
           name="encore-${VERSION}-x86_64-linux"
           stage="dist/${name}"
-          mkdir -p "${stage}/licenses"
+          mkdir -p "${stage}/licenses" "${stage}/icons"
           install -m 755 target/release/encore "${stage}/encore"
           strip "${stage}/encore"
           install -m 644 encore.desktop README.md LICENSE "${stage}/"
+          cp -r assets/icon/hicolor "${stage}/icons/"
           install -m 755 packaging/install.sh "${stage}/install.sh"
           install -m 644 assets/font/OFL-Caveat.txt assets/font/OFL-CrimsonPro.txt assets/font/OFL-Figtree.txt assets/font/OFL-LexendDeca.txt "${stage}/licenses/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"

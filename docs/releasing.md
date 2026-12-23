@@ -18,8 +18,8 @@ The workflow runs on Ubuntu 22.04, so the binary needs glibc 2.35 or newer (Ubun
 
 | File                                  | Contents                                                                                                                                                         |
 | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `encore_X.Y.Z_amd64.deb`              | Debian package built by [cargo-deb](https://github.com/kornelski/cargo-deb) from `[package.metadata.deb]` in `Cargo.toml`: `/usr/bin/encore`, `/usr/share/applications/encore.desktop`, and the README and licences in `/usr/share/doc/encore/` |
-| `encore-X.Y.Z-x86_64-linux.tar.gz`    | The `encore` binary, `encore.desktop`, `install.sh` (from `packaging/install.sh`), `README.md`, `LICENSE` and the font licences in `licenses/`                   |
+| `encore_X.Y.Z_amd64.deb`              | Debian package built by [cargo-deb](https://github.com/kornelski/cargo-deb) from `[package.metadata.deb]` in `Cargo.toml`: `/usr/bin/encore`, `/usr/share/applications/encore.desktop`, the app icon in `/usr/share/icons/hicolor/`, and the README and licences in `/usr/share/doc/encore/` |
+| `encore-X.Y.Z-x86_64-linux.tar.gz`    | The `encore` binary, `encore.desktop`, the app icon in `icons/hicolor/` (from `assets/icon/hicolor/`), `install.sh` (from `packaging/install.sh`), `README.md`, `LICENSE` and the font licences in `licenses/`                   |
 | `SHA256SUMS`                          | SHA-256 checksums of the two files above                                                                                                                         |
 
 On a tag, these files are attached to the GitHub Release, whose notes are generated from the merged pull requests and commits since the previous release. Every run also uploads them as a workflow artifact.

@@ -2,6 +2,8 @@
 # Installs Encore for the current user from an unpacked release tarball:
 #   ~/.local/bin/encore
 #   ~/.local/share/applications/encore.desktop
+#   ~/.local/share/icons/hicolor/<size>/apps/encore.png (and scalable/apps/encore.svg)
+# XDG_DATA_HOME, when set, takes the place of ~/.local/share.
 # The desktop entry runs the binary by its absolute path, so the launcher
 # works even when ~/.local/bin is not on PATH. No root access is needed.
 #
@@ -11,13 +13,28 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 bin_dir="$HOME/.local/bin"
-app_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+app_dir="$data_dir/applications"
+icon_dir="$data_dir/icons/hicolor"
 bin="$bin_dir/encore"
 desktop="$app_dir/encore.desktop"
+# Relative to the hicolor folder, both in the archive and where they are installed.
+icons="16x16/apps/encore.png 24x24/apps/encore.png 32x32/apps/encore.png
+48x48/apps/encore.png 64x64/apps/encore.png 128x128/apps/encore.png
+256x256/apps/encore.png 512x512/apps/encore.png scalable/apps/encore.svg"
 
 refresh_menu() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$app_dir" >/dev/null 2>&1 || true
+    fi
+}
+
+# Desktops look for new icons when the time of the theme folder changes. A cache file is
+# only brought up to date, never created.
+refresh_icons() {
+    touch -c "$icon_dir" 2>/dev/null || true
+    if [ -f "$icon_dir/icon-theme.cache" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$icon_dir" >/dev/null 2>&1 || true
     fi
 }
 
@@ -34,12 +51,31 @@ uninstall() {
             echo "Not installed: $f"
         fi
     done
+
+    removed=
+    for i in $icons; do
+        if [ -e "$icon_dir/$i" ]; then
+            rm -f "$icon_dir/$i"
+            removed=1
+        fi
+    done
+    if [ -n "$removed" ]; then
+        echo "Removed the icon from $icon_dir"
+    else
+        echo "Not installed: the icon in $icon_dir"
+    fi
+
     refresh_menu
+    refresh_icons
     echo "Encore is uninstalled. Settings and downloaded files in ~/.config/encore and ~/.local/share/encore are kept."
 }
 
 install_encore() {
-    for f in encore encore.desktop; do
+    set -- encore encore.desktop
+    for i in $icons; do
+        set -- "$@" "icons/hicolor/$i"
+    done
+    for f in "$@"; do
         if [ ! -f "$here/$f" ]; then
             echo "Error: $here/$f is missing; run this script from the unpacked release archive." >&2
             exit 1
@@ -62,7 +98,16 @@ install_encore() {
     mv -f "$desktop.tmp.$$" "$desktop"
     echo "Installed $desktop"
 
+    for i in $icons; do
+        mkdir -p "$icon_dir/${i%/*}"
+        cp "$here/icons/hicolor/$i" "$icon_dir/$i.tmp.$$"
+        chmod 644 "$icon_dir/$i.tmp.$$"
+        mv -f "$icon_dir/$i.tmp.$$" "$icon_dir/$i"
+    done
+    echo "Installed the icon in $icon_dir"
+
     refresh_menu
+    refresh_icons
 
     case ":${PATH:-}:" in
         *":$bin_dir:"*) ;;

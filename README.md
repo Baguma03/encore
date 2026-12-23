@@ -38,7 +38,7 @@ tar -xzf encore-<version>-x86_64-linux.tar.gz
 cd encore-<version>-x86_64-linux
 ./install.sh
 ```
-The script installs the binary to `~/.local/bin/encore` and a desktop entry to `~/.local/share/applications/encore.desktop`, without root access. `./install.sh --uninstall` removes both. Each release also lists a `SHA256SUMS` file for checking the downloads (`sha256sum -c --ignore-missing SHA256SUMS`).
+The script installs the binary to `~/.local/bin/encore`, a desktop entry to `~/.local/share/applications/encore.desktop` and the app icon to `~/.local/share/icons/hicolor/`, without root access. `./install.sh --uninstall` removes all three. Each release also lists a `SHA256SUMS` file for checking the downloads (`sha256sum -c --ignore-missing SHA256SUMS`).
 
 An AUR package is planned.
 
@@ -76,11 +76,14 @@ cargo install --git https://github.com/Baguma03/encore
 The binary lands in `~/.cargo/bin`, which must be on `PATH`.
 
 ### Desktop entry
-The `.deb` package and `install.sh` install a desktop entry. For a build from source or `cargo install`, install the desktop entry from the repository to start Encore from a desktop launcher such as GNOME's, KDE's or Cinnamon's:
+The `.deb` package and `install.sh` install a desktop entry and the app icon. For a build from source or `cargo install`, install both from the repository to start Encore from a desktop launcher such as GNOME's, KDE's or Cinnamon's:
 ```
 install -Dm644 encore.desktop ~/.local/share/applications/encore.desktop
+mkdir -p ~/.local/share/icons
+cp -r assets/icon/hicolor ~/.local/share/icons/
+touch ~/.local/share/icons/hicolor
 ```
-The entry runs `encore`, so `~/.cargo/bin` must be on `PATH` (as it is after `cargo install` with a standard Rust setup).
+`touch` makes running desktops notice the icon. The entry runs `encore`, so `~/.cargo/bin` must be on `PATH` (as it is after `cargo install` with a standard Rust setup).
 
 The window's class (app id) is `encore`, for use in compositor window rules.
 
