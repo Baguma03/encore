@@ -6,8 +6,8 @@
 //! sung, and a full page clears for the next. What shows depends only on the playback position,
 //! so a pause stops the pen, a seek lands on the lines as written by then, and exported clips
 //! match the display. The page is signed by whoever sings the line, or by the song's artist when
-//! that is not known. In wide windows everything keeps to the left half, and notes about the song
-//! are printed on the right one.
+//! that is not known. In wide windows everything below the title and artist keeps to the left half,
+//! and notes about the song are printed on the right one.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -92,7 +92,7 @@ const HEADER_GAP: f32 = 0.025;
 
 /// Largest lyrics, relative to the window's shorter side, at the default size setting.
 const LYRICS_SIZE: f32 = 0.079;
-/// Right edge of everything on the page in wide windows, relative to the window.
+/// Right edge of the page under the header in wide windows, relative to the window.
 const LEFT_HALF: f32 = 0.48;
 /// Left edge of the notes, relative to the window, and the widest they get, relative to its shorter
 /// side, which keeps their lines easy to read.
@@ -342,10 +342,11 @@ struct Sheet {
 }
 
 impl Sheet {
-    /// In wide windows everything but the clock and the Up next card keeps to the left half. In
-    /// tall and square ones, or with a card enlarged into the left half, the header moves down
-    /// below the card while it shows. The lyrics keep clear of the card and the header's lower
-    /// place throughout, so the writing holds still.
+    /// In wide windows everything under the header but the clock keeps to the left half, and the
+    /// title and artist may run up to the Up next card's place, whether or not it shows. In tall
+    /// and square ones, or with a card enlarged into the left half, the header has the full width
+    /// and moves down below the card while it shows. The lyrics keep clear of the card and the
+    /// header's lower place throughout, so the writing holds still.
     fn new(painter: &Painter, screen: Rect, up_next: &UpNext, view: &View) -> Self {
         let (w, h) = (screen.width(), screen.height());
         let unit = w.min(h);
@@ -362,15 +363,15 @@ impl Sheet {
         let top = screen.top() + if wide { h * 0.07 } else { unit * 0.075 };
         let card = up_next.rect();
         let gap = unit * CARD_GAP;
-        let (header_top, lowest) = if wide && card.left() - gap >= page_right {
-            (top, top)
+        let (header_top, header_right, lowest) = if wide && card.left() - gap >= page_right {
+            (top, card.left() - gap, top)
         } else {
             let lowest = top.max(card.bottom() + gap);
-            (up_next.clear_below(top, gap), lowest)
+            (up_next.clear_below(top, gap), right, lowest)
         };
         let cover = Rect::from_min_size(Pos2::new(left, header_top), Vec2::splat(cover));
 
-        let width = page_right - cover.right() - unit * HEADER_GAP;
+        let width = header_right - cover.right() - unit * HEADER_GAP;
         let header = view.player.current.as_ref().map(|song| {
             let fit = |text: &str, font: fn(f32) -> FontId, size: f32| {
                 let sizes = [size, size * MIN_HEADING];
@@ -2672,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn everything_keeps_to_the_left_half() {
+    fn everything_below_the_header_keeps_to_the_left_half() {
         use crate::player::{PlayerState, SongInfo};
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
@@ -2680,8 +2681,8 @@ mod tests {
         let song = SongInfo {
             id: 1,
             file: "long.flac".into(),
-            title: long.into(),
-            artist: long.into(),
+            title: long.repeat(2),
+            artist: long.repeat(2),
             album: String::new(),
             duration: None,
             origin: crate::player::Origin::Mpd,
@@ -2703,10 +2704,17 @@ mod tests {
                 let up_next = UpNext::new(ui, screen, &view);
                 let sheet = Sheet::new(ui.painter(), screen, &up_next, &view);
                 let half = screen.width() * LEFT_HALF;
+                // Only the title and artist run past it: to the card's place, or to the page's
+                // margin with a card so large that they move below it.
+                let limit = if up_next_size > 1.0 {
+                    sheet.right
+                } else {
+                    up_next.rect().left() - 1000.0 * CARD_GAP
+                };
                 let x = sheet.cover.right() + 1000.0 * HEADER_GAP;
                 let [title, artist] = sheet.header.as_ref().expect("header");
                 for text in [title, artist] {
-                    assert!(text.is_cut() && x + text.shown_width() <= half + 0.1);
+                    assert!(text.is_cut() && x + text.shown_width() <= limit + 0.1);
                 }
                 assert!((title.size - 1000.0 * TITLE_SIZE * scale * MIN_HEADING).abs() < 0.01);
                 assert!(artist.size < title.size);
@@ -2730,6 +2738,203 @@ mod tests {
                 }
             });
             output.textures_delta.clear();
+        }
+    }
+
+    /// Longer than the left half of a 16:9 window holds, and short enough for the room up to the
+    /// Up next card's place.
+    const LONG_TITLE: &str = "Lanterns Drifting Over the Winter Harbour (Live at Pier Nine)";
+    const LONG_ARTIST: &str = "Marigold Fennimore, Tobias Quill & The Slow Swimmers of Lake Aurel";
+
+    /// Windows of the common shapes, the last one just wide enough for a right half.
+    const WIDE_WINDOWS: [Vec2; 4] = [
+        WIDE,
+        Vec2::new(1366.0, 768.0),
+        Vec2::new(2560.0, 1080.0),
+        Vec2::new(1297.0, 1080.0),
+    ];
+
+    /// A player at `now` of 100 seconds of a song with another one queued.
+    fn titled(title: &str, artist: &str, now: f64) -> PlayerState {
+        let mut player = player_at(now, Some(100.0));
+        player.next = player.current.clone();
+        let song = player.current.as_mut().expect("song");
+        song.title = title.into();
+        song.artist = artist.into();
+        player
+    }
+
+    /// The Up next card and the page laid out in a window of this `size`, once the card has
+    /// settled.
+    fn laid_out(ctx: &egui::Context, size: Vec2, view: &View) -> (UpNext, Sheet) {
+        let mut laid_out = None;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                time: Some(ctx.input(|i| i.time) + 1.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let screen = Rect::from_min_size(Pos2::ZERO, size);
+                let up_next = UpNext::new(ui, screen, view);
+                let sheet = Sheet::new(ui.painter(), screen, &up_next, view);
+                laid_out = Some((up_next, sheet));
+            });
+            output.textures_delta.clear();
+        }
+        laid_out.expect("frame")
+    }
+
+    /// Where the title and artist show: from the cover's edge to the end of the longer one.
+    fn header_area(sheet: &Sheet, unit: f32) -> Rect {
+        let [title, artist] = sheet.header.as_ref().expect("header");
+        let height = title.galley.size().y + unit * 0.004 + artist.galley.size().y;
+        let left = sheet.cover.right() + unit * HEADER_GAP;
+        let top = (sheet.cover.center().y - height / 2.0).max(sheet.cover.top());
+        let width = title.shown_width().max(artist.shown_width());
+        Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height))
+    }
+
+    #[test]
+    fn long_titles_and_artists_run_past_the_left_half() {
+        let ctx = with_fonts();
+        for size in [WIDE, Vec2::new(1366.0, 768.0)] {
+            let unit = size.y;
+            let player = titled(LONG_TITLE, LONG_ARTIST, 25.0);
+            let (_, sheet) = laid_out(&ctx, size, &test_view(&player));
+            let [title, artist] = sheet.header.as_ref().expect("header");
+            let x = sheet.cover.right() + unit * HEADER_GAP;
+            for (text, full) in [(title, TITLE_SIZE), (artist, ARTIST_SIZE)] {
+                assert!((text.size - unit * full).abs() < 0.01);
+                assert!(!text.is_cut());
+                assert!(x + text.shown_width() > size.x * LEFT_HALF, "{size}");
+            }
+            // Everything below them stays where it is with short ones.
+            let player = titled("Title", "Artist", 25.0);
+            let (_, short) = laid_out(&ctx, size, &test_view(&player));
+            assert_eq!(sheet.page, short.page);
+            assert_eq!(sheet.page.right(), size.x * LEFT_HALF);
+        }
+    }
+
+    #[test]
+    fn longer_titles_shrink_and_then_fade_before_the_cards_place() {
+        let ctx = with_fonts();
+        let (full, unit) = (WIDE.y * TITLE_SIZE, WIDE.y);
+        let at = |title: &str| {
+            let player = titled(title, "Artist", 25.0);
+            let (up_next, sheet) = laid_out(&ctx, WIDE, &test_view(&player));
+            let limit = up_next.rect().left() - unit * CARD_GAP;
+            let end = header_area(&sheet, unit).right();
+            let [title, artist] = sheet.header.expect("header");
+            // The artist shrinks along.
+            let share = artist.size / (unit * ARTIST_SIZE);
+            assert!((share - title.size / full).abs() < 1e-3);
+            (title, end, limit)
+        };
+        let (title, end, limit) = at(&format!("{LONG_TITLE} {}", &LONG_TITLE[..16]));
+        assert!(title.size < full && title.size > full * MIN_HEADING);
+        assert!(!title.is_cut() && end <= limit && end > limit - unit * 0.03);
+        let (title, end, limit) = at(&LONG_TITLE.repeat(3));
+        assert_eq!(title.size, full * MIN_HEADING);
+        assert!(title.is_cut() && (end - limit).abs() < 0.01);
+        // Nothing is left of the letters at the limit.
+        let row = &title.galley.rows[0];
+        let vertices = &row.row.visuals.mesh.vertices;
+        let past = |v: &&Vertex| row.pos.x + v.pos.x >= title.shown_width();
+        assert!(vertices.iter().filter(past).count() > 0);
+        assert!(vertices.iter().filter(past).all(|v| v.color.a() == 0));
+    }
+
+    #[test]
+    fn the_title_and_artist_never_meet_the_card() {
+        let ctx = with_fonts();
+        let long = "WM ".repeat(60);
+        for size in WIDE_WINDOWS {
+            assert!(is_wide(size));
+            let unit = size.y;
+            for (card, text) in [(1.0, 1.0), (2.0, 1.0), (4.0, 1.0), (1.0, 2.0)] {
+                let at = |now: f64| {
+                    let player = titled(&long, &long, now);
+                    let view = View {
+                        up_next_size: card,
+                        sizes: TextSizes {
+                            title: text,
+                            artist: text,
+                            ..TextSizes::default()
+                        },
+                        ..test_view(&player)
+                    };
+                    laid_out(&ctx, size, &view)
+                };
+                let case = format!("{size} {card} {text}");
+                let (hidden, before) = at(25.0);
+                let (shown, after) = at(95.0);
+                assert_eq!((hidden.shown(), shown.shown()), (0.0, 1.0), "{case}");
+                assert_eq!(hidden.rect(), shown.rect(), "{case}");
+                let area = header_area(&after, unit);
+                let clear = shown.rect().expand(unit * CARD_GAP - 0.1);
+                assert!(!area.intersects(clear), "{case}: {area}");
+                assert!(area.right() <= after.right + 0.1, "{case}");
+                // The size stays, and the place too unless the card needs it.
+                let sizes = |sheet: &Sheet| {
+                    let [title, artist] = sheet.header.as_ref().expect("header");
+                    [title, artist].map(|t| (t.size, t.shown_width()))
+                };
+                assert_eq!(sizes(&before), sizes(&after), "{case}");
+                let left_half = size.x * LEFT_HALF;
+                if shown.rect().left() - unit * CARD_GAP >= left_half {
+                    assert_eq!(before.cover, after.cover, "{case}");
+                    assert_eq!(header_area(&before, unit), area, "{case}");
+                } else {
+                    assert!(area.top() > shown.rect().bottom(), "{case}");
+                    assert!((area.right() - after.right).abs() < 0.1, "{case}");
+                }
+                assert_eq!(before.page, after.page, "{case}");
+                // The notes begin below it, with and without the card.
+                let player = titled(&long, &long, 95.0);
+                let screen = Rect::from_min_size(Pos2::ZERO, size);
+                let notes = notes_area(screen, &after, &shown, &test_view(&player));
+                for sheet in [&before, &after] {
+                    let area = header_area(sheet, unit);
+                    assert!(notes.top() > area.bottom() + unit * 0.05, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tall_and_square_windows_give_the_title_their_full_width() {
+        let ctx = with_fonts();
+        let long = LONG_TITLE.repeat(3);
+        let player = titled(&long, &long, 25.0);
+        for size in [
+            Vec2::new(1080.0, 1920.0),
+            Vec2::splat(1080.0),
+            Vec2::new(1296.0, 1080.0),
+        ] {
+            assert!(!is_wide(size));
+            let (_, sheet) = laid_out(&ctx, size, &test_view(&player));
+            let end = header_area(&sheet, size.min_elem()).right();
+            assert!((end - size.x * 0.92).abs() < 0.1, "{size}: {end}");
+            assert_eq!(sheet.page.right(), sheet.right);
+        }
+    }
+
+    #[test]
+    fn exported_frames_set_the_title_like_the_display() {
+        let long = LONG_TITLE.repeat(3);
+        for (title, artist) in [(LONG_TITLE, LONG_ARTIST), (&long, &long)] {
+            let player = titled(title, artist, 25.0);
+            let [display, clip] = [false, true].map(|capture| {
+                let view = View {
+                    capture,
+                    show_clock: false,
+                    lyrics: LyricsState::Found(Arc::new(encore::lyrics::lrc::parse_lrc(SUNG))),
+                    ..test_view(&player)
+                };
+                drawn(&with_fonts(), WIDE, 0.0, &view)
+            });
+            assert!(display == clip);
         }
     }
 
