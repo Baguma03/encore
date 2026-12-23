@@ -273,6 +273,14 @@ fn parse_search(json: &str) -> Result<Vec<Hit>, Error> {
 struct Song {
     about: String,
     album: String,
+    /// The address of its page, when that is a usable one.
+    url: Option<String>,
+}
+
+/// `url` if it is the address of a page on genius.com, to be opened in a browser.
+pub fn page_address(url: &str) -> Option<&str> {
+    let is_plain = |c: char| !c.is_control() && !c.is_whitespace();
+    (url.starts_with("https://genius.com/") && url.chars().all(is_plain)).then_some(url)
 }
 
 /// The song in the answer to a request for one; fields it lacks are empty.
@@ -286,6 +294,10 @@ fn parse_song(json: &str) -> Result<Song, Error> {
     Ok(Song {
         about: text(&song["description"]["plain"]),
         album: text(&song["album"]["name"]),
+        url: song["url"]
+            .as_str()
+            .and_then(page_address)
+            .map(str::to_owned),
     })
 }
 
@@ -635,6 +647,9 @@ pub fn find_song(api: &dyn Api, key: &SongKey) -> Result<Option<u64>, Error> {
 /// The texts about a song, as Genius has them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fetched {
+    /// The address of the song's page, empty when the answer had no usable one. `None` in
+    /// a cached answer that does not tell.
+    pub url: Option<String>,
     pub about: String,
     pub notes: Vec<Annotation>,
 }
@@ -683,9 +698,10 @@ fn parse_referents(json: &str) -> Result<(usize, Vec<Annotation>), Error> {
     Ok((referents.len(), notes))
 }
 
-/// The About text and the annotations of the song `id`, or `None` when there is no such song.
+/// The page's address, the About text and the annotations of the song `id`, or `None` when there
+/// is no such song.
 pub fn fetch(api: &dyn Api, id: u64) -> Result<Option<Fetched>, Error> {
-    let Some(Song { about, .. }) = song(api, id)? else {
+    let Some(Song { about, url, .. }) = song(api, id)? else {
         return Ok(None);
     };
     let mut notes = Vec::new();
@@ -699,7 +715,11 @@ pub fn fetch(api: &dyn Api, id: u64) -> Result<Option<Fetched>, Error> {
             break;
         }
     }
-    Ok(Some(Fetched { about, notes }))
+    Ok(Some(Fetched {
+        url: Some(url.unwrap_or_default()),
+        about,
+        notes,
+    }))
 }
 
 #[cfg(test)]
@@ -1271,12 +1291,14 @@ mod tests {
             parse_song(&answer(json!({ "song": song })).to_string()),
             Ok(Song {
                 about: "About.".into(),
-                album: "Harbour".into()
+                album: "Harbour".into(),
+                url: None,
             })
         );
         let empty = Song {
             about: String::new(),
             album: String::new(),
+            url: None,
         };
         for song in [json!({}), json!({"album": null, "description": "?"})] {
             assert_eq!(
@@ -1286,6 +1308,55 @@ mod tests {
         }
         for bad in ["nope", "{}", r#"{"response":{"song":null}}"#] {
             assert!(matches!(parse_song(bad), Err(Error::Failed(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_addresses_on_genius_are_taken() {
+        let fetched = |url: Value| {
+            let song = json!({"song": {"url": url, "description": {"plain": "About."}}});
+            let api = Fake::default().with("/songs/9?", 200, answer(song)).with(
+                "/referents?",
+                200,
+                referents(&[]),
+            );
+            let fetched = fetch(&api, 9).unwrap().unwrap();
+            assert_eq!(fetched.about, "About.", "{url}");
+            // The address costs no request.
+            assert_eq!(api.asked().len(), 2);
+            fetched.url.expect("known whether there is one")
+        };
+        for good in [
+            "https://genius.com/Nora-vale-paper-boats-lyrics",
+            "https://genius.com/songs/9?a=%20b#note",
+        ] {
+            assert_eq!(fetched(good.into()), good);
+        }
+        for bad in [
+            "",
+            "https://genius.com",
+            "http://genius.com/a",
+            "HTTPS://genius.com/a",
+            "https://example.com/a",
+            "https://api.genius.com/a",
+            "https://genius.com.example/",
+            "https://genius.com@example.com/",
+            "https://genius.com:80/a",
+            " https://genius.com/a",
+            "https://genius.com/a b",
+            "https://genius.com/a\u{a0}b",
+            "https://genius.com/a\n",
+            "https://genius.com/a\tb",
+            "https://genius.com/a\0",
+            "https://genius.com/a\u{7f}",
+            "//genius.com/a",
+            "file:///etc/hosts",
+            "--help",
+        ] {
+            assert_eq!(fetched(bad.into()), "", "{bad:?}");
+        }
+        for bad in [Value::Null, json!(7), json!(["https://genius.com/a"])] {
+            assert_eq!(fetched(bad), "");
         }
     }
 

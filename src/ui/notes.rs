@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use egui::epaint::TextShape;
 use egui::text::{LayoutJob, TextFormat};
-use egui::{FontFamily, FontId, Galley, Painter, Pos2, Rect};
+use egui::{CursorIcon, FontFamily, FontId, Galley, Id, Painter, Pos2, Rect, Sense, Vec2};
 use encore::genius::schedule::{self, Entry, Kind};
 use encore::genius::Paragraph;
 use encore::lyrics::LyricsState;
@@ -41,26 +41,30 @@ const HEADING_INK: f32 = 0.72;
 pub(super) const TEXT_INK: f32 = 0.92;
 const CREDIT_INK: f32 = 0.55;
 
+/// Room beside the credit that belongs to it for the pointer, relative to the size of the text,
+/// and the least size of that area in points.
+const CREDIT_PAD: f32 = 0.25;
+const CREDIT_AREA: Vec2 = Vec2::new(60.0, 32.0);
+
 /// Seconds for a note to appear and to go.
 pub(super) const FADE_IN: f64 = 0.6;
 const FADE_OUT: f64 = 0.35;
 
 /// Paints the note for the playback position in `area` at opacity `alpha`. `level` is the
 /// baseline of the line being sung, where an annotation starts. `unit` is the window's shorter
-/// side.
-pub fn paint(
-    painter: &Painter,
+/// side. Returns the address of the song's page when the credit was clicked.
+pub fn paint<'a>(
+    ui: &egui::Ui,
     area: Rect,
     level: Option<f32>,
     unit: f32,
-    view: &View,
+    view: &View<'a>,
     alpha: f32,
-) {
-    let (Some(page), Some(song)) = (view.notes, view.player.current.as_ref()) else {
-        return;
-    };
+) -> Option<&'a str> {
+    let painter = &ui.painter_at(ui.max_rect());
+    let (page, song) = (view.notes?, view.player.current.as_ref()?);
     if area.height() < unit * MIN_HEIGHT {
-        return;
+        return None;
     }
     let lyrics = match &view.lyrics {
         LyricsState::Found(lyrics) if view.lyrics_enabled => Some(lyrics.as_ref()),
@@ -77,9 +81,7 @@ pub fn paint(
 
     let now = view.player.elapsed().as_secs_f64();
     let on_show = |(_, entry): &(usize, &Entry)| (entry.from..entry.until).contains(&now);
-    let Some((number, entry)) = entries.iter().enumerate().find(on_show) else {
-        return;
-    };
+    let (number, entry) = entries.iter().enumerate().find(on_show)?;
     let shown = opacity(entry, now);
     if shown < 1.0 {
         keep_writing(painter, view);
@@ -106,16 +108,28 @@ pub fn paint(
     let fitted = kept(painter, "handwritten-note", hasher.finish(), || {
         Fitted::new(painter, entry, area, level, unit * TEXT_SIZE)
     });
-    if let Some(fitted) = fitted.as_ref() {
-        let note = Printed::new(
-            painter,
-            &entry.kind,
-            &fitted.text,
-            fitted.size,
-            area.width(),
-        );
-        note.paint(painter, Pos2::new(area.left(), fitted.top), alpha * shown);
-    }
+    let fitted = fitted.as_ref().as_ref()?;
+    let note = Printed::new(
+        painter,
+        &entry.kind,
+        &fitted.text,
+        fitted.size,
+        area.width(),
+    );
+    let pos = Pos2::new(area.left(), fitted.top);
+    let alpha = alpha * shown;
+    let credit = page.url.as_deref().filter(|_| alpha > 0.0).map(|url| {
+        // A press on the credit of one page is no click on that of the next. It takes no
+        // keyboard focus, as the keys belong to the display.
+        let id = Id::unique("handwritten-credit").with(page.id);
+        let response = ui
+            .interact(note.credit_area(pos, fitted.size), id, Sense::CLICK)
+            .on_hover_cursor(CursorIcon::PointingHand);
+        (url, response)
+    });
+    let lit = credit.as_ref().is_some_and(|(_, r)| r.hovered());
+    note.paint(painter, pos, alpha, lit);
+    credit.filter(|(_, r)| r.clicked()).map(|(url, _)| url)
 }
 
 /// How far an entry has faded in at `now`, or is left of it at its end.
@@ -254,8 +268,27 @@ impl Printed {
         top + credit.size().y
     }
 
-    fn paint(self, painter: &Painter, pos: Pos2, alpha: f32) {
-        for (galley, top, ink) in self.parts {
+    /// The area of the credit for the pointer when the note is at `pos`: the word with some room
+    /// around it, but nothing of the text above.
+    fn credit_area(&self, pos: Pos2, size: f32) -> Rect {
+        let [_, (text, text_top, _), (credit, credit_top, _)] = &self.parts;
+        let word = Rect::from_min_size(pos + Vec2::new(0.0, *credit_top), credit.size());
+        let width = (word.width() + 2.0 * size * CREDIT_PAD).max(CREDIT_AREA.x);
+        let text_bottom = pos.y + text_top + text.size().y;
+        let top = word
+            .top()
+            .min(word.bottom() - CREDIT_AREA.y)
+            .max(text_bottom);
+        let bottom = word.bottom().max(top + CREDIT_AREA.y);
+        let x = word.center().x;
+        Rect::from_x_y_ranges(x - width / 2.0..=x + width / 2.0, top..=bottom)
+    }
+
+    /// Paints the note at `pos`, with the credit as clear as the text when it is `lit`.
+    fn paint(self, painter: &Painter, pos: Pos2, alpha: f32, lit: bool) {
+        let [heading, text, (credit, top, ink)] = self.parts;
+        let credit = (credit, top, if lit { TEXT_INK } else { ink });
+        for (galley, top, ink) in [heading, text, credit] {
             let shape = TextShape::new(Pos2::new(pos.x, pos.y + top), galley, INK);
             painter.add(shape.with_opacity_factor(ink * alpha));
         }
@@ -578,6 +611,7 @@ mod tests {
             for (characters, count) in [(560, 14), (1000, 25)] {
                 let page = Page {
                     id: 1,
+                    url: None,
                     about: boats(count),
                     notes: vec![],
                 };
@@ -606,6 +640,7 @@ mod tests {
             for (lemma, rows) in [("Harbour bells", 1), (long, 2)] {
                 let page = Page {
                     id: 1,
+                    url: None,
                     about: vec![],
                     notes: vec![Note {
                         line: 0,
@@ -646,6 +681,7 @@ mod tests {
         let lyrics = encore::lyrics::lrc::parse_lrc("[00:10.00]Harbour bells are ringing\n");
         let explained = Page {
             id: 1,
+            url: None,
             about: vec![],
             notes: vec![Note {
                 line: 0,
@@ -657,6 +693,7 @@ mod tests {
         };
         let about = Page {
             id: 2,
+            url: None,
             about: boats(25),
             notes: vec![],
         };
@@ -679,6 +716,7 @@ mod tests {
         // Crimson Pro has no arrows, so these come from the fonts behind it.
         let page = Page {
             id: 1,
+            url: None,
             about: vec![vec!["→ → → → → → → → → →.".into(); 22]],
             notes: vec![],
         };
@@ -687,7 +725,7 @@ mod tests {
         let sizes = |ctx: &egui::Context| -> Vec<(f32, usize)> {
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 let area = area(290.0);
-                paint(ui.painter(), area, None, UNIT, &view, 1.0);
+                paint(ui, area, None, UNIT, &view, 1.0);
             });
             output.textures_delta.clear();
             let text = |shape: &egui::epaint::ClippedShape| match &shape.shape {

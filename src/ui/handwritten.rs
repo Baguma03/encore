@@ -31,7 +31,7 @@ use super::fonts::HANDWRITING;
 use super::scheme::{contrast, from_hsl, mix, to_hsl, Ink};
 use super::up_next::{self, UpNext};
 use super::widgets::{ease, lerp, Heading};
-use super::{display_bold, display_light, fit_text, notes, with_alpha, View};
+use super::{display_bold, display_light, fit_text, notes, toasts, with_alpha, View};
 use crate::art::ArtTextures;
 use crate::config::{LyricsAlign, LyricsWriting};
 use crate::export::Aspect;
@@ -195,8 +195,29 @@ pub fn is_wide(size: Vec2) -> bool {
     size.x > size.y * 1.2
 }
 
-/// Draws the layout and returns the command a click asked for, if any.
+/// What was clicked.
+#[derive(Debug, PartialEq)]
+enum Click<'a> {
+    /// The page, anywhere but on the credit.
+    Page,
+    /// The credit of the notes, with the address it stands for.
+    Credit(&'a str),
+}
+
+/// Draws the layout and returns the command a click asked for, if any. A click on the credit of
+/// the notes opens the song's page on genius.com in the browser instead.
 pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
+    match draw_page(ui, view)? {
+        Click::Page => Some(Command::TogglePause),
+        Click::Credit(url) => {
+            toasts::open_on_desktop(url);
+            None
+        }
+    }
+}
+
+/// Draws the layout and tells what was clicked, if anything.
+fn draw_page<'a>(ui: &mut egui::Ui, view: &View<'a>) -> Option<Click<'a>> {
     let screen = ui.max_rect();
     let id = Id::unique("handwritten-layout");
     let background = (!view.capture).then(|| ui.interact(screen, id, Sense::click()));
@@ -204,7 +225,7 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
         background
             .as_ref()
             .is_some_and(|r| r.clicked())
-            .then_some(Command::TogglePause)
+            .then_some(Click::Page)
     };
     let painter = ui.painter_at(screen);
     let unit = screen.width().min(screen.height());
@@ -271,12 +292,12 @@ pub fn draw(ui: &mut egui::Ui, view: &View) -> Option<Command> {
         is_wide(screen.size()) && !view.capture && view.player.state != PlayState::Stopped;
     let page = view.notes.filter(|_| has_notes);
     let arrived = notes_arrived(ui.ctx(), id.with("notes"), page);
-    if page.is_some() {
+    let credit = page.and_then(|_| {
         let area = notes_area(screen, &sheet, &up_next, view);
-        notes::paint(&painter, area, level, unit, view, arrived);
-    }
+        notes::paint(ui, area, level, unit, view, arrived)
+    });
 
-    background_click()
+    credit.map(Click::Credit).or_else(background_click)
 }
 
 /// How far the notes have faded in, from 0 to 1, since `page` took the place of another one or
@@ -3132,6 +3153,7 @@ mod tests {
         let sentence = "The harbour was drawn from memory.".to_owned();
         Page {
             id: if about { 1 } else { 2 },
+            url: None,
             about: if about { vec![vec![sentence]] } else { vec![] },
             notes: vec![
                 note(1, "Harbour bells", "They ring for the evening ferry."),
@@ -3412,6 +3434,7 @@ mod tests {
         assert_eq!(text.len(), 560);
         let page = Page {
             id: 3,
+            url: None,
             about: vec![sentences[..5].to_vec(), sentences[5..].to_vec()],
             notes: vec![],
         };
@@ -3448,6 +3471,264 @@ mod tests {
                 with.retain(|s| !is_note(s));
                 assert!(with == without, "{writing:?} at {now}");
             }
+        }
+    }
+
+    const ADDRESS: &str = "https://genius.com/Artist-title-lyrics";
+
+    /// [`notes_page`] with an About text and the address of the song's page.
+    fn linked_page() -> Page {
+        Page {
+            url: Some(ADDRESS.into()),
+            ..notes_page(true)
+        }
+    }
+
+    /// A window that shows the layout, with a pointer.
+    struct Pointed {
+        ctx: egui::Context,
+        size: Vec2,
+        time: f64,
+        /// Covers the layout like the panels do.
+        covered: bool,
+    }
+
+    /// What a frame gave.
+    struct Frame<'a> {
+        click: Option<Click<'a>>,
+        shapes: Vec<ClippedShape>,
+        cursor: egui::CursorIcon,
+    }
+
+    impl Pointed {
+        fn new(size: Vec2) -> Self {
+            Self {
+                ctx: with_fonts(),
+                size,
+                time: 0.0,
+                covered: false,
+            }
+        }
+
+        fn frame<'a>(&mut self, view: &View<'a>, events: Vec<egui::Event>) -> Frame<'a> {
+            self.time += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut click = None;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                click = egui::CentralPanel::no_frame()
+                    .show(ui, |ui| draw_page(ui, view))
+                    .inner;
+                if self.covered {
+                    egui::Modal::new(Id::unique("panel")).show(ui.ctx(), |ui| ui.label("Panel"));
+                }
+            });
+            output.textures_delta.clear();
+            Frame {
+                click,
+                shapes: output.shapes,
+                cursor: output.platform_output.cursor_icon,
+            }
+        }
+
+        /// Moves the pointer to `pos` and returns the frame after it has got there.
+        fn hover<'a>(&mut self, view: &View<'a>, pos: Pos2) -> Frame<'a> {
+            self.frame(view, vec![egui::Event::PointerMoved(pos)]);
+            self.frame(view, vec![])
+        }
+
+        /// Clicks at `pos`, and returns what that was on. No other frame reports a click.
+        fn click<'a>(&mut self, view: &View<'a>, pos: Pos2) -> Option<Click<'a>> {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(self.hover(view, pos).click, None);
+            assert_eq!(self.frame(view, vec![button(true)]).click, None);
+            let click = self.frame(view, vec![button(false)]).click;
+            assert_eq!(self.frame(view, vec![]).click, None);
+            click
+        }
+    }
+
+    /// The places of the text and the credit of the note among `shapes`.
+    fn text_and_credit(shapes: &[ClippedShape]) -> [Rect; 2] {
+        let [_, text, credit] = note(shapes).expect("note");
+        [text, credit].map(|t| Rect::from_min_size(t.pos, t.galley.size()))
+    }
+
+    #[test]
+    fn a_click_on_the_credit_gives_the_address_and_no_pause() {
+        let page = linked_page();
+        // The About text, an annotation, and one that is fading in.
+        for now in [5.0, 25.0, 20.3] {
+            let player = player_at(now, None);
+            let view = notes_view(&player, &page);
+            let mut window = Pointed::new(WIDE);
+            let [text, credit] = text_and_credit(&window.frame(&view, vec![]).shapes);
+            for pos in [
+                credit.center(),
+                credit.left_center() - Vec2::new(5.0, 0.0),
+                credit.right_center() + Vec2::new(5.0, 0.0),
+            ] {
+                let click = window.click(&view, pos);
+                assert_eq!(click, Some(Click::Credit(ADDRESS)), "{pos} at {now}");
+            }
+            for pos in [
+                credit.left_center() - Vec2::new(30.0, 0.0),
+                credit.right_center() + Vec2::new(30.0, 0.0),
+                credit.center_bottom() + Vec2::new(0.0, 30.0),
+                Pos2::new(credit.center().x, text.bottom() - 2.0),
+                text.center(),
+                Pos2::new(300.0, 600.0),
+            ] {
+                let click = window.click(&view, pos);
+                assert_eq!(click, Some(Click::Page), "{pos} at {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_credit_is_large_enough_to_click_and_clear_of_the_text() {
+        let page = linked_page();
+        let player = player_at(25.0, None);
+        for size in [
+            Vec2::new(640.0, 360.0),
+            Vec2::new(1366.0, 768.0),
+            WIDE,
+            Vec2::new(3840.0, 2160.0),
+        ] {
+            let view = notes_view(&player, &page);
+            let mut window = Pointed::new(size);
+            let [text, credit] = text_and_credit(&window.frame(&view, vec![]).shapes);
+            let id = Id::unique("handwritten-credit").with(page.id);
+            let area = window.ctx.read_response(id).expect("credit").rect;
+            assert!(area.width() >= 60.0 && area.height() >= 32.0, "{area}");
+            assert!(
+                area.width() <= (credit.width() + size.y * 0.1).max(60.0),
+                "{area}"
+            );
+            assert!(area.contains_rect(credit), "{area} {credit}");
+            assert!(area.top() >= text.bottom(), "{area} {text}");
+        }
+    }
+
+    #[test]
+    fn there_is_nothing_to_click_without_a_credit_or_an_address() {
+        let (linked, bare) = (linked_page(), notes_page(true));
+        let player = player_at(25.0, None);
+        let place = |now: f64| {
+            let player = player_at(now, None);
+            let shapes = drawn(&with_fonts(), WIDE, 0.0, &notes_view(&player, &linked));
+            text_and_credit(&shapes)[1].center()
+        };
+        let pos = place(25.0);
+        let click = |view: &View| {
+            let mut window = Pointed::new(WIDE);
+            let cursor = window.hover(view, pos).cursor;
+            assert_eq!(cursor, egui::CursorIcon::Default);
+            window.click(view, pos) == Some(Click::Page)
+        };
+        assert!(click(&notes_view(&player, &bare)));
+        let mut without = notes_view(&player, &linked);
+        without.notes = None;
+        assert!(click(&without));
+        let mut clip = notes_view(&player, &linked);
+        clip.capture = true;
+        assert_eq!(Pointed::new(WIDE).click(&clip, pos), None);
+
+        // The first instant of a note, when nothing of it can be seen.
+        let start = player_at(20.0, None);
+        let view = notes_view(&start, &linked);
+        let mut window = Pointed::new(WIDE);
+        let frame = window.hover(&view, place(20.0));
+        let [.., credit] = note(&frame.shapes).expect("note");
+        assert_eq!(credit.opacity_factor, 0.0);
+        assert_eq!(frame.cursor, egui::CursorIcon::Default);
+        assert_eq!(window.click(&view, place(20.0)), Some(Click::Page));
+    }
+
+    #[test]
+    fn a_panel_over_the_page_takes_the_clicks() {
+        let page = linked_page();
+        let player = player_at(25.0, None);
+        let view = notes_view(&player, &page);
+        let mut window = Pointed::new(WIDE);
+        let pos = text_and_credit(&window.frame(&view, vec![]).shapes)[1].center();
+        window.covered = true;
+        window.frame(&view, vec![]);
+        assert_eq!(window.click(&view, pos), None);
+        assert_ne!(
+            window.hover(&view, pos).cursor,
+            egui::CursorIcon::PointingHand
+        );
+    }
+
+    #[test]
+    fn keys_do_not_reach_the_credit() {
+        let page = linked_page();
+        let player = player_at(25.0, None);
+        let view = notes_view(&player, &page);
+        let mut window = Pointed::new(WIDE);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for _ in 0..4 {
+            window.frame(&view, vec![key(egui::Key::Tab)]);
+            for press in [egui::Key::Space, egui::Key::Enter] {
+                let click = window.frame(&view, vec![key(press)]).click;
+                assert!(!matches!(click, Some(Click::Credit(_))), "{press:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pointer_changes_only_the_credit() {
+        let (linked, bare) = (linked_page(), notes_page(true));
+        for now in [5.0, 25.0, 20.3] {
+            let player = player_at(now, None);
+            let view = notes_view(&player, &linked);
+            let mut window = Pointed::new(WIDE);
+            let away = window.hover(&view, Pos2::new(300.0, 600.0));
+            assert_eq!(away.cursor, egui::CursorIcon::Default);
+            // An address alone changes nothing that is seen.
+            let mut other = Pointed::new(WIDE);
+            let plain = other.hover(&notes_view(&player, &bare), Pos2::new(300.0, 600.0));
+            assert!(away.shapes == plain.shapes, "at {now}");
+
+            let place = text_and_credit(&away.shapes)[1].center();
+            let over = window.hover(&view, place);
+            assert_eq!(over.cursor, egui::CursorIcon::PointingHand);
+            assert_eq!(over.shapes.len(), away.shapes.len());
+            let changed: Vec<_> = away
+                .shapes
+                .iter()
+                .zip(&over.shapes)
+                .filter(|(a, b)| a != b)
+                .collect();
+            let [(before, after)] = changed[..] else {
+                panic!("{} shapes changed at {now}", changed.len());
+            };
+            let [_, text, _] = note(&over.shapes).expect("note");
+            let (before, after) = (text_in(before, BOOK), text_in(after, BOOK));
+            let (before, after) = (before.expect("credit"), after.expect("credit"));
+            assert_eq!(after.galley.text(), "Genius");
+            assert_eq!(after.pos, before.pos);
+            assert!((after.opacity_factor - text.opacity_factor).abs() < 1e-6);
+            assert!(before.opacity_factor < text.opacity_factor * 0.7);
+
+            let gone = window.hover(&view, Pos2::new(300.0, 600.0));
+            assert!(gone.shapes == away.shapes, "at {now}");
         }
     }
 
@@ -4055,8 +4336,22 @@ mod tests {
         };
         Page {
             id: 1,
+            url: Some("https://genius.com/a-lyrics".into()),
             about,
             notes,
+        }
+    }
+
+    /// Keeps the pointer in one place.
+    struct PointerAt(Pos2);
+
+    impl egui::Plugin for PointerAt {
+        fn debug_name(&self) -> &'static str {
+            "pointer"
+        }
+
+        fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+            input.events.push(egui::Event::PointerMoved(self.0));
         }
     }
 
@@ -4073,7 +4368,7 @@ mod tests {
     /// sung lines and sign the page in place of the artist; an empty name is the artist's turn.
     /// `ENCORE_HANDWRITTEN_NOTES` adds notes on the second and the last sung line: `note` short
     /// ones, `long` ones with a long heading and sentence, `about` the About text alone and `both`
-    /// that and the short ones.
+    /// that and the short ones. `ENCORE_HANDWRITTEN_POINTER` (`<x>,<y>`) is where the pointer is.
     #[test]
     #[ignore = "needs a GPU"]
     fn handwritten_snapshot() {
@@ -4162,6 +4457,11 @@ mod tests {
         };
 
         let mut r = Renderer::new([w, h]).expect("renderer");
+        if let Some(at) = env("POINTER") {
+            let (x, y) = at.split_once(',').expect("<x>,<y>");
+            let at = [x, y].map(|v| v.parse().expect("points"));
+            r.ctx().add_plugin(PointerAt(at.into()));
+        }
         let font = env("FONT").map_or_else(Default::default, |entry| {
             let spec = crate::ui::fonts::FontSpec::parse(&entry, None);
             crate::ui::fonts::resolve(&spec).expect("display font")

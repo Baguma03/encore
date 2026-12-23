@@ -1,6 +1,8 @@
 //! Small notification cards stacked in the bottom-right corner.
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use egui::{
@@ -139,7 +141,7 @@ impl Toasts {
             });
 
         if let Some(dir) = open {
-            open_folder(dir);
+            open_on_desktop(dir);
         }
         cancel
     }
@@ -201,21 +203,41 @@ fn progress_card(ui: &mut egui::Ui, p: &Progress) -> bool {
     cancel
 }
 
-/// Opens `dir` in the file manager without waiting for it.
-fn open_folder(dir: PathBuf) {
-    let spawned = std::process::Command::new("xdg-open")
-        .arg(&dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    match spawned {
+/// The command that opens a folder or an address in the program the desktop has for it.
+fn opener(target: &OsStr) -> Command {
+    let mut command = Command::new("xdg-open");
+    command
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// Opens a folder in the file manager, or an address in the browser, without waiting for it.
+pub(super) fn open_on_desktop(target: impl AsRef<OsStr>) {
+    let target = target.as_ref();
+    match opener(target).spawn() {
         // Reap the child in the background so it doesn't linger as a zombie.
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
         }
-        Err(e) => log::warn!("failed to open {}: {e}", dir.to_string_lossy()),
+        Err(e) => log::warn!("failed to open {}: {e}", target.to_string_lossy()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_is_opened_as_one_argument() {
+        for target in ["/videos/a b; c", "https://genius.com/a?b=$(c)&d"] {
+            let command = opener(OsStr::new(target));
+            assert_eq!(command.get_program(), "xdg-open");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), [target]);
+        }
     }
 }

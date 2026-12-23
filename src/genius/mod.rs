@@ -48,6 +48,8 @@ const MAX_LEMMA: usize = 60;
 pub struct Page {
     /// Differs between any two pages built.
     pub id: u64,
+    /// The address of the song's page on genius.com.
+    pub url: Option<String>,
     pub about: Vec<Paragraph>,
     /// Ordered by line.
     pub notes: Vec<Note>,
@@ -78,6 +80,12 @@ impl Page {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            // It can come from a cache file, which may hold anything.
+            url: fetched
+                .url
+                .as_deref()
+                .and_then(client::page_address)
+                .map(str::to_owned),
             about: text::paragraphs(&fetched.about),
             notes: lyrics
                 .filter(|lyrics| lyrics.is_synced())
@@ -284,8 +292,12 @@ impl Stored {
         result
     }
 
-    /// Whether the answer still counts at the time `now` without asking again.
+    /// Whether the answer still counts at the time `now` without asking again. One about a song
+    /// that does not tell whether its page has an address is to be completed.
     fn is_fresh(&self, now: u64) -> bool {
+        if self.song.is_some() && self.texts.url.is_none() {
+            return false;
+        }
         let limit = if self.song.is_some() {
             FRESH
         } else {
@@ -880,8 +892,14 @@ mod tests {
         }
     }
 
+    /// The address of the page of the song with this About text.
+    fn page_url(about: &str) -> String {
+        format!("https://genius.com/{}-lyrics", about.len())
+    }
+
     fn texts(about: &str) -> Fetched {
         Fetched {
+            url: Some(page_url(about)),
             about: about.into(),
             notes: vec![annotation(
                 "It never points to anywhere",
@@ -1184,7 +1202,8 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             json,
-            json!({"version": 1, "fetched": NOW, "song": 7, "about": "About.", "notes": [{
+            json!({"version": 1, "fetched": NOW, "song": 7, "url": page_url("About."),
+                "about": "About.", "notes": [{
                 "id": 1,
                 "fragment": "It never points to anywhere",
                 "text": "The compass broke.",
@@ -1288,7 +1307,7 @@ mod tests {
             } else if let Some(rest) = path.strip_prefix("/songs/") {
                 id(rest)
                     .and_then(song)
-                    .map(|texts| json!({"song": {"description": {"plain": texts.about}}}))
+                    .map(|texts| json!({"song": {"url": texts.url, "description": {"plain": texts.about}}}))
             } else {
                 let rest = path.strip_prefix("/referents?song_id=").unwrap();
                 id(rest).and_then(song).map(|texts| {
@@ -1650,6 +1669,74 @@ mod tests {
             assert_eq!(stored.texts.about, "New.", "{}", song.title);
         }
         assert_eq!(rig.searches().len(), songs.len());
+    }
+
+    #[test]
+    fn an_answer_without_an_address_is_completed_once() {
+        let song = by_nora("Harbour");
+        // A cache file of the song that lacks the field, a day old.
+        let cache_old = |rig: &Rig| {
+            let old = json!({"version": 1, "fetched": unix_time() - DAY, "song": 99,
+                "about": "About.", "notes": []});
+            fs::create_dir_all(rig.dir.join("cache")).unwrap();
+            fs::write(rig.cache_path(&song), old.to_string()).unwrap();
+        };
+        // The song's page has an address, or none that is usable.
+        let good = page_url("About.");
+        for (url, expected) in [
+            (Some(good.clone()), Some(good.clone())),
+            (Some("https://genius.com.example/".into()), None),
+            (None, None),
+        ] {
+            let rig = Rig::new();
+            cache_old(&rig);
+            rig.add("Harbour", "About.");
+            rig.fake.lock().songs[0].2.url = url;
+            rig.look_up(&song);
+            assert_eq!(rig.page(&song, None).url, expected);
+            assert_eq!(rig.searches().len(), 1);
+            let stored = Stored::read(&rig.cache_path(&song), unix_time()).unwrap();
+            assert_eq!(stored.texts.url, Some(expected.unwrap_or_default()));
+            assert!(stored.is_fresh(unix_time()));
+
+            // The next start finds nothing to ask for.
+            let next = Rig::new();
+            fs::create_dir_all(next.dir.join("cache")).unwrap();
+            fs::copy(rig.cache_path(&song), next.cache_path(&song)).unwrap();
+            next.look_up(&song);
+            assert_eq!(about(&next.page(&song, None)), "About.");
+            assert_eq!(next.fake.lock().sent, 0);
+        }
+
+        // It stays in use when asking fails, and is completed later.
+        let rig = Rig::new();
+        cache_old(&rig);
+        rig.add("Harbour", "About.");
+        rig.set_status(500);
+        rig.look_up(&song);
+        let old = rig.page(&song, None);
+        assert_eq!((about(&old).as_str(), &old.url), ("About.", &None));
+        rig.genius().request(&song);
+        assert!(rig.is_idle());
+        assert_eq!(rig.searches().len(), 1);
+        rig.set_status(0);
+        rig.advance(RETRY_FAILED);
+        rig.look_up(&song);
+        assert_eq!(rig.page(&song, None).url, Some(good));
+        assert_eq!(rig.searches().len(), 2);
+    }
+
+    #[test]
+    fn a_bad_address_in_a_cache_file_is_not_used() {
+        let rig = Rig::new();
+        let song = by_nora("Harbour");
+        let mut texts = texts("About.");
+        texts.url = Some("file:///etc/hosts".into());
+        let answer = Stored::new(Some((99, texts)), unix_time());
+        answer.write(&rig.cache_path(&song)).unwrap();
+        rig.look_up(&song);
+        let page = rig.page(&song, None);
+        assert_eq!((about(&page).as_str(), &page.url), ("About.", &None));
     }
 
     #[test]

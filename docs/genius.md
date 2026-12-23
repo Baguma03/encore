@@ -15,10 +15,12 @@ The file is read once, when Encore starts, so adding, changing or removing it ta
 ## Where the notes show
 The notes are on the right half of the window, in the Handwritten layout, in windows wider than 1.2 times their height, while a song is playing or paused. [Exported clips](export.md) do not have them.
 
-- An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next one, or until it has been read and the About text goes on. With an enlarged [Up next card](configuration.md#up-next-card) it can start lower than the line, because the card's place stays free. It is headed by the first line of the words it explains that is, at least by half, in the lyrics line it stands beside, or else by their first line, and credited "Genius".
+- An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next one, or until it has been read and the About text goes on. With an enlarged [Up next card](configuration.md#up-next-card) it can start lower than the line, because the card's place stays free. It is headed by the first line of the words it explains that is, at least by half, in the lyrics line it stands beside, or else by their first line.
 - The **About** text, headed "About this song", opens the song and stays until the first annotation that comes after there was time to read it, or all through a song without annotations. It goes on, where it stopped, when an annotation has been read, if at least 8 seconds are left until the next one or the end of the song and its next sentence can be read in them. Without synced lyrics, or with lyrics hidden (`y`), it is the only note.
 
 Every text stays for as long as it takes to read, at 18 characters a second and for 5 seconds at least, unless the song ends before. A text for which there is more time shows more sentences, up to a limit. A long text is cut after a sentence, or shortened, and set a little smaller if needed. In a window with too little room for it, nothing is shown.
+
+Both kinds end with the credit "Genius". Clicking it opens the song's page on genius.com in the default browser, through `xdg-open`, and does not pause the song; under the pointer it is as clear as the text. When Genius gave no address for the song, it is plain text.
 
 ## Which annotations are used
 Only annotations that the artist wrote or confirmed, or that Genius marks as accepted, are used, one for each annotated passage. Web addresses, picture captions and quotations introduced by a colon are left out of the texts.
@@ -40,15 +42,17 @@ Some songs are missed for this reason, among them:
 - A title like "Tide feat. Ilse" when neither the artist tag nor Genius names Ilse as an artist.
 
 ## What is sent
-Requests go to `api.genius.com` only, over HTTPS, with the token and the user agent `encore/<version>`. They are made only while the Handwritten layout is on screen in a window wider than 1.2 times its height and a song is playing or paused, for that song and, once its lookup has ended, for the next one. A lookup under way is finished when the layout, the window or the song changes, but songs that were still waiting for their turn are not looked up any more. Nothing is sent for a song whose saved answer is still in use.
+Encore's requests go to `api.genius.com` only, over HTTPS, with the token and the user agent `encore/<version>`. They are made only while the Handwritten layout is on screen in a window wider than 1.2 times its height and a song is playing or paused, for that song and, once its lookup has ended, for the next one. A lookup under way is finished when the layout, the window or the song changes, but songs that were still waiting for their turn are not looked up any more. Nothing is sent for a song whose saved answer is still in use.
 
 A search sends the first artist of the artist tag and the title without featured artists and release notes. When several songs fit equally well, or the title is one like "Intro", up to three of them are asked for by their Genius ids, to compare their albums with the album tag. The About text and the annotations are then asked for by the song's Genius id.
 
 When Genius refuses the token, nothing more is sent until Encore restarts, and cached answers are still shown. When Genius reports too many requests, nothing is sent for 10 minutes, for any song. After another failure, that song is asked for again no sooner than 2 minutes later.
 
-## What is kept
-Answers are saved in `~/.cache/encore/genius/` (`$XDG_CACHE_HOME/encore/genius/` when `XDG_CACHE_HOME` is set), one file per artist tag, title and album: the song's Genius id, the About text, and the annotations with the words they explain and their votes.
+Encore itself never contacts genius.com. Only a click on the credit does, by opening the song's page there in the browser.
 
-An answer is used for 30 days, or 7 days for a song that was not found; then the song is asked for again, and an older answer still shows if that fails. The files are not removed automatically; the folder can be deleted safely. Without the token file, cached answers are not shown.
+## What is kept
+Answers are saved in `~/.cache/encore/genius/` (`$XDG_CACHE_HOME/encore/genius/` when `XDG_CACHE_HOME` is set), one file per artist tag, title and album: the song's Genius id, the address of its page, the About text, and the annotations with the words they explain and their votes.
+
+An answer is used for 30 days, or 7 days for a song that was not found; then the song is asked for again, and an older answer still shows if that fails. A saved answer without a record of the page's address is asked for again in the same way, whatever its age. The files are not removed automatically; the folder can be deleted safely. Without the token file, cached answers are not shown.
 
 The names that sign the page do not come from these requests: they are [pasted in the lyrics manager](lyrics.md#performers) and need no token.

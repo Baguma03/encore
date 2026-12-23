@@ -299,6 +299,7 @@ mod tests {
     fn page(about: usize, notes: Vec<Note>) -> Page {
         Page {
             id: 1,
+            url: None,
             about: (0..about).map(|i| vec![sentence(i, 100)]).collect(),
             notes,
         }
