@@ -18,16 +18,18 @@ use super::handwritten::{baseline, hash_lyrics, keep_writing, kept, ramp, INK};
 use super::{display_light, View};
 
 /// Size of the text, relative to the window's shorter side.
-const TEXT_SIZE: f32 = 0.0306;
+const TEXT_SIZE: f32 = 0.034;
 /// The rest is relative to the size of the text: the credit, the distance between lines, the
 /// space under the heading and above the credit, and the indent of later paragraphs.
-const CREDIT_SIZE: f32 = 0.0204 / TEXT_SIZE;
+const CREDIT_SIZE: f32 = 2.0 / 3.0;
 const LEADING: f32 = 1.39;
 const HEADING_GAP: f32 = 0.36;
 const CREDIT_GAP: f32 = 0.5;
 const INDENT: f32 = 1.4;
-/// Sizes to try for a text that is too tall, relative to the usual one.
-const SCALES: [f32; 5] = [1.0, 0.95, 0.9, 0.85, 0.8];
+/// Sizes to try for a text that is too tall, relative to the usual one. An annotation is set at
+/// one of the first [`NOTE_SCALES`] as long as it has a sentence to leave out.
+const SCALES: [f32; 7] = [1.0, 0.95, 0.9, 0.855, 0.81, 0.765, 0.72];
+const NOTE_SCALES: usize = 3;
 /// Least height for notes, relative to the window's shorter side.
 const MIN_HEIGHT: f32 = 0.2;
 
@@ -142,9 +144,10 @@ struct Fitted {
 
 impl Fitted {
     /// Fits an entry set at `size`, or smaller. An annotation has its first line at `level` and
-    /// moves up when there is no room below. It then leaves out sentences from the end before
-    /// it shrinks. The About text starts at the top and shrinks first, because its next part
-    /// goes on after the last sentence. None when it doesn't fit either way.
+    /// moves up when there is no room below. It then shrinks a little, and leaves out sentences
+    /// from the end before it shrinks further. The About text starts at the top and shrinks all
+    /// the way first, because its next part goes on after the last sentence. None when it
+    /// doesn't fit either way.
     fn new(
         painter: &Painter,
         entry: &Entry,
@@ -160,8 +163,11 @@ impl Fitted {
         let smallest = SCALES[SCALES.len() - 1];
         let choices: Vec<(usize, f32)> = match entry.kind {
             Kind::Note { .. } => {
-                let whole = (2..=count).rev().map(|n| (n, 1.0));
-                whole.chain(SCALES.map(|s| (1, s))).collect()
+                let (large, small) = SCALES.split_at(NOTE_SCALES);
+                let readable = (1..=count)
+                    .rev()
+                    .flat_map(|n| large.iter().map(move |&s| (n, s)));
+                readable.chain(small.iter().map(|&s| (1, s))).collect()
             }
             Kind::About => {
                 let whole = SCALES.map(|s| (count, s)).into_iter();
@@ -246,8 +252,15 @@ impl Printed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting, TextSizes};
+    use crate::player::{Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{install, resolve, DisplayFont, FontSpec};
+    use crate::ui::handwritten;
+    use crate::ui::up_next::UpNext;
     use egui::Vec2;
+    use encore::genius::{Note, Page};
 
     const UNIT: f32 = 1080.0;
     const SIZE: f32 = UNIT * TEXT_SIZE;
@@ -301,22 +314,24 @@ mod tests {
     }
 
     #[test]
-    fn a_tall_note_moves_up_then_loses_sentences_then_shrinks() {
+    fn a_tall_note_moves_up_then_shrinks_a_little_then_loses_sentences() {
         with_painter(|painter| {
             let seen = shrinking(painter, &annotation(5), 600.0);
             let place =
                 |test: &dyn Fn(&Fit) -> bool| seen.iter().position(test).expect("such a height");
             let level = seen[0].2;
             let moved = place(&|s| s.2 < level);
-            let shorter = place(&|s| s.0 < 5);
             let smaller = place(&|s| s.1 < 1.0);
-            assert!(0 < moved && moved < shorter && shorter < smaller);
-            // It is at the very top before it loses anything, and has one sentence left before
-            // it shrinks.
-            assert!(seen[shorter - 1].2 <= 301.0 && seen[smaller - 1].0 == 1);
-            assert!(seen[smaller..].iter().all(|s| s.0 == 1));
+            let shorter = place(&|s| s.0 < 5);
+            let small = place(&|s| s.1 < 0.899);
+            assert!(0 < moved && moved < smaller && smaller < shorter && shorter < small);
+            // It is at the very top before it shrinks, and as small as it gets with a sentence
+            // to spare before it loses one.
+            assert!(seen[smaller - 1].2 <= 301.0);
+            assert!((seen[shorter - 1].1 - 0.9).abs() < 1e-4);
+            assert!(seen[small - 1].0 == 1 && seen[small..].iter().all(|s| s.0 == 1));
             let last = seen[seen.len() - 1];
-            assert!((last.1 - 0.8).abs() < 1e-4, "{last:?}");
+            assert!((last.1 - 0.72).abs() < 1e-4, "{last:?}");
             // Smaller areas are left empty.
             assert!(last.3 > 80.0 && seen.len() < 620, "{last:?}");
         });
@@ -328,9 +343,60 @@ mod tests {
             let seen = shrinking(painter, &entry(Kind::About, 5), 600.0);
             assert!(seen.iter().all(|s| s.2 == 300.0), "it starts at the top");
             let shorter = seen.iter().position(|s| s.0 < 5).expect("fewer");
-            assert!((seen[shorter - 1].1 - 0.8).abs() < 1e-4);
-            assert!(seen[shorter..].iter().all(|s| (s.1 - 0.8).abs() < 1e-4));
+            assert!((seen[shorter - 1].1 - 0.72).abs() < 1e-4);
+            assert!(seen[shorter..].iter().all(|s| (s.1 - 0.72).abs() < 1e-4));
             assert_eq!(seen[seen.len() - 1].0, 1);
+        });
+    }
+
+    #[test]
+    fn texts_have_their_usual_and_smallest_size() {
+        with_painter(|painter| {
+            for entry in [annotation(1), entry(Kind::About, 1)] {
+                let sizes: Vec<f32> = (1..=700)
+                    .rev()
+                    .map_while(|h| Fitted::new(painter, &entry, area(h as f32), None, SIZE))
+                    .map(|fitted| fitted.size)
+                    .collect();
+                assert!((sizes[0] - 36.72).abs() < 0.01, "{}", sizes[0]);
+                let last = sizes[sizes.len() - 1];
+                assert!((last - 26.44).abs() < 0.01, "{last}");
+                assert!(sizes.windows(2).all(|w| w[1] <= w[0] && w[1] > w[0] * 0.94));
+                let note = Printed::new(painter, &entry.kind, &entry.text, SIZE, 729.0);
+                let size = |part: usize| note.parts[part].0.job.sections[0].format.font_id.size;
+                assert_eq!((size(0), size(1)), (SIZE, SIZE));
+                assert!((size(2) - 24.48).abs() < 0.01, "{}", size(2));
+            }
+        });
+    }
+
+    #[test]
+    fn a_note_shrinks_a_little_to_keep_its_sentences() {
+        with_painter(|painter| {
+            let entry = annotation(5);
+            let height = |sentences: usize, scale: f32| {
+                let text = first_sentences(&entry.text, sentences);
+                Printed::new(painter, &entry.kind, &text, SIZE * scale, 729.0).height()
+            };
+            let fit = |height: f32| {
+                let fitted = Fitted::new(painter, &entry, area(height), Some(600.0), SIZE);
+                let fitted = fitted.expect("room");
+                (fitted.text.concat().len(), fitted.size / SIZE)
+            };
+            let kept = |height: f32, sentences: usize, scale: f32| {
+                let (seen, size) = fit(height);
+                assert_eq!(seen, sentences, "at {height}");
+                assert!((size - scale).abs() < 1e-4, "{size} at {height}");
+            };
+            kept(height(5, 1.0) + 1.0, 5, 1.0);
+            // Room for the text at nine tenths, and at no larger size.
+            assert!(height(5, 0.95) > height(5, 0.9) + 1.0);
+            kept(height(5, 0.9) + 1.0, 5, 0.9);
+            // With less room it leaves out a sentence, and the rest is as large as it can be.
+            let room = height(5, 0.9) - 1.0;
+            assert!(height(5, 0.855) < room);
+            let scale = [1.0, 0.95, 0.9].into_iter().find(|&s| height(4, s) <= room);
+            kept(room, 4, scale.expect("room for four sentences"));
         });
     }
 
@@ -371,52 +437,157 @@ mod tests {
         });
     }
 
-    #[test]
-    fn a_new_display_font_lays_the_note_out_anew() {
-        use crate::config::TextSizes;
-        use encore::genius::Page;
-
-        // Crimson Pro has no arrows, so these come from the fonts behind it.
-        let page = Page {
-            id: 1,
-            about: vec![vec!["→ → → → → → → → → →.".into(); 22]],
-            notes: vec![],
-        };
-        let song = crate::player::SongInfo {
+    /// A song paused at 0:20.
+    fn player() -> PlayerState {
+        let song = SongInfo {
             id: 1,
             file: "a.flac".into(),
             title: "Title".into(),
             artist: "Artist".into(),
             album: String::new(),
             duration: None,
-            origin: crate::player::Origin::Mpd,
+            origin: Origin::Mpd,
         };
-        let player = crate::player::PlayerState::snapshot(
-            song,
-            std::time::Duration::from_secs(20),
-            crate::player::PlayState::Paused,
-        );
-        let view = View {
-            player: &player,
+        PlayerState::snapshot(song, Duration::from_secs(20), PlayState::Paused)
+    }
+
+    /// A view of that song with `page` and without lyrics.
+    fn view<'a>(player: &'a PlayerState, page: &'a Page) -> View<'a> {
+        View {
+            player,
             art: Default::default(),
             next_cover: None,
             show_clock: true,
             lyrics_enabled: true,
             lyrics: LyricsState::NotFound,
             singers: None,
-            notes: Some(&page),
+            notes: Some(page),
             now: Default::default(),
             capture: false,
             motion: true,
             artist_bg: false,
             tint: true,
             skip_buttons: false,
-            lyrics_align: crate::config::LyricsAlign::Left,
-            lyrics_flow: crate::config::LyricsFlow::Stacked,
-            lyrics_writing: crate::config::LyricsWriting::Ahead,
+            lyrics_align: LyricsAlign::Left,
+            lyrics_flow: LyricsFlow::Stacked,
+            lyrics_writing: LyricsWriting::Ahead,
             sizes: TextSizes::default(),
             up_next_size: 1.0,
+        }
+    }
+
+    /// The heading, text and credit in a window of this size showing the layout, checked to lie
+    /// beside the lyrics, below the Up next card and above the clock.
+    fn drawn(window: Vec2, view: &View) -> Vec<TextShape> {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, window);
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
         };
+        let mut card = Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            card = UpNext::new(ui, screen, view).rect();
+            egui::CentralPanel::no_frame().show(ui, |ui| handwritten::draw(ui, view));
+        });
+        output.textures_delta.clear();
+        let texts = output.shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Text(text) => Some(text),
+            _ => None,
+        });
+        let book = [BOOK, BOOK_ITALIC].map(|name| FontFamily::Name(name.into()));
+        let printed =
+            |text: &TextShape| book.contains(&text.galley.job.sections[0].format.font_id.family);
+        let (note, others): (Vec<_>, Vec<_>) = texts.partition(printed);
+        let clock = others.iter().find(|t| t.galley.text().contains(':'));
+        let clock = clock.expect("clock").visual_bounding_rect();
+        assert_eq!(note.len(), 3, "{window}");
+        for part in &note {
+            let place = Rect::from_min_size(part.pos, part.galley.size());
+            let case = format!("{window}: {place}, card {card}, clock {clock}");
+            assert!(place.left() >= window.x * 0.55, "{case}");
+            assert!(place.right() <= card.right() + 0.5, "{case}");
+            assert!(place.top() > card.bottom(), "{case}");
+            assert!(place.bottom() < clock.top(), "{case}");
+        }
+        note
+    }
+
+    /// `count` sentences of 39 characters in two paragraphs, which take 40 a sentence but the last.
+    fn boats(count: usize) -> Vec<Paragraph> {
+        let sentence = |i| format!("Part {i:02} tells of a boat and a calm bay.");
+        let sentences: Vec<String> = (0..count).map(sentence).collect();
+        assert!(sentences.iter().all(|s| s.len() == 39));
+        let (first, second) = sentences.split_at(count / 2);
+        vec![first.to_vec(), second.to_vec()]
+    }
+
+    #[test]
+    fn long_about_texts_are_shown_whole() {
+        let player = player();
+        for window in [(1920.0, 1080.0), (1366.0, 768.0), (2560.0, 1080.0)] {
+            // The most there is beside lyrics, and alone.
+            for (characters, count) in [(560, 14), (1000, 25)] {
+                let page = Page {
+                    id: 1,
+                    about: boats(count),
+                    notes: vec![],
+                };
+                assert_eq!(count * 40, characters);
+                let note = drawn(window.into(), &view(&player, &page));
+                let text = note[1].galley.text();
+                for sentence in page.about.iter().flatten() {
+                    assert!(text.contains(sentence), "{window:?}: {sentence} {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_texts_keep_clear_of_an_enlarged_card() {
+        let player = player();
+        let lyrics = encore::lyrics::lrc::parse_lrc("[00:10.00]Harbour bells are ringing\n");
+        let explained = Page {
+            id: 1,
+            about: vec![],
+            notes: vec![Note {
+                line: 0,
+                lemma: "Harbour bells".into(),
+                text: boats(8),
+                verified: false,
+                votes: 0,
+            }],
+        };
+        let about = Page {
+            id: 2,
+            about: boats(25),
+            notes: vec![],
+        };
+        for window in [(1920.0, 1080.0), (1440.0, 1080.0)] {
+            for card in [1.0, 2.0, 4.0] {
+                for page in [&explained, &about] {
+                    let mut view = view(&player, page);
+                    view.up_next_size = card;
+                    if !page.notes.is_empty() {
+                        view.lyrics = LyricsState::Found(Arc::new(lyrics.clone()));
+                    }
+                    drawn(window.into(), &view);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_display_font_lays_the_note_out_anew() {
+        // Crimson Pro has no arrows, so these come from the fonts behind it.
+        let page = Page {
+            id: 1,
+            about: vec![vec!["→ → → → → → → → → →.".into(); 22]],
+            notes: vec![],
+        };
+        let player = player();
+        let view = view(&player, &page);
         let sizes = |ctx: &egui::Context| -> Vec<(f32, usize)> {
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 let area = area(290.0);
