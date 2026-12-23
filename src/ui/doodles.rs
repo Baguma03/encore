@@ -48,6 +48,9 @@ const STILL: (f32, f32) = (6.0, 0.5);
 /// Seconds by the clock for a drawing to come and go where the position is not the reason.
 const COMES: f32 = 0.6;
 const GOES: f32 = 0.35;
+/// By how many seconds the start and the end of a stay may differ, each less than this, for it to
+/// count as the same one.
+const SAME_STAY: f64 = 1.0;
 
 /// How often a second the lines tremble, and how far a point moves.
 const TREMBLES: f32 = 6.0;
@@ -100,7 +103,7 @@ static DOODLES: &[Doodle] = &[
 ];
 
 /// What drawings are made of: the colours of the writing, the highlighter and the page, and the
-/// song's cover once one has loaded.
+/// song's cover once it has loaded.
 struct Colours<'a> {
     ink: Color32,
     mark: Color32,
@@ -166,6 +169,15 @@ impl Stay {
         (self.from..self.until).contains(&now)
     }
 
+    /// Whether this is the same drawing in the same place at about the same time.
+    fn is_like(self, other: Self) -> bool {
+        // Infinite ends are equal and have no difference.
+        let near = |a: f64, b: f64| a == b || (a - b).abs() < SAME_STAY;
+        (self.place, self.doodle) == (other.place, other.doodle)
+            && near(self.from, other.from)
+            && near(self.until, other.until)
+    }
+
     fn fade_out(self) -> f64 {
         match self.place {
             Place::Lyrics => FADE_OUT,
@@ -189,10 +201,12 @@ impl Stay {
     }
 
     /// Whether the next frame is due at once at `now`. The app draws often enough while playing
-    /// for a drawing beside the lyrics, but for its start and its end.
-    fn is_urgent(self, now: f64) -> bool {
-        self.place == Place::Lyrics
-            || now < self.from + DRAWS_ITSELF
+    /// for a drawing beside the lyrics, but for its start and its end, and for one that stands
+    /// still without `motion`, but for its fades.
+    fn is_urgent(self, now: f64, motion: bool) -> bool {
+        let appears = if motion { DRAWS_ITSELF } else { STILL_FADE };
+        (motion && self.place == Place::Lyrics)
+            || now < self.from + appears
             || now >= self.until - self.fade_out()
     }
 }
@@ -278,6 +292,13 @@ impl Plan {
         let before = self.before.filter(|stay| stay.contains(now));
         before.or_else(|| self.turns?.at(now))
     }
+
+    /// Whether one of its drawings is like `stay`. [`SAME_STAY`] seconds after the start of `stay`
+    /// such a one has begun, and has not ended either, as every stay is longer than that.
+    fn has(self, stay: Stay) -> bool {
+        let same = self.at(stay.from + SAME_STAY);
+        same.is_some_and(|same| same.is_like(stay))
+    }
 }
 
 /// The drawings of the song on the page, and how far they have faded in by the clock.
@@ -295,7 +316,8 @@ struct Showing {
 /// The stay to show at `now` seconds into the song, and its opacity, when `wanted` are the
 /// drawings that belong on the page. `id` stands for the page. When those change so that another
 /// one is due, or none, the one on the page fades out by the clock before another one fades in,
-/// wherever that is. A song's drawing never fades into another song.
+/// wherever that is. One whose times move a little stays as it is and takes over the new ones. A
+/// song's drawing never fades into another song.
 pub(super) fn showing(
     ctx: &egui::Context,
     id: Id,
@@ -313,7 +335,9 @@ pub(super) fn showing(
         time,
     });
     let (old, new) = (showing.plan.at(now), wanted.at(now));
-    let stays = old == new;
+    // Around the start or the end of a stay that has moved, only one of the two may show it.
+    let stays =
+        old.is_none_or(|old| wanted.has(old)) && new.is_none_or(|new| showing.plan.has(new));
     // The frame before a change may be long ago.
     if stays == showing.stays {
         let step = (time - showing.time).max(0.0) as f32;
@@ -350,7 +374,7 @@ pub(super) fn paint(painter: &Painter, area: Rect, unit: f32, view: &View, stay:
     let Some(scale) = fit(doodle.bounds.size(), area.size(), unit) else {
         return;
     };
-    if stay.is_urgent(now) {
+    if stay.is_urgent(now, view.motion) {
         keep_writing(painter, view);
     }
     let page = page_colour(view);
@@ -371,9 +395,17 @@ pub(super) fn paint(painter: &Painter, area: Rect, unit: f32, view: &View, stay:
         ink: INK,
         mark: mark_colour(view),
         page,
-        cover: view.art.current.map(|art| &art.cover),
+        cover: cover(view),
     };
     (doodle.paint)(&pen, seconds, share, &colours);
+}
+
+/// The cover of the song on the page. Until it has loaded, the current art is that of the song
+/// before.
+fn cover<'a>(view: &View<'a>) -> Option<&'a TextureHandle> {
+    let song = view.player.current.as_ref()?;
+    let art = view.art.current.filter(|art| art.song_file == song.file)?;
+    Some(&art.cover)
 }
 
 /// The scale at which a drawing of this `size` fits into `area`, if it is large enough there.
@@ -1417,12 +1449,188 @@ mod tests {
     #[test]
     fn a_drawing_in_place_of_notes_is_urgent_around_a_change_only() {
         let plan = turns(Some(300.0), true);
-        let urgent = |now: f64| plan.at(now).expect("a turn").is_urgent(now);
+        let urgent = |now: f64| plan.at(now).expect("a turn").is_urgent(now, true);
         for now in [0.4, 1.3, 39.3, 40.3, 40.5, 41.3, 79.3, 81.3, 299.0] {
             assert!(urgent(now), "{now}");
         }
         for now in [1.5, 20.0, 39.1, 41.5, 60.0, 79.1, 81.5, 298.7] {
             assert!(!urgent(now), "{now}");
+        }
+    }
+
+    #[test]
+    fn a_still_drawing_is_urgent_while_it_fades_only() {
+        let before = Stay::before(20.7, 0).expect("stay");
+        let turn = turns(Some(300.0), false).at(1.0).expect("a turn");
+        // It fades out over 0.9 s before the first line and over 1.2 s in place of notes.
+        for (stay, end) in [(before, 20.4 - 0.9), (turn, 300.0 - 1.2)] {
+            for now in [0.4, 0.99, end + 0.01, end + 0.8] {
+                assert!(stay.is_urgent(now, false), "{stay:?} at {now}");
+            }
+            for now in [1.01, 1.3, 10.0, end - 0.01] {
+                assert!(!stay.is_urgent(now, false), "{stay:?} at {now}");
+            }
+        }
+        for now in [0.4, 1.01, 10.0, 19.49, 20.3] {
+            assert!(before.is_urgent(now, true), "{now}");
+        }
+    }
+
+    /// What [`showing`] gives in frames 0.05 s apart by the clock at `now` seconds into a song,
+    /// each with the drawings that `wanted` has for it.
+    fn shown_at(
+        now: f64,
+        frames: usize,
+        wanted: impl Fn(usize) -> Plan,
+    ) -> Vec<Option<(Stay, f32)>> {
+        let ctx = egui::Context::default();
+        let mut shown = Vec::new();
+        for i in 0..frames {
+            let input = egui::RawInput {
+                time: Some(i as f64 * 0.05),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let id = Id::unique("page");
+                shown.push(showing(ui.ctx(), id, &song(5), wanted(i), now));
+            });
+            output.textures_delta.clear();
+        }
+        shown
+    }
+
+    /// The drawings of a song whose first line is written from `first` on.
+    fn plan(first: f64, duration: Option<f64>) -> Plan {
+        let song = SongInfo {
+            duration: duration.map(std::time::Duration::from_secs_f64),
+            ..song(5)
+        };
+        Plan::new(&song, Some(first), true, true)
+    }
+
+    /// 0 where there is no drawing.
+    fn opacities(shown: &[Option<(Stay, f32)>]) -> Vec<f32> {
+        shown.iter().map(|s| s.map_or(0.0, |s| s.1)).collect()
+    }
+
+    #[test]
+    fn a_drawing_whose_times_move_a_little_stays_and_takes_them_over() {
+        // On the left, in the first turn on the right and in the last one.
+        for (now, place) in [
+            (10.0, Place::Lyrics),
+            (50.0, Place::Notes),
+            (190.0, Place::Notes),
+        ] {
+            for duration in [Some(200.0), None] {
+                for by in [0.1, -0.1, 0.9, 3.5e-7] {
+                    let wanted = |i| plan(if i < 3 { 30.0 } else { 30.0 + by }, duration);
+                    let shown = shown_at(now, 10, wanted);
+                    for (i, seen) in shown.into_iter().enumerate() {
+                        let due = wanted(i).at(now).expect("a stay");
+                        assert_eq!(due.place, place);
+                        assert_eq!(seen, Some((due, 1.0)), "{by} at {now}, frame {i}");
+                    }
+                }
+            }
+        }
+        // The song's duration is corrected in the last turn.
+        let wanted = |i| plan(30.0, Some(if i < 3 { 200.0 } else { 200.2 }));
+        let shown = shown_at(190.0, 10, wanted);
+        assert!(opacities(&shown).iter().all(|o| *o == 1.0));
+        let (stay, _) = shown[9].expect("a drawing");
+        assert!((stay.until - 200.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn small_moves_in_a_row_count_from_the_last_one() {
+        for now in [10.0, 50.0] {
+            for duration in [Some(200.0), None] {
+                let wanted = |i| plan(30.0 + 0.3 * i as f64, duration);
+                let shown = shown_at(now, 20, wanted);
+                assert!(opacities(&shown).iter().all(|o| *o == 1.0), "{shown:?}");
+                assert_eq!(shown[19].map(|s| s.0), wanted(19).at(now));
+            }
+        }
+    }
+
+    #[test]
+    fn a_fade_under_way_goes_on_when_the_times_move_a_little() {
+        let empty = Plan {
+            before: None,
+            turns: None,
+        };
+        for now in [10.0, 50.0] {
+            // It comes from the fourth frame on, moving in some of them.
+            let coming = |step: f64| {
+                shown_at(now, 20, |i| match i {
+                    0..3 => empty,
+                    _ => plan(30.0 + step * (i / 3) as f64, None),
+                })
+            };
+            let (moved, still) = (opacities(&coming(0.1)), opacities(&coming(0.0)));
+            assert_eq!(moved, still);
+            assert!(still.iter().any(|o| (0.3..0.5).contains(o)), "{still:?}");
+            assert_eq!(still[19], 1.0);
+            // It goes, and turns around for one whose times are nearly its own.
+            let back = shown_at(now, 20, |i| match i {
+                0..3 => plan(30.0, None),
+                3..6 => empty,
+                _ => plan(30.1, None),
+            });
+            let back = opacities(&back);
+            assert!((0.1..0.9).contains(&back[5]), "{back:?}");
+            assert!(back[5..].windows(2).all(|w| w[0] <= w[1]), "{back:?}");
+            assert_eq!(back[19], 1.0);
+        }
+    }
+
+    #[test]
+    fn times_that_move_a_little_make_no_fade_at_the_edges_of_a_stay() {
+        // The one on the left has gone at 29.7 or 29.8 s, the first turn starts 2 s later and the
+        // second one 40 s after that.
+        for now in [29.75, 31.75, 71.75] {
+            for (a, b) in [(30.0, 30.1), (30.1, 30.0)] {
+                let wanted = |i| plan(if i < 3 { a } else { b }, None);
+                let shown = shown_at(now, 10, wanted);
+                for (i, seen) in shown.into_iter().enumerate() {
+                    let due = wanted(i).at(now).map(|stay| (stay, 1.0));
+                    assert_eq!(seen, due, "{now}, frame {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn larger_moves_and_other_drawings_fade() {
+        let other = |plan: Plan| Plan {
+            before: plan.before.map(|stay| Stay {
+                doodle: (stay.doodle + 1) % 3,
+                ..stay
+            }),
+            turns: plan.turns.map(|turns| Turns {
+                doodle: (turns.doodle + 1) % 3,
+                ..turns
+            }),
+        };
+        let usual = plan(30.0, Some(200.0));
+        for (now, next) in [
+            (10.0, plan(32.0, Some(200.0))),
+            (10.0, plan(31.0 + 1e-6, Some(200.0))),
+            (50.0, plan(32.0, Some(200.0))),
+            (190.0, plan(30.0, Some(202.0))),
+            // An end that is not known any more.
+            (190.0, plan(30.0, None)),
+            (10.0, other(usual)),
+            (50.0, other(usual)),
+        ] {
+            let shown = shown_at(now, 30, |i| if i < 3 { usual } else { next });
+            let seen = opacities(&shown);
+            let gone = seen.iter().position(|o| *o == 0.0).expect("between");
+            assert!((9..=11).contains(&gone), "{now}: {seen:?}");
+            assert!(seen[..=gone].windows(2).all(|w| w[0] >= w[1]), "{seen:?}");
+            assert!(seen[gone..].windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+            assert_eq!(shown[gone - 1].map(|s| s.0), usual.at(now));
+            assert_eq!((shown[29].map(|s| s.0), seen[29]), (next.at(now), 1.0));
         }
     }
 

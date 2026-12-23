@@ -3528,10 +3528,15 @@ mod tests {
         player
     }
 
-    /// Art with a cover of this size.
+    /// Art of the song of [`player_at`] with a cover of this size.
     fn art(ctx: &egui::Context, width: u32, height: u32) -> ArtTextures {
+        art_of(ctx, "a.flac", width, height)
+    }
+
+    /// Art of the song in `file` with a cover of this size.
+    fn art_of(ctx: &egui::Context, file: &str, width: u32, height: u32) -> ArtTextures {
         let cover = image::RgbImage::from_pixel(width, height, image::Rgb([150, 60, 90]));
-        crate::art::upload(ctx, "a.flac", crate::art::cover_images(cover.into(), None))
+        crate::art::upload(ctx, file, crate::art::cover_images(cover.into(), None))
     }
 
     /// The shapes of the drawing before the first line, where nothing else is a mesh without a
@@ -3789,6 +3794,47 @@ mod tests {
     }
 
     #[test]
+    fn the_balloon_never_carries_the_cover_of_another_song() {
+        // On the left, on the right and in a clip.
+        for (number, now, missing, capture) in [
+            (1, 8.0, false, false),
+            (0, 40.0, true, false),
+            (1, 8.0, false, true),
+        ] {
+            let player = player_with(number, now, Some(200.0));
+            // The picture on the drawing, all other shapes, and the colour of a filling.
+            let painted = |file: &str| {
+                let ctx = with_fonts();
+                let art = art_of(&ctx, file, 80, 80);
+                let mut view = missing_view(&player, sung_from(30, "Lanterns over water"));
+                view.notes_missing = missing;
+                view.capture = capture;
+                view.art.current = Some(&art);
+                let shapes = drawn(&ctx, WIDE, 0.0, &view);
+                let pictures: Vec<_> = pictures(&shapes, &art).cloned().collect();
+                let others: Vec<_> = doodle(&shapes).into_iter().cloned().collect();
+                // On the right the page's colour is in it.
+                let share = if missing { 0.55 } else { 1.0 };
+                let ink = mix(mark_colour(&view), page_colour(&view), share);
+                (pictures, others, with_alpha(ink, 0.9))
+            };
+            let case = format!("{number} {missing} {capture}");
+            let (with, _, _) = painted("a.flac");
+            assert_eq!(with.len(), 1, "{case}");
+            let (without, filled, colour) = painted("b.flac");
+            assert!(without.is_empty(), "{case}");
+            // The filling takes the place of the picture.
+            let place = with[0].calc_bounds();
+            let is_filling = |mesh: &&Mesh| mesh.calc_bounds() == place;
+            let filling = filled.iter().find(is_filling);
+            let filling = filling.unwrap_or_else(|| panic!("{case}: no filling"));
+            let ink = filling.vertices.iter().map(|v| v.color);
+            let ink = ink.max_by_key(|c| c.a()).expect("ink");
+            assert_eq!(ink, colour, "{case}");
+        }
+    }
+
+    #[test]
     fn a_drawing_follows_the_position_alone() {
         let ctx = with_fonts();
         for number in 0..doodles::count() {
@@ -3972,6 +4018,47 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_that_move_a_little_leave_the_drawing_alone() {
+        let moved = |by: f64| {
+            let line = |time: f64, text: &str| encore::lyrics::LyricLine {
+                time: Duration::from_secs_f64(time + by),
+                text: text.into(),
+            };
+            let lines = vec![
+                line(30.0, "Lanterns over water"),
+                line(38.0, "Harbour bells"),
+            ];
+            LyricsState::Found(Arc::new(Lyrics::Synced(lines)))
+        };
+        for number in 0..doodles::count() {
+            // Before the first line and in place of notes.
+            for (from, left, right) in [(5.0, 1.0, 0.0), (45.0, 0.0, 0.55)] {
+                let ctx = with_fonts();
+                let frames = |i: u32, by: f64| {
+                    let from = from + f64::from(i) * 0.15;
+                    let shown = both_by_the_clock(&ctx, None, number, from, 3, |view| {
+                        view.lyrics = moved(by);
+                    });
+                    for s in shown {
+                        let off = (s.left - left).abs().max((s.right - right).abs());
+                        assert!(off < 0.01, "{number} {by}: {s:?}");
+                    }
+                };
+                // One after the other, further than a single one may go.
+                for i in 0..15 {
+                    frames(i, f64::from(i) * 0.1);
+                }
+                // As far at once, it fades.
+                let back = both_by_the_clock(&ctx, None, number, from + 2.25, 8, |view| {
+                    view.lyrics = moved(-0.6);
+                });
+                let last = back[7];
+                assert!(last.left < 0.05 && last.right < 0.05, "{back:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_change_of_song_takes_the_drawing_away_at_once() {
         for number in 0..doodles::count() {
             let ctx = with_fonts();
@@ -4033,6 +4120,39 @@ mod tests {
             assert!(!asks(5.0, PlayState::Paused, true, 20));
             assert!(asks(5.0, PlayState::Paused, false, 3));
             assert!(!asks(5.0, PlayState::Paused, false, 20));
+        }
+    }
+
+    #[test]
+    fn a_still_drawing_before_the_first_line_asks_for_frames_while_it_fades_only() {
+        for number in 0..doodles::count() {
+            for motion in [true, false] {
+                let ctx = with_fonts();
+                let mut time = 0.0;
+                let mut asks = |now: f64, state: PlayState, frames: u32| {
+                    let mut asked = false;
+                    for _ in 0..frames {
+                        time += 0.05;
+                        let mut player = player_with(number, now, None);
+                        player.state = state;
+                        let lyrics = sung_from(30, "Lanterns over water");
+                        // Its first line is written from about 0:29.8 on.
+                        let mut view = before_view(&player, lyrics, LyricsWriting::Live);
+                        view.motion = motion;
+                        asked = drawn_and_asks(&ctx, time, &view).1;
+                    }
+                    asked
+                };
+                // Long enough for everything else to settle.
+                asks(10.0, PlayState::Playing, 40);
+                for now in [1.1, 5.0, 10.0, 28.0] {
+                    assert_eq!(asks(now, PlayState::Playing, 3), motion, "{now}");
+                }
+                for now in [0.5, 0.9, 28.8, 29.3] {
+                    assert!(asks(now, PlayState::Playing, 3), "{now} {motion}");
+                    assert!(!asks(now, PlayState::Paused, 3), "{now} {motion}");
+                }
+            }
         }
     }
 
@@ -5595,7 +5715,8 @@ mod tests {
         .install(r.ctx());
         let art = env("COVER").map(|path| {
             let image = image::open(path).expect("cover");
-            upload(r.ctx(), "cover", cover_images(image, None))
+            let song = player(0.0).current.expect("song");
+            upload(r.ctx(), &song.file, cover_images(image, None))
         });
         let now = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 3, 14, 12, 34, 0)
             .single()

@@ -463,7 +463,7 @@ impl ExportPanel {
             SongNotes::NoToken => "Genius notes need an access token.",
             _ if !self.has_room_for_notes(formats) => "Genius notes: 16:9 only.",
             SongNotes::Awaited => "Genius notes are still being looked up.",
-            _ if self.page().is_none() => "No Genius notes for this song.",
+            _ if self.page().is_none() => "Genius has given no notes for this song.",
             _ => return None,
         };
         Some(reason)
@@ -1739,7 +1739,7 @@ mod tests {
                 _ => None,
             });
             let (labels, reasons): (Vec<_>, Vec<_>) = texts
-                .filter(|(text, _)| text.contains("Genius notes"))
+                .filter(|(text, _)| text.contains("Genius"))
                 .partition(|(text, _)| *text == "Genius notes");
             let [(_, label)] = labels[..] else {
                 panic!("{labels:?}");
@@ -1797,7 +1797,7 @@ mod tests {
     fn the_panel_says_why_a_clip_can_have_no_notes() {
         let found = || SongNotes::Page(page(true, true));
         let size = "Genius notes: 16:9 only.";
-        let nothing = "No Genius notes for this song.";
+        let nothing = "Genius has given no notes for this song.";
         let awaited = "Genius notes are still being looked up.";
         let token = "Genius notes need an access token.";
         for (name, formats, notes, reason) in [
