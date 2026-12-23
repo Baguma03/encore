@@ -47,6 +47,8 @@ pub const BUNDLED_NAME: &str = "Figtree";
 /// Weights set on a variable font's `wght` axis for the regular and bold faces.
 const REGULAR_WEIGHT: f32 = 400.0;
 const BOLD_WEIGHT: f32 = 700.0;
+/// Weight of the lines [`semibold`] sets.
+const SEMIBOLD_WEIGHT: f32 = 600.0;
 
 /// The faces of a display font, ready to install.
 #[derive(Clone)]
@@ -481,6 +483,12 @@ fn read_font(path: &Path, index: u32) -> Result<egui::epaint::text::Blob, String
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     check_sfnt(&bytes, index).map_err(|e| format!("{} {e}", path.display()))?;
     Ok(Arc::new(bytes))
+}
+
+/// Font variation for a [`TextFormat`](egui::TextFormat) that sets the variable faces of its
+/// family semibold, over the weight they are installed with.
+pub fn semibold() -> VariationCoords {
+    VariationCoords::new([(b"wght", SEMIBOLD_WEIGHT)])
 }
 
 /// Sets a variable font's weight axis to `weight`, within the axis's range, so the regular and
@@ -1084,6 +1092,39 @@ mod tests {
                 // An arrow is missing there, and comes from the display font.
                 assert_eq!(face('→', family), face('→', DISPLAY_REGULAR));
             }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn semibold_makes_the_book_italics_heavier() {
+        let ctx = egui::Context::default();
+        install(&ctx, &DisplayFont::bundled(), None);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let width = |text: &str, coords: VariationCoords| {
+                let family = FontFamily::Name(BOOK_ITALIC.into());
+                let format = egui::TextFormat {
+                    coords,
+                    ..egui::TextFormat::simple(
+                        egui::FontId::new(40.0, family),
+                        egui::Color32::WHITE,
+                    )
+                };
+                let job = egui::text::LayoutJob::single_section(text.into(), format);
+                ui.painter().layout_job(job).size().x
+            };
+            let weight = |weight: f32| VariationCoords::new([(b"wght", weight)]);
+            let line = "Harbour bells are ringing";
+            let regular = width(line, VariationCoords::default());
+            // Letters get wider with the weight.
+            assert_eq!(regular, width(line, weight(REGULAR_WEIGHT)));
+            assert!(width(line, semibold()) > regular * 1.02);
+            assert!(width(line, semibold()) < width(line, weight(BOLD_WEIGHT)));
+            // Static faces, such as the display font behind it, have no weight to set.
+            assert_eq!(
+                width("→", semibold()),
+                width("→", VariationCoords::default())
+            );
         });
         output.textures_delta.clear();
     }

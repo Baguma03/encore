@@ -13,14 +13,16 @@ use encore::genius::schedule::{self, Entry, Kind};
 use encore::genius::Paragraph;
 use encore::lyrics::LyricsState;
 
-use super::fonts::{BOOK, BOOK_ITALIC};
+use super::fonts::{semibold, BOOK, BOOK_ITALIC};
 use super::handwritten::{baseline, hash_lyrics, keep_writing, kept, ramp, INK};
 use super::{display_light, View};
 
 /// Size of the text, relative to the window's shorter side.
 const TEXT_SIZE: f32 = 0.034;
-/// The rest is relative to the size of the text: the credit, the distance between lines, the
-/// space under the heading and above the credit, and the indent of later paragraphs.
+/// The rest is relative to the size of the text: the lyric line that heads an annotation, the
+/// credit, the distance between lines, the space under the heading and above the credit, and the
+/// indent of later paragraphs. The lyric line's rows are apart by its own size.
+const LEMMA_SIZE: f32 = 1.15;
 const CREDIT_SIZE: f32 = 2.0 / 3.0;
 const LEADING: f32 = 1.39;
 const HEADING_GAP: f32 = 0.36;
@@ -33,7 +35,8 @@ const NOTE_SCALES: usize = 3;
 /// Least height for notes, relative to the window's shorter side.
 const MIN_HEIGHT: f32 = 0.2;
 
-/// Opacity of the heading, the text and the credit.
+/// Opacity of an annotation's lyric line, the About text's heading, the text and the credit.
+const LEMMA_INK: f32 = 1.0;
 const HEADING_INK: f32 = 0.72;
 pub(super) const TEXT_INK: f32 = 0.92;
 const CREDIT_INK: f32 = 0.55;
@@ -207,11 +210,21 @@ impl Printed {
             job.wrap.max_width = width;
             painter.layout_job(job)
         };
-        let heading = match kind {
-            Kind::About => "About this song",
-            Kind::Note { lemma } => lemma,
+        let (heading, heading_ink) = match kind {
+            Kind::About => (
+                line("About this song", format(BOOK_ITALIC, size)),
+                HEADING_INK,
+            ),
+            Kind::Note { lemma } => {
+                let lemma_size = size * LEMMA_SIZE;
+                let format = TextFormat {
+                    line_height: Some(lemma_size * LEADING),
+                    coords: semibold(),
+                    ..format(BOOK_ITALIC, lemma_size)
+                };
+                (line(lemma, format), LEMMA_INK)
+            }
         };
-        let heading = line(heading, format(BOOK_ITALIC, size));
 
         let mut job = LayoutJob::default();
         job.wrap.max_width = width;
@@ -229,7 +242,7 @@ impl Printed {
         let credit_top = text_top + text.size().y + size * CREDIT_GAP;
         Self {
             parts: [
-                (heading, 0.0, HEADING_INK),
+                (heading, 0.0, heading_ink),
                 (text, text_top, TEXT_INK),
                 (credit, credit_top, CREDIT_INK),
             ],
@@ -364,7 +377,11 @@ mod tests {
                 assert!(sizes.windows(2).all(|w| w[1] <= w[0] && w[1] > w[0] * 0.94));
                 let note = Printed::new(painter, &entry.kind, &entry.text, SIZE, 729.0);
                 let size = |part: usize| note.parts[part].0.job.sections[0].format.font_id.size;
-                assert_eq!((size(0), size(1)), (SIZE, SIZE));
+                let heading = match entry.kind {
+                    Kind::About => SIZE,
+                    Kind::Note { .. } => SIZE * 1.15,
+                };
+                assert_eq!((size(0), size(1)), (heading, SIZE));
                 assert!((size(2) - 24.48).abs() < 0.01, "{}", size(2));
             }
         });
@@ -414,6 +431,36 @@ mod tests {
             // A level above the area leaves the note at its top.
             assert_eq!(at(Some(200.0)), top);
             assert!(top > 300.0 && top < 300.0 + SIZE * LEADING);
+        });
+    }
+
+    #[test]
+    fn the_lyric_line_stands_out_from_its_annotation() {
+        with_painter(|painter| {
+            let parts =
+                |entry: Entry| Printed::new(painter, &entry.kind, &entry.text, SIZE, 729.0).parts;
+            let format = |part: &(Arc<Galley>, f32, f32)| part.0.job.sections[0].format.clone();
+            let book = |family: &'static str| FontFamily::Name(family.into());
+
+            let [lemma, text, credit] = parts(annotation(1));
+            assert_eq!(lemma.0.text(), "The evening tide");
+            assert_eq!((lemma.2, text.2, credit.2), (1.0, 0.92, 0.55));
+            let (heading, body) = (format(&lemma), format(&text));
+            assert!((heading.font_id.size / body.font_id.size - 1.15).abs() < 1e-4);
+            assert_eq!(heading.font_id.family, book(BOOK_ITALIC));
+            assert_eq!(heading.coords, semibold());
+            assert_eq!(heading.color, INK);
+            assert_eq!(body.coords, Default::default());
+
+            // The About text's heading is no lyric line.
+            let [title, about, credit] = parts(entry(Kind::About, 1));
+            assert_eq!(title.0.text(), "About this song");
+            assert_eq!((title.2, about.2, credit.2), (0.72, 0.92, 0.55));
+            let heading = format(&title);
+            assert_eq!(heading.font_id, FontId::new(SIZE, book(BOOK_ITALIC)));
+            assert_eq!(heading.coords, Default::default());
+            assert_eq!(heading.line_height, Some(SIZE * LEADING));
+            assert_eq!(format(&about), body);
         });
     }
 
@@ -477,8 +524,8 @@ mod tests {
     }
 
     /// The heading, text and credit in a window of this size showing the layout, checked to lie
-    /// beside the lyrics, below the Up next card and above the clock.
-    fn drawn(window: Vec2, view: &View) -> Vec<TextShape> {
+    /// beside the lyrics, below the Up next card and above the clock. The other texts come second.
+    fn drawn(window: Vec2, view: &View) -> (Vec<TextShape>, Vec<TextShape>) {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, window);
@@ -511,7 +558,7 @@ mod tests {
             assert!(place.top() > card.bottom(), "{case}");
             assert!(place.bottom() < clock.top(), "{case}");
         }
-        note
+        (note, others)
     }
 
     /// `count` sentences of 39 characters in two paragraphs, which take 40 a sentence but the last.
@@ -535,11 +582,60 @@ mod tests {
                     notes: vec![],
                 };
                 assert_eq!(count * 40, characters);
-                let note = drawn(window.into(), &view(&player, &page));
+                let (note, _) = drawn(window.into(), &view(&player, &page));
                 let text = note[1].galley.text();
                 for sentence in page.about.iter().flatten() {
                     assert!(text.contains(sentence), "{window:?}: {sentence} {text}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn short_and_long_lyric_lines_are_level_and_wrap() {
+        let player = player();
+        let lyrics = encore::lyrics::lrc::parse_lrc("[00:10.00]Harbour bells are ringing\n");
+        let long = "Harbour bells are ringing for the ferry that never comes";
+        for window in [
+            (1920.0, 1080.0),
+            (1366.0, 768.0),
+            (1440.0, 1080.0),
+            (2560.0, 1080.0),
+            (2560.0, 1440.0),
+        ] {
+            for (lemma, rows) in [("Harbour bells", 1), (long, 2)] {
+                let page = Page {
+                    id: 1,
+                    about: vec![],
+                    notes: vec![Note {
+                        line: 0,
+                        lemma: lemma.into(),
+                        text: boats(2),
+                        verified: false,
+                        votes: 0,
+                    }],
+                };
+                let mut view = view(&player, &page);
+                view.lyrics = LyricsState::Found(Arc::new(lyrics.clone()));
+                let (note, others) = drawn(window.into(), &view);
+                let case = format!("{window:?} {lemma}");
+                let [heading, text, credit] = &note[..] else {
+                    panic!("{case}");
+                };
+                assert_eq!(heading.galley.text(), lemma);
+                assert_eq!(heading.galley.rows.len(), rows, "{case}");
+                let bottom = |part: &TextShape| part.pos.y + part.galley.size().y;
+                assert!(bottom(heading) < text.pos.y, "{case}");
+                assert!(bottom(text) < credit.pos.y, "{case}");
+                for sentence in page.notes[0].text.iter().flatten() {
+                    assert!(text.galley.text().contains(sentence), "{case}");
+                }
+                let sung = others
+                    .iter()
+                    .find(|t| t.galley.text().starts_with("Harbour"));
+                let line = |text: &TextShape| text.pos.y + baseline(&text.galley);
+                let (sung, heading) = (line(sung.expect("line being sung")), line(heading));
+                assert!((sung - heading).abs() <= 1.0, "{case}: {sung} {heading}");
             }
         }
     }
