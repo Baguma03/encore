@@ -47,7 +47,7 @@ Environment variables override the [configuration file](#configuration-file). Th
 | `ENCORE_LAYOUT` | `encore-classic`, `classic`, `vibrant`, `blend` or `handwritten`. Defaults to `encore-classic`. |
 | `ENCORE_LYRICS` | `on` or `off`. Defaults to `on`. |
 | `ENCORE_LYRICS_WRITING` | `ahead`, `highlight` or `live`: whether the Handwritten layout writes each line while the one before it is sung, does so and draws a highlighter over the line being sung, or writes each line as it is sung itself. Defaults to `highlight`. |
-| `ENCORE_MOTION` | `on` or `off`: the moving backdrop, and the writing of the Handwritten layout's lyrics. Defaults to `on`. |
+| `ENCORE_MOTION` | `on` or `off`: the moving backdrop, and in the Handwritten layout the writing of the lyrics and the drawing before the first line. Defaults to `on`. |
 | `ENCORE_ARTIST_BG` | `on` or `off`: the artist background in every layout that can show it (Blend and Handwritten always use the cover). Defaults to on for the Encore Classic layout and off for the others. |
 | `ENCORE_TINT` | `on` or `off`: [album colours](layouts.md#album-colours) for text, icons and bars. Defaults to `on`. |
 | `ENCORE_SKIP_BUTTONS` | `on` or `off`: previous/next buttons beside the Encore Classic layout's progress bar. Defaults to `on`. |

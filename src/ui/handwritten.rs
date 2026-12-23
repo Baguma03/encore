@@ -6,7 +6,8 @@
 //! sung, and a full page clears for the next. What shows depends only on the playback position,
 //! so a pause stops the pen, a seek lands on the lines as written by then, and exported clips
 //! match the display. The page is signed by whoever sings the line, or by the song's artist when
-//! that is not known. In wide windows everything below the title and artist keeps to the left half,
+//! that is not known. A small drawing passes the time before the first line of synced lyrics where
+//! that is long enough. In wide windows everything below the title and artist keeps to the left half,
 //! and notes about the song are printed on the right one.
 
 use std::collections::hash_map::DefaultHasher;
@@ -31,7 +32,7 @@ use super::fonts::HANDWRITING;
 use super::scheme::{contrast, from_hsl, mix, to_hsl, Ink};
 use super::up_next::{self, UpNext};
 use super::widgets::{ease, lerp, Heading};
-use super::{display_bold, display_light, fit_text, notes, toasts, with_alpha, View};
+use super::{display_bold, display_light, doodles, fit_text, notes, toasts, with_alpha, View};
 use crate::art::ArtTextures;
 use crate::config::{LyricsAlign, LyricsWriting};
 use crate::export::Aspect;
@@ -275,12 +276,22 @@ fn draw_page<'a>(ui: &mut egui::Ui, view: &View<'a>) -> Option<Click<'a>> {
     if written > 0.0 {
         paint_title_page(&painter, &sheet, unit, view, song, written);
     }
-    let mut level = None;
+    let mut on_page = OnPage::default();
     if written < 1.0 {
-        level = paint_lyrics(&painter, &sheet, unit, view, song, 1.0 - written);
+        on_page = paint_lyrics(&painter, &sheet, unit, view, song, 1.0 - written);
         if let LyricsState::Found(lyrics) = &view.lyrics {
             sign(&painter, &sheet, view, lyrics, &song.artist, 1.0 - written);
         }
+    }
+    let stay = on_page
+        .first
+        .filter(|_| has_lyrics(view))
+        .and_then(|first| doodles::Stay::before(first, doodles::of_song(song)));
+    let place = id.with("before-the-lyrics");
+    let now = view.player.elapsed().as_secs_f64();
+    if let Some((stay, shown)) = doodles::showing(ui.ctx(), place, song, stay, now) {
+        let alpha = shown * (1.0 - written);
+        doodles::paint(&painter, sheet.page, unit, view, stay, alpha);
     }
     up_next.paint(
         &painter,
@@ -294,7 +305,7 @@ fn draw_page<'a>(ui: &mut egui::Ui, view: &View<'a>) -> Option<Click<'a>> {
     let arrived = notes_arrived(ui.ctx(), id.with("notes"), page);
     let credit = page.and_then(|_| {
         let area = notes_area(screen, &sheet, &up_next, view);
-        notes::paint(ui, area, level, unit, view, arrived)
+        notes::paint(ui, area, on_page.level, unit, view, arrived)
     });
 
     credit.map(Click::Credit).or_else(background_click)
@@ -432,7 +443,7 @@ impl Sheet {
 
 /// The page's colour: the cover's, or plain paper with album colours off, cross-fading between
 /// songs.
-fn page_colour(view: &View) -> Color32 {
+pub(super) fn page_colour(view: &View) -> Color32 {
     let of = |art: Option<&ArtTextures>| match art.filter(|_| view.tint) {
         Some(art) => paper(art.dominant, most_vivid(&art.palette)),
         None => PLAIN_PAPER,
@@ -471,7 +482,7 @@ fn paper(average: Color32, vivid: Option<Color32>) -> Color32 {
 }
 
 /// The highlighter's colour, cross-fading between songs like the page.
-fn mark_colour(view: &View) -> Color32 {
+pub(super) fn mark_colour(view: &View) -> Color32 {
     let of = |art: Option<&ArtTextures>| marker(art.filter(|_| view.tint).map(|a| &a.palette[..]));
     let current = of(view.art.current);
     match view.art.previous.filter(|_| view.art.fade < 1.0) {
@@ -1014,7 +1025,7 @@ fn add_quad(
 }
 
 /// Adds the triangles of a grid of vertices from `base` on, stored column by column.
-fn add_grid(mesh: &mut Mesh, base: u32, columns: u32, rows: u32) {
+pub(super) fn add_grid(mesh: &mut Mesh, base: u32, columns: u32, rows: u32) {
     for i in 0..columns {
         for j in 0..rows {
             let v = base + i * (rows + 1) + j;
@@ -1052,7 +1063,7 @@ fn recoloured(galley: &Galley, ink: impl Fn(Pos2) -> Color32) -> Galley {
 }
 
 /// A pseudo-random number from -1 to 1, the same for the same arguments.
-fn noise(seed: u32, i: i32) -> f32 {
+pub(super) fn noise(seed: u32, i: i32) -> f32 {
     let mut h = seed ^ (i as u32).wrapping_mul(0x9E37_79B1);
     h = (h ^ (h >> 15)).wrapping_mul(0x85EB_CA77);
     h = (h ^ (h >> 13)).wrapping_mul(0xC2B2_AE3D);
@@ -2058,8 +2069,16 @@ fn paint_scaled(painter: &Painter, pos: Pos2, galley: Arc<Galley>, scale: f32, a
     painter.add(shape);
 }
 
-/// Paints the lyrics at opacity `alpha` and returns the baseline of the line being sung. Synced
-/// lyrics have one also when no line rests there.
+/// Where and when synced lyrics are on the page; nothing for others.
+#[derive(Clone, Copy, Default)]
+struct OnPage {
+    /// Baseline of the line being sung, also when no line rests there.
+    level: Option<f32>,
+    /// When the first line starts to be written, in seconds into the song.
+    first: Option<f64>,
+}
+
+/// Paints the lyrics at opacity `alpha`.
 fn paint_lyrics(
     painter: &Painter,
     sheet: &Sheet,
@@ -2067,7 +2086,7 @@ fn paint_lyrics(
     view: &View,
     song: &SongInfo,
     alpha: f32,
-) -> Option<f32> {
+) -> OnPage {
     let area = sheet.page;
     let lyrics = match &view.lyrics {
         LyricsState::Found(lyrics) => lyrics,
@@ -2076,12 +2095,12 @@ fn paint_lyrics(
             let pos = area.left_top();
             let galley = lay_out(painter, "Searching lyrics…", size);
             paint_row(painter, pos, galley, size, alpha * 0.4);
-            return None;
+            return OnPage::default();
         }
-        LyricsState::NotFound => return None,
+        LyricsState::NotFound => return OnPage::default(),
     };
     if area.width() <= 0.0 || area.height() <= 0.0 {
-        return None;
+        return OnPage::default();
     }
     let largest = unit * LYRICS_SIZE * view.sizes.lyrics;
     let key = layout_key(painter, view, song, lyrics, area.size(), largest);
@@ -2093,7 +2112,11 @@ fn paint_lyrics(
             Flow::new(&steps, &words, &strokes, size, largest, highlight)
         });
         paint_flow(painter, area, unit, view, &flow, alpha);
-        return Some(sung_baseline(painter, area, flow.anchor, flow.size));
+        let first = flow.blocks.first().and_then(|b| b.pens.first());
+        return OnPage {
+            level: Some(sung_baseline(painter, area, flow.anchor, flow.size)),
+            first: first.map(|pen| pen.start),
+        };
     }
     let book = kept(painter, "handwritten-book", key, || {
         let (steps, words, strokes) = measured(painter, lyrics);
@@ -2121,9 +2144,14 @@ fn paint_lyrics(
         let pos = Pos2::new(area.left(), area.top() + book.offsets[i]);
         paint_line(painter, pos, &rows, *size, view.motion, now, *time, alpha);
     }
-    lyrics
-        .is_synced()
-        .then(|| sung_baseline(painter, area, anchor(largest, area.height()), largest))
+    if !lyrics.is_synced() {
+        return OnPage::default();
+    }
+    let anchor = anchor(largest, area.height());
+    OnPage {
+        level: Some(sung_baseline(painter, area, anchor, largest)),
+        first: book.timings.first().map(|t| t.start),
+    }
 }
 
 /// Identifies the song's lyrics laid out for an area of this size.
@@ -3474,6 +3502,425 @@ mod tests {
         }
     }
 
+    /// Synced lyrics whose first line, `text`, is sung at `first` seconds.
+    fn sung_from(first: u32, text: &str) -> LyricsState {
+        let at = |s: u32| format!("[{:02}:{:02}.00]", s / 60, s % 60);
+        let source = format!("{}{text}\n{}Harbour bells\n", at(first), at(first + 8));
+        LyricsState::Found(Arc::new(encore::lyrics::lrc::parse_lrc(&source)))
+    }
+
+    /// The shapes of the drawing before the first line, where nothing else is a mesh without a
+    /// texture.
+    fn doodle(shapes: &[ClippedShape]) -> Vec<&Mesh> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.as_ref()),
+                _ => None,
+            })
+            .filter(|mesh| mesh.texture_id == egui::TextureId::default())
+            .collect()
+    }
+
+    /// Opacity of the drawing, from its first line, the record's edge. 0 without one.
+    fn doodle_ink(shapes: &[ClippedShape]) -> f32 {
+        let first = doodle(shapes).into_iter().next();
+        let ink = first.and_then(|m| m.vertices.iter().map(|v| v.color.a()).max());
+        f32::from(ink.unwrap_or(0)) / 255.0
+    }
+
+    /// Whether lyrics are on the page, as far as they are written.
+    fn has_writing(shapes: &[ClippedShape]) -> bool {
+        let lyrics = |s: &ClippedShape| {
+            text_in(s, HANDWRITING).is_some_and(|t| !t.galley.text().starts_with("~ "))
+        };
+        shapes.iter().any(lyrics)
+    }
+
+    /// A view of `lyrics` in one way of writing.
+    fn before_view(player: &PlayerState, lyrics: LyricsState, writing: LyricsWriting) -> View<'_> {
+        View {
+            lyrics,
+            lyrics_writing: writing,
+            now: Default::default(),
+            ..test_view(player)
+        }
+    }
+
+    #[test]
+    fn a_drawing_shows_before_the_first_line_and_never_meets_its_writing() {
+        let ctx = with_fonts();
+        for writing in LyricsWriting::ALL {
+            for text in ["Lanterns over water", "♪"] {
+                for motion in [true, false] {
+                    let at = |now: f64| {
+                        let player = player_at(now, Some(100.0));
+                        let lyrics = sung_from(20, text);
+                        let mut view = before_view(&player, lyrics, writing);
+                        view.motion = motion;
+                        let shapes = drawn(&ctx, WIDE, 0.0, &view);
+                        (doodle_ink(&shapes), has_writing(&shapes))
+                    };
+                    let case = format!("{writing:?} {text} {motion}");
+                    // When something that comes to pass before the line is sung does.
+                    let when = |passed: &dyn Fn(f64) -> bool| {
+                        let (mut before, mut after) = (14.0, 19.9);
+                        assert!(!passed(before) && passed(after), "{case}");
+                        while after - before > 0.005 {
+                            let middle = (before + after) / 2.0;
+                            if passed(middle) {
+                                after = middle;
+                            } else {
+                                before = middle;
+                            }
+                        }
+                        after
+                    };
+                    let written = when(&|now| at(now).1);
+                    // By the time the pen shows its first ink it has just started.
+                    let live = writing == LyricsWriting::Live;
+                    let (from, to) = if live { (19.8, 19.95) } else { (15.0, 19.0) };
+                    assert!((from..to).contains(&written), "{case}: {written}");
+                    let gone = when(&|now| at(now).0 == 0.0);
+                    // The last of its fade is too faint to be painted.
+                    let end = written - 0.3;
+                    assert!((end - 0.15..=end + 0.01).contains(&gone), "{case}: {gone}");
+                    assert_eq!(at(0.39).0, 0.0, "{case}");
+                    if motion {
+                        assert!(at(0.6).0 > 0.99, "{case}");
+                    } else {
+                        assert!((at(0.7).0 - 0.5).abs() < 0.02, "{case}");
+                    }
+                    for now in [1.5, 7.0, end - 0.92] {
+                        assert!(at(now).0 > 0.99, "{case} at {now}");
+                    }
+                    let halfway = at(end - 0.45).0;
+                    assert!((halfway - 0.5).abs() < 0.05, "{case}: {halfway}");
+                    // Nothing of it is left from there on.
+                    for now in [gone + 0.01, written, 20.5, 25.0, 60.0, 99.0] {
+                        // The highlighter's strokes are meshes too.
+                        if now < 20.0 || writing != LyricsWriting::Highlight {
+                            assert_eq!(at(now).0, 0.0, "{case} at {now}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn songs_without_a_long_intro_or_synced_lyrics_have_no_drawing() {
+        let ctx = with_fonts();
+        let plain = Lyrics::Plain(vec!["Lanterns over water".into(), "Harbour bells".into()]);
+        for lyrics in [
+            sung_from(0, "Lanterns over water"),
+            sung_from(5, "Lanterns over water"),
+            LyricsState::Found(Arc::new(plain)),
+            LyricsState::NotFound,
+            LyricsState::Loading,
+            LyricsState::Found(Arc::new(Lyrics::Synced(vec![]))),
+        ] {
+            for writing in [LyricsWriting::Ahead, LyricsWriting::Live] {
+                for now in [0.0, 0.5, 1.0, 2.0, 4.0, 10.0, 50.0] {
+                    let player = player_at(now, Some(100.0));
+                    let view = before_view(&player, lyrics.clone(), writing);
+                    let shapes = drawn(&ctx, WIDE, now, &view);
+                    assert!(doodle(&shapes).is_empty(), "{lyrics:?} at {now}");
+                }
+            }
+        }
+        // Nor does one with its lyrics switched off, or with nothing playing.
+        let player = player_at(5.0, None);
+        let mut view = before_view(&player, sung_from(20, "Lanterns"), LyricsWriting::Ahead);
+        view.lyrics_enabled = false;
+        assert!(doodle(&drawn(&with_fonts(), WIDE, 0.0, &view)).is_empty());
+        let nothing = PlayerState::default();
+        let view = before_view(&nothing, sung_from(20, "Lanterns"), LyricsWriting::Ahead);
+        assert!(doodle(&drawn(&with_fonts(), WIDE, 0.0, &view)).is_empty());
+    }
+
+    #[test]
+    fn a_drawing_keeps_to_the_page() {
+        let ctx = with_fonts();
+        for size in [
+            WIDE,
+            Vec2::new(1840.0, 1000.0),
+            Vec2::new(1366.0, 768.0),
+            Vec2::new(2560.0, 1080.0),
+            Vec2::new(2560.0, 1440.0),
+            Vec2::new(1440.0, 1080.0),
+            Vec2::new(1297.0, 1080.0),
+            Vec2::new(1296.0, 1080.0),
+            Vec2::new(1290.0, 1080.0),
+            Vec2::splat(1080.0),
+            Vec2::new(1080.0, 1920.0),
+        ] {
+            let player = player_at(0.0, None);
+            let lyrics = sung_from(20, "Lanterns");
+            let view = before_view(&player, lyrics, LyricsWriting::Ahead);
+            let (_, sheet) = laid_out(&ctx, size, &view);
+            let page = sheet.page;
+            for seconds in [5.0, 12.0, 40.0, 120.0] {
+                let stay = doodles::Stay::before(seconds + 0.7 + 1e-6, 0).expect("stay");
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    // Wider than the page, so that nothing is cut off.
+                    let painter = ui.painter().with_clip_rect(Rect::EVERYTHING);
+                    for i in 0..(seconds / 0.7) as u32 {
+                        let player = player_at(0.4 + f64::from(i) * 0.7, None);
+                        let view = test_view(&player);
+                        doodles::paint(&painter, page, size.min_elem(), &view, stay, 1.0);
+                    }
+                });
+                output.textures_delta.clear();
+                let meshes = doodle(&output.shapes);
+                assert!(meshes.len() > 50, "{size}");
+                let mut whole = Rect::NOTHING;
+                for mesh in meshes {
+                    let bounds = mesh.calc_bounds();
+                    assert!(page.contains_rect(bounds), "{size} {seconds}: {bounds}");
+                    whole |= bounds;
+                }
+                // It is as large as there is room for, or as it gets.
+                let unit = size.min_elem() / 1080.0;
+                let full = (whole.width() / page.width())
+                    .max(whole.height() / page.height())
+                    .max(whole.height() / (595.0 * 1.25 * unit));
+                assert!(full > 0.85, "{size} {seconds}: {whole} in {page}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawing_follows_the_position_alone() {
+        let ctx = with_fonts();
+        let at = |ctx: &egui::Context, now: f64, time: f64| {
+            let player = player_at(now, Some(100.0));
+            let lyrics = sung_from(45, "Lanterns over water");
+            let view = before_view(&player, lyrics, LyricsWriting::Ahead);
+            let shapes = drawn(ctx, WIDE, time, &view);
+            doodle(&shapes).into_iter().cloned().collect::<Vec<_>>()
+        };
+        // Seeks and pauses, on one display and on another that starts there.
+        for (i, now) in [30.0, 3.0, 41.0, 0.45, 50.0, 30.0, 30.0]
+            .into_iter()
+            .enumerate()
+        {
+            let seen = at(&ctx, now, i as f64 * 100.0);
+            assert!(seen == at(&with_fonts(), now, 0.0), "{now}");
+            assert_eq!(seen.is_empty(), now == 50.0);
+        }
+        assert!(at(&ctx, 30.0, 700.0) != at(&ctx, 30.3, 700.3));
+    }
+
+    #[test]
+    fn exported_frames_have_the_drawing_of_the_display() {
+        for size in [WIDE, Vec2::splat(1080.0), Vec2::new(1080.0, 1920.0)] {
+            for motion in [true, false] {
+                for now in [0.5, 5.0, 14.9] {
+                    let player = player_at(now, Some(100.0));
+                    let [display, clip] = [false, true].map(|capture| {
+                        let lyrics = sung_from(20, "Lanterns over water");
+                        let view = View {
+                            capture,
+                            motion,
+                            show_clock: false,
+                            ..before_view(&player, lyrics, LyricsWriting::Ahead)
+                        };
+                        drawn(&with_fonts(), size, 0.0, &view)
+                    });
+                    assert!(display == clip, "{size} {now}");
+                    assert!(!doodle(&clip).is_empty(), "{size} {now}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_drawing_does_not_move() {
+        let ctx = with_fonts();
+        let at = |now: f64| {
+            let player = player_at(now, None);
+            let lyrics = sung_from(20, "Lanterns over water");
+            let mut view = before_view(&player, lyrics, LyricsWriting::Ahead);
+            view.motion = false;
+            let shapes = drawn(&ctx, WIDE, 0.0, &view);
+            doodle(&shapes).into_iter().cloned().collect::<Vec<_>>()
+        };
+        let rest = at(5.0);
+        assert!(!rest.is_empty());
+        for now in [1.1, 5.1, 9.7, 14.0] {
+            assert!(at(now) == rest, "{now}");
+        }
+        // It has the same outlines while it fades.
+        let fading = at(0.6);
+        assert_eq!(fading.len(), rest.len());
+        for (a, b) in fading.iter().zip(&rest) {
+            assert_eq!(a.calc_bounds(), b.calc_bounds());
+        }
+    }
+
+    /// The drawing's opacity in frames 0.05 s apart by the clock, each with a view made by
+    /// `view` for the seconds into the song.
+    fn by_the_clock(
+        ctx: &egui::Context,
+        from: f64,
+        frames: u32,
+        change: impl Fn(&mut View),
+    ) -> Vec<f32> {
+        let start = ctx.input(|i| i.time) + 0.05;
+        (0..frames)
+            .map(|i| {
+                let passed = f64::from(i) * 0.05;
+                let player = player_at(from + passed, Some(100.0));
+                let lyrics = sung_from(30, "Lanterns over water");
+                let mut view = before_view(&player, lyrics, LyricsWriting::Ahead);
+                change(&mut view);
+                doodle_ink(&drawn(ctx, WIDE, start + passed, &view))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lyrics_that_arrive_late_let_the_drawing_fade_in() {
+        let ctx = with_fonts();
+        let loading = by_the_clock(&ctx, 1.0, 40, |view| view.lyrics = LyricsState::Loading);
+        assert!(loading.iter().all(|ink| *ink == 0.0));
+        let found = by_the_clock(&ctx, 3.0, 20, |_| {});
+        assert_eq!(found[0], 0.0);
+        assert!(found.windows(2).all(|w| w[0] <= w[1]), "{found:?}");
+        assert!(
+            (found[6] - 0.5).abs() < 0.05 && found[13] > 0.99,
+            "{found:?}"
+        );
+        // Before its time they make no difference.
+        let ctx = with_fonts();
+        by_the_clock(&ctx, 0.0, 4, |view| view.lyrics = LyricsState::Loading);
+        let found = by_the_clock(&ctx, 0.2, 10, |_| {});
+        let first = found.iter().find(|ink| **ink > 0.0);
+        assert!(first.is_some_and(|ink| *ink > 0.99), "{found:?}");
+        // In the first frame it is there at once.
+        assert!(by_the_clock(&with_fonts(), 3.0, 1, |_| {})[0] > 0.99);
+    }
+
+    #[test]
+    fn switching_lyrics_off_fades_the_drawing_with_them() {
+        for lyrics in [sung_from(30, "Lanterns over water"), LyricsState::NotFound] {
+            let ctx = with_fonts();
+            assert!(by_the_clock(&ctx, 5.0, 3, |_| {})[2] > 0.99);
+            let off = by_the_clock(&ctx, 5.15, 12, |view| {
+                view.lyrics_enabled = false;
+                view.lyrics = lyrics.clone();
+            });
+            assert!(off[0] > 0.9, "{off:?}");
+            // Both the lyrics' own fade and the drawing's tell.
+            assert!((0.1..0.5).contains(&off[3]), "{off:?}");
+            assert!(off.windows(2).all(|w| w[0] >= w[1]), "{off:?}");
+            assert!(off.iter().any(|ink| (0.1..0.9).contains(ink)), "{off:?}");
+            assert!(off[8..].iter().all(|ink| *ink == 0.0), "{off:?}");
+            let on = by_the_clock(&ctx, 6.0, 20, |_| {});
+            assert!(on[0] < 0.1 && on[19] > 0.99, "{on:?}");
+            assert!(on.windows(2).all(|w| w[0] <= w[1]), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn another_way_of_writing_fades_from_one_drawing_to_the_next() {
+        let ctx = with_fonts();
+        let ahead = by_the_clock(&ctx, 5.0, 3, |_| {});
+        assert!(ahead[2] > 0.99);
+        // The same stay, so nothing happens.
+        let highlight = by_the_clock(&ctx, 5.15, 5, |view| {
+            view.lyrics_writing = LyricsWriting::Highlight;
+        });
+        assert!(highlight.iter().all(|ink| *ink > 0.99));
+        let live = by_the_clock(&ctx, 5.4, 25, |view| {
+            view.lyrics_writing = LyricsWriting::Live;
+        });
+        let empty = live.iter().position(|ink| *ink == 0.0).expect("between");
+        assert!((7..=8).contains(&empty), "{live:?}");
+        assert!(live[..=empty].windows(2).all(|w| w[0] >= w[1]), "{live:?}");
+        assert!(live[empty..].windows(2).all(|w| w[0] <= w[1]), "{live:?}");
+        assert!(live[24] > 0.99);
+        // Changed and changed back, it turns around where it is.
+        let ahead = by_the_clock(&ctx, 7.0, 4, |_| {});
+        let back = by_the_clock(&ctx, 7.2, 14, |view| {
+            view.lyrics_writing = LyricsWriting::Live;
+        });
+        assert!((ahead[3] - back[0]).abs() < 0.01, "{ahead:?} {back:?}");
+        assert!(back.windows(2).all(|w| w[0] <= w[1]) && back[13] > 0.99);
+    }
+
+    #[test]
+    fn a_change_of_song_takes_the_drawing_away_at_once() {
+        let ctx = with_fonts();
+        assert!(by_the_clock(&ctx, 5.0, 3, |_| {})[2] > 0.99);
+        let next = titled("Another", "Artist", 5.2);
+        let ink = |lyrics: LyricsState| {
+            let view = before_view(&next, lyrics, LyricsWriting::Ahead);
+            let time = ctx.input(|i| i.time) + 0.05;
+            doodle_ink(&drawn(&ctx, WIDE, time, &view))
+        };
+        assert_eq!(ink(LyricsState::Loading), 0.0);
+        // One whose lyrics are there at once has its own drawing at once.
+        assert!(by_the_clock(&ctx, 5.0, 3, |_| {})[0] > 0.99);
+        assert!(ink(sung_from(40, "Lanterns over water")) > 0.99);
+    }
+
+    #[test]
+    fn a_drawing_asks_for_frames_only_while_playing() {
+        let ctx = with_fonts();
+        let mut time = 0.0;
+        let mut asks = |now: f64, state: PlayState, live: bool, frames: u32| {
+            let mut asked = false;
+            for _ in 0..frames {
+                time += 0.05;
+                let mut player = player_at(now, None);
+                player.state = state;
+                let lyrics = sung_from(30, "Lanterns over water");
+                let writing = if live {
+                    LyricsWriting::Live
+                } else {
+                    LyricsWriting::Ahead
+                };
+                let view = before_view(&player, lyrics, writing);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WIDE)),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::no_frame().show(ui, |ui| draw(ui, &view));
+                });
+                output.textures_delta.clear();
+                let root = &output.viewport_output[&egui::ViewportId::ROOT];
+                asked = root.repaint_delay.is_zero();
+            }
+            asked
+        };
+        // Long enough for everything else to settle. The first line is written from about 0:27 on.
+        assert!(!asks(5.0, PlayState::Paused, false, 40));
+        assert!(asks(5.0, PlayState::Playing, false, 3));
+        assert!(!asks(5.0, PlayState::Paused, false, 3));
+        assert!(!asks(0.1, PlayState::Playing, false, 3));
+        assert!(!asks(29.3, PlayState::Playing, false, 3));
+        // A fade by the clock runs to its end also while paused.
+        assert!(!asks(5.0, PlayState::Paused, false, 3));
+        assert!(asks(5.0, PlayState::Paused, true, 3));
+        assert!(!asks(5.0, PlayState::Paused, true, 20));
+        assert!(asks(5.0, PlayState::Paused, false, 3));
+        assert!(!asks(5.0, PlayState::Paused, false, 20));
+    }
+
+    #[test]
+    fn a_click_on_a_drawing_is_one_on_the_page() {
+        let player = player_at(5.0, None);
+        let lyrics = sung_from(30, "Lanterns over water");
+        let view = before_view(&player, lyrics, LyricsWriting::Ahead);
+        let shapes = drawn(&with_fonts(), WIDE, 0.0, &view);
+        let label = doodle(&shapes)[4].calc_bounds().center();
+        assert_eq!(Pointed::new(WIDE).click(&view, label), Some(Click::Page));
+    }
+
     const ADDRESS: &str = "https://genius.com/Artist-title-lyrics";
 
     /// [`notes_page`] with an About text and the address of the song's page.
@@ -4360,9 +4807,11 @@ mod tests {
     /// (`<width>x<height>`). `ENCORE_HANDWRITTEN_CASE` is `long`, `plain`, `none`, `loading`,
     /// `untinted`, `still` (without motion) or `large` (with large text and the Up next card).
     /// `ENCORE_HANDWRITTEN_AT` lists playback positions in seconds, separated by commas; each
-    /// after the first goes to a file numbered by its place. Lines are
-    /// `ENCORE_HANDWRITTEN_INTERVAL` seconds apart from 0:10 on, 5 by default.
-    /// `ENCORE_HANDWRITTEN_FONT` is a font list entry, `ENCORE_HANDWRITTEN_TITLE` a title, `_ARTIST` an artist and
+    /// after the first goes to a file numbered by its place. The first line is sung at
+    /// `ENCORE_HANDWRITTEN_FIRST` seconds, 10 by default, and lines are
+    /// `ENCORE_HANDWRITTEN_INTERVAL` seconds apart, 5 by default.
+    /// `ENCORE_HANDWRITTEN_FONT` is a font list entry, `ENCORE_HANDWRITTEN_TITLE` a title, which
+    /// decides the drawing before the first line, `ENCORE_HANDWRITTEN_ARTIST` an artist and
     /// `ENCORE_HANDWRITTEN_WRITING` is `ahead`, `highlight` or `live`.
     /// `ENCORE_HANDWRITTEN_SINGERS` lists performers separated by `|`, who take turns every two
     /// sung lines and sign the page in place of the artist; an empty name is the artist's turn.
@@ -4420,9 +4869,12 @@ mod tests {
             "none" => LyricsState::NotFound,
             "loading" => LyricsState::Loading,
             _ => {
-                let interval = env("INTERVAL").map_or(5.0, |s| s.parse().expect("interval"));
+                let seconds = |name: &str, usual: f64| {
+                    env(name).map_or(usual, |s| s.parse().expect("seconds"))
+                };
+                let (first, interval) = (seconds("FIRST", 10.0), seconds("INTERVAL", 5.0));
                 let line = |i: usize| encore::lyrics::LyricLine {
-                    time: Duration::from_secs_f64(10.0 + i as f64 * interval),
+                    time: Duration::from_secs_f64(first + i as f64 * interval),
                     text: lines[i % lines.len()].to_owned(),
                 };
                 let lines = (0..lines.len() * 2).map(line).collect();
