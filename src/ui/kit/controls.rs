@@ -32,6 +32,8 @@ const TRACK_DEPTH: f32 = 1.6;
 /// Side of an icon, on a button and in front of a text alike.
 pub const ICON: f32 = 18.0;
 const MIN_CHIP: f32 = 64.0;
+/// Height of an entry of a sidebar.
+pub const NAV_HEIGHT: f32 = 40.0;
 const SWITCH: Vec2 = Vec2::new(40.0, 24.0);
 /// Room between the edge of a track and the segment or knob in it.
 const INSET: f32 = 3.0;
@@ -388,6 +390,72 @@ pub fn button(
     painter.galley(text.min, galley, color);
     ring_focus(ui, t, &response, rect, radius);
     response
+}
+
+/// An entry of a window's sidebar.
+#[derive(Clone, Copy, Debug)]
+pub struct NavItem<'a> {
+    pub icon: Icon,
+    pub label: &'a str,
+    /// Primary for the page that is showing, secondary for the others and quiet for an action.
+    pub emphasis: Emphasis,
+    /// Why the entry cannot be used, or `None` when it can.
+    pub blocked: Option<&'a str>,
+    /// Only the icon shows; the label is a tooltip.
+    pub icon_only: bool,
+}
+
+/// Draws `item` as a block as wide as the sidebar has room for.
+pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
+    let enabled = item.blocked.is_none();
+    let size = Vec2::new(ui.available_width(), t.px(NAV_HEIGHT));
+    let (rect, response) = hit(ui, size, enabled);
+    let touch = touch(ui, &response, enabled);
+    let on = item.emphasis == Emphasis::Primary;
+    let on_t = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("on"), on, EASE);
+    let painter = ui.painter();
+    let radius = t.px(CONTROL_RADIUS);
+    let color = match (item.emphasis, enabled) {
+        (Emphasis::Quiet, false) => t.disabled_text(),
+        (Emphasis::Primary | Emphasis::Secondary, false) => {
+            painter.rect_filled(rect, radius, t.disabled_fill(false));
+            t.disabled_text()
+        }
+        (Emphasis::Quiet, true) => {
+            painter.rect_filled(rect, radius, t.layer(glow(0, 14, touch.light(t))));
+            t.text.lerp_to_gamma(t.heading, touch.hover)
+        }
+        (Emphasis::Primary | Emphasis::Secondary, true) => {
+            painter.extend(raised(t, rect, radius, touch.fill(t)));
+            if on_t > 0.0 {
+                let mut painter = painter.clone();
+                painter.multiply_opacity(on_t);
+                fill_accent(&painter, t, rect, radius, touch.light(t));
+            }
+            let rest = t.text.lerp_to_gamma(t.heading, touch.hover);
+            rest.lerp_to_gamma(t.on_accent, on_t)
+        }
+    };
+    if item.icon_only {
+        item.icon.paint(painter, icon_place(t, rect), color);
+    } else {
+        let left = rect.left_center() + Vec2::new(t.px(GAP_M), 0.0);
+        let side = Vec2::splat(t.px(ICON));
+        let icon = Align2::LEFT_CENTER.anchor_size(left, side);
+        item.icon.paint(painter, icon, color);
+        let at = icon.right_center() + Vec2::new(t.px(GAP_M), 0.0);
+        let font = control_font(t);
+        painter.text(at, Align2::LEFT_CENTER, item.label, font, color);
+    }
+    ring_focus(ui, t, &response, rect, radius);
+    match (item.icon_only, item.blocked) {
+        (false, None) => response,
+        (false, Some(why)) => response.on_hover_text(why),
+        (true, None) => response.on_hover_text(item.label),
+        (true, Some(why)) => response.on_hover_text(format!("{}\n{why}", item.label)),
+    }
 }
 
 /// A round button with only an icon, laid over `rect`; `on` while what it opens is showing.

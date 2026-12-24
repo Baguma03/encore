@@ -12,13 +12,13 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 1544];
+const SIZE: [u32; 2] = [1480, 1696];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
 const CELL_HEIGHT: f32 = 48.0;
 /// Width of an icon's column.
-const ICON_CELL: f32 = 62.0;
+const ICON_CELL: f32 = 50.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -48,7 +48,19 @@ struct Cell {
 /// Draws a control, enabled or not, with an id for those that take one.
 type Draw = fn(&mut Ui, &PanelTheme, egui::Id, bool) -> Response;
 
-const CONTROLS: [(&str, Draw); 16] = [
+/// A page of the sidebar, or an action when `emphasis` is quiet.
+fn nav(ui: &mut Ui, t: &PanelTheme, emphasis: Emphasis, on: bool) -> Response {
+    let item = NavItem {
+        icon: Icon::Shortcuts,
+        label: "Shortcuts",
+        emphasis,
+        blocked: (!on).then_some("Why"),
+        icon_only: false,
+    };
+    nav_item(ui, t, &item)
+}
+
+const CONTROLS: [(&str, Draw); 19] = [
     ("Chip", |ui, t, _, on| chip(ui, t, "Classic", false, on)),
     ("Chip, selected", |ui, t, _, on| {
         chip(ui, t, "Classic", true, on)
@@ -85,6 +97,13 @@ const CONTROLS: [(&str, Draw); 16] = [
     }),
     ("Field", |ui, t, id, _| {
         field(ui, t, id, &mut "Lanterns".to_owned(), "", 200.0)
+    }),
+    ("Page", |ui, t, _, on| nav(ui, t, Emphasis::Secondary, on)),
+    ("Page, showing", |ui, t, _, on| {
+        nav(ui, t, Emphasis::Primary, on)
+    }),
+    ("Side action", |ui, t, _, on| {
+        nav(ui, t, Emphasis::Quiet, on)
     }),
     ("Row, off", |ui, t, _, on| {
         let setting = Setting::compact(Icon::Motion, "Motion");
@@ -230,6 +249,12 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme) {
     line(ui, "A hint, small", small_font(t), t.muted);
     line(ui, "0:42.50", mono_font(t), t.heading);
     line(ui, "A warning", small_font(t), t.warning);
+    fact(
+        ui,
+        t,
+        "A fact",
+        "Its value, which goes on below when it is long",
+    );
     well(t).show(ui, |ui| {
         let size = Vec2::new(ui.available_width(), t.px(COMPACT_ROW));
         for (text, fill) in [("In a list", None), ("Selected", Some(t.selected))] {

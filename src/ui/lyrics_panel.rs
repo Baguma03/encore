@@ -744,6 +744,8 @@ pub struct Env<'a> {
     pub lyrics_visible: bool,
     /// The song is playing rather than paused.
     pub playing: bool,
+    /// A text field had the keyboard when the frame began.
+    pub typing: bool,
 }
 
 /// What the panel asks of the app after a frame.
@@ -912,7 +914,6 @@ impl LyricsPanel {
         if self.draft.is_syncing() {
             return;
         }
-        let typing = ctx.text_edit_focused();
         let keys: Vec<PlaybackKey> = ctx.input_mut(|i| {
             let mut keys = Vec::new();
             let mut alt_text = false;
@@ -924,7 +925,7 @@ impl LyricsPanel {
                     modifiers,
                     ..
                 } => {
-                    let Some(action) = playback_key(*key, *modifiers, typing) else {
+                    let Some(action) = playback_key(*key, *modifiers, env.typing) else {
                         return true;
                     };
                     if *pressed {
@@ -2819,6 +2820,7 @@ fn drop_hint(ctx: &egui::Context, t: &PanelTheme, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::keys::{key_action, Action, Keys, Open};
     use crate::player::Origin as PlayerOrigin;
     use crate::ui::scheme::{contrast, Scheme};
 
@@ -3391,6 +3393,7 @@ mod tests {
         dir: std::path::PathBuf,
         /// The playback position, while the song is playing.
         elapsed: Option<Duration>,
+        keys: Keys,
     }
 
     /// What a frame drew and asked for.
@@ -3399,6 +3402,8 @@ mod tests {
         texts: Vec<(String, Rect)>,
         asked: bool,
         repaint: Duration,
+        /// What the frame's keys do in the app.
+        actions: Vec<Action>,
     }
 
     impl Drawn {
@@ -3439,6 +3444,7 @@ mod tests {
                 toasts: Default::default(),
                 dir,
                 elapsed: None,
+                keys: Keys::default(),
             };
             // The first frame only measures the panel.
             bench.frame(0.0, vec![]);
@@ -3452,19 +3458,31 @@ mod tests {
         /// A frame in a window of size `window`.
         fn frame_in(&mut self, window: Vec2, time: f64, events: Vec<Event>) -> Drawn {
             let theme = PanelTheme::new(None, false, window);
-            let input = egui::RawInput {
+            let mut input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
                 time: Some(time),
                 events,
                 ..Default::default()
             };
+            self.keys.hook(&self.ctx, &mut input);
+            let mut actions = vec![];
             let mut output = self.ctx.run_ui(input, |ui| {
+                let open = Open {
+                    lyrics: true,
+                    syncing: self.panel.is_syncing(),
+                    typing: self.keys.typing(),
+                    song: true,
+                    ..Default::default()
+                };
+                let presses = ui.input(|i| self.keys.presses(&i.events));
+                actions.extend(presses.into_iter().filter_map(|p| key_action(p, open)));
                 let env = Env {
                     provider: &self.provider,
                     elapsed: self.elapsed,
                     dock_right: false,
                     lyrics_visible: true,
                     playing: false,
+                    typing: self.keys.typing(),
                 };
                 let ctx = ui.ctx().clone();
                 let out = self.panel.show(&ctx, &theme, &Material::default(), &env);
@@ -3489,6 +3507,7 @@ mod tests {
                     .collect(),
                 asked: root.commands.contains(&egui::ViewportCommand::RequestPaste),
                 repaint: root.repaint_delay,
+                actions,
             }
         }
 
@@ -3570,6 +3589,49 @@ mod tests {
         b.frame(12.1, pastes(&["six "]));
         assert!(b.panel.draft.query.contains("six "));
         assert_eq!(b.singers("A").unwrap(), ["Ana", "Bo"]);
+    }
+
+    fn press(key: Key) -> Vec<Event> {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        vec![event(true), event(false)]
+    }
+
+    #[test]
+    fn escape_leaves_a_text_field_before_it_closes_the_panel() {
+        for field in [SEARCH, EDITOR] {
+            let mut b = Bench::new("escape");
+            b.focus(1.0, field);
+            assert!(b.ctx.text_edit_focused(), "{field}");
+            assert_eq!(b.frame(1.1, press(Key::Escape)).actions, [], "{field}");
+            assert!(!b.ctx.text_edit_focused(), "{field}");
+            let actions = b.frame(1.2, press(Key::Escape)).actions;
+            assert_eq!(actions, [Action::CloseLyricsPanel], "{field}");
+        }
+    }
+
+    #[test]
+    fn tab_stays_out_of_the_text_fields_and_fullscreen_works_in_them() {
+        for field in [SEARCH, EDITOR] {
+            let mut b = Bench::new("tab");
+            b.focus(1.0, field);
+            let before = (b.panel.draft.query.clone(), b.panel.draft.editor.clone());
+            assert_eq!(b.frame(1.1, press(Key::Tab)).actions, [], "{field}");
+            b.frame(1.2, vec![]);
+            let focused = b.ctx.memory(|m| m.focused());
+            assert_eq!(focused, Some(Id::unique(field)));
+            assert_eq!(
+                before,
+                (b.panel.draft.query.clone(), b.panel.draft.editor.clone())
+            );
+            let actions = b.frame(1.3, press(Key::F11)).actions;
+            assert_eq!(actions, [Action::Fullscreen], "{field}");
+        }
     }
 
     #[test]
@@ -4111,6 +4173,7 @@ mod snapshot {
                             dock_right: false,
                             lyrics_visible: true,
                             playing: true,
+                            typing: false,
                         },
                     );
                     for toast in out.toasts {

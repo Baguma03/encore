@@ -50,6 +50,8 @@ pub const ACTION_HEIGHT: f32 = 38.0;
 const WELL_PAD: f32 = 4.0;
 /// Width of the labels in front of rows of controls.
 const ROW_LABEL: f32 = 64.0;
+/// Width of the labels of facts.
+const FACT_LABEL: f32 = 112.0;
 /// Heights of a setting's row, and the gap between its label and its quiet line.
 const COMPACT_ROW: f32 = 40.0;
 const FULL_ROW: f32 = 56.0;
@@ -182,6 +184,20 @@ pub fn row_label(ui: &mut Ui, t: &PanelTheme, text: &str) {
         body_font(t),
         t.body,
     );
+}
+
+/// A fact: its label, and its value beside it, which wraps and can be selected.
+pub fn fact(ui: &mut Ui, t: &PanelTheme, label: &str, value: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = t.px(GAP_M);
+        let label = muted(t, label, body_font(t));
+        ui.scope(|ui| {
+            ui.set_width(t.px(FACT_LABEL));
+            ui.add(Label::new(label).selectable(false));
+        });
+        let value = RichText::new(value).font(body_font(t)).color(t.text);
+        ui.add(Label::new(value).wrap());
+    });
 }
 
 /// How much room the row of a setting takes.
@@ -471,9 +487,21 @@ mod tests {
 
     type Draw = fn(&mut Ui, &PanelTheme);
 
+    /// An entry of a sidebar with its label.
+    fn nav(ui: &mut Ui, t: &PanelTheme, emphasis: Emphasis, enabled: bool) -> Response {
+        let item = NavItem {
+            icon: Icon::About,
+            label: "Right",
+            emphasis,
+            blocked: (!enabled).then_some("Why"),
+            icon_only: false,
+        };
+        nav_item(ui, t, &item)
+    }
+
     #[test]
     fn disabled_controls_are_drawn_readable() {
-        let controls: [Draw; 7] = [
+        let controls: [Draw; 8] = [
             |ui, t| drop(chip(ui, t, "Right", true, false)),
             |ui, t| drop(chip(ui, t, "Right", false, false)),
             |ui, t| drop(segmented(ui, t, &["Left", "Right"], 1, false)),
@@ -484,6 +512,7 @@ mod tests {
                 let setting = Setting::full(Icon::Motion, "Motion", "Hint");
                 switch_row(ui, t, &setting.blocked(Some("Why")), true);
             },
+            |ui, t| drop(nav(ui, t, Emphasis::Secondary, false)),
         ];
         for t in looks() {
             for (i, draw) in controls.into_iter().enumerate() {
@@ -518,12 +547,14 @@ mod tests {
 
     #[test]
     fn a_press_darkens_and_stays_readable() {
-        let controls: [Draw; 5] = [
+        let controls: [Draw; 7] = [
             |ui, t| drop(chip(ui, t, "Right", true, true)),
             |ui, t| drop(chip(ui, t, "Right", false, true)),
             |ui, t| drop(button(ui, t, Emphasis::Secondary, None, "Right", true)),
             |ui, t| drop(button(ui, t, Emphasis::Quiet, None, "Right", true)),
             |ui, t| drop(segmented(ui, t, &["Right", "Left"], 1, true)),
+            |ui, t| drop(nav(ui, t, Emphasis::Secondary, true)),
+            |ui, t| drop(nav(ui, t, Emphasis::Quiet, true)),
         ];
         let pos = Pos2::new(30.0, 15.0);
         let hovered = vec![Event::PointerMoved(pos)];
@@ -594,8 +625,9 @@ mod tests {
                 takes_click(|ui| button(ui, &t, Emphasis::Primary, None, "Save", enabled)),
                 takes_click(|ui| icon_button(ui, &t, place, id, Icon::Cross, false, enabled)),
                 takes_click(|ui| nudge(ui, &t, place, id, Icon::Plus, enabled)),
+                takes_click(|ui| nav(ui, &t, Emphasis::Secondary, enabled)),
             ];
-            assert_eq!(taken, [enabled; 5]);
+            assert_eq!(taken, [enabled; 6]);
         }
     }
 

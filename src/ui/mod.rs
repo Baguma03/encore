@@ -12,6 +12,7 @@ pub mod kit;
 pub mod lyrics_column;
 pub mod lyrics_panel;
 pub mod notes;
+pub mod pages;
 pub mod panel_theme;
 pub mod scheme;
 pub mod shortcuts;
@@ -20,6 +21,7 @@ pub mod up_next;
 pub mod vibrant;
 pub mod wavy;
 pub mod widgets;
+pub mod window;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

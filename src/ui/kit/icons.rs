@@ -28,7 +28,16 @@ type Point = [f32; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
+    // Pages, besides the lyrics.
+    /// An arrow out of a tray.
+    Export,
+    /// A keyboard.
+    Shortcuts,
+    About,
     // Actions.
+    Fullscreen,
+    LeaveFullscreen,
+    Quit,
     Cross,
     Minus,
     Plus,
@@ -59,7 +68,13 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 22] = [
+    pub const ALL: [Icon; 28] = [
+        Icon::Export,
+        Icon::Shortcuts,
+        Icon::About,
+        Icon::Fullscreen,
+        Icon::LeaveFullscreen,
+        Icon::Quit,
         Icon::Cross,
         Icon::Minus,
         Icon::Plus,
@@ -98,6 +113,42 @@ impl Icon {
             blur: 1.0 / ppp,
         };
         match self {
+            Icon::Export => {
+                pen.bent(
+                    &[[4.0, 14.0], [4.0, 20.0], [20.0, 20.0], [20.0, 14.0]],
+                    2.75,
+                );
+                pen.line(&[[12.0, 15.0], [12.0, 4.5]]);
+                pen.line(&[[7.75, 8.25], [12.0, 4.0], [16.25, 8.25]]);
+            }
+            Icon::Shortcuts => {
+                pen.frame([2.67, 5.33], [21.33, 18.67], 3.0);
+                for x in [6.67, 10.22, 13.78, 17.33] {
+                    pen.dot([x, 9.33]);
+                }
+                pen.line(&[[8.0, 14.67], [16.0, 14.67]]);
+            }
+            Icon::About => {
+                pen.circle([12.0, 12.0], 8.67);
+                pen.line(&[[12.0, 11.33], [12.0, 16.0]]);
+                pen.dot([12.0, 8.0]);
+            }
+            Icon::Fullscreen => {
+                pen.bent(&[[4.0, 9.33], [4.0, 4.0], [9.33, 4.0]], 2.0);
+                pen.bent(&[[14.67, 4.0], [20.0, 4.0], [20.0, 9.33]], 2.0);
+                pen.bent(&[[20.0, 14.67], [20.0, 20.0], [14.67, 20.0]], 2.0);
+                pen.bent(&[[9.33, 20.0], [4.0, 20.0], [4.0, 14.67]], 2.0);
+            }
+            Icon::LeaveFullscreen => {
+                pen.bent(&[[9.33, 4.0], [9.33, 9.33], [4.0, 9.33]], 2.0);
+                pen.bent(&[[20.0, 9.33], [14.67, 9.33], [14.67, 4.0]], 2.0);
+                pen.bent(&[[14.67, 20.0], [14.67, 14.67], [20.0, 14.67]], 2.0);
+                pen.bent(&[[4.0, 14.67], [9.33, 14.67], [9.33, 20.0]], 2.0);
+            }
+            Icon::Quit => {
+                pen.arc([12.0, 13.0], 7.5, [-0.13, 0.63]);
+                pen.line(&[[12.0, 3.75], [12.0, 11.5]]);
+            }
             Icon::Cross => {
                 pen.line(&[[6.67, 6.67], [17.33, 17.33]]);
                 pen.line(&[[6.67, 17.33], [17.33, 6.67]]);
@@ -350,6 +401,13 @@ impl Pen<'_> {
     /// The outline of a box. egui's own rounded rects have whole points as radius.
     fn frame(&self, [l, t]: Point, [r, b]: Point, radius: f32) {
         self.outline(&[[l, t], [r, t], [r, b], [l, b]], radius);
+    }
+
+    /// A spot as wide as the lines.
+    fn dot(&self, center: Point) {
+        let radius = self.stroke.width * 0.6;
+        self.painter
+            .circle_filled(self.at(center), radius, self.stroke.color);
     }
 
     fn circle(&self, center: Point, radius: f32) {

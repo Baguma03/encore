@@ -117,7 +117,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shortcut(&[K(Key::OpenBracket)], "Mark clip in-point", Export),
     shortcut(&[K(Key::CloseBracket)], "Mark clip out-point", Export),
     shortcut(&[K(Key::Questionmark)], "Keyboard shortcuts", App),
-    shortcut(&[K(Key::D)], "Debug window", App),
+    shortcut(&[K(Key::Tab)], "App window", App),
+    shortcut(
+        &[K(Key::Num3), K(Key::Num4), K(Key::Num5), K(Key::Num6)],
+        "Pages of the app window",
+        App,
+    ),
+    shortcut(&[K(Key::D)], "About", App),
     shortcut(&[K(Key::Escape), K(Key::Q)], "Quit", App),
 ];
 

@@ -25,6 +25,9 @@ const COVER_BRIGHTNESS: f32 = 0.11;
 const DARK_COVER: f32 = 0.2;
 const LIGHT_COVER: f32 = 0.35;
 
+/// Opacity of the sidebar's level over the base.
+const SIDE: f32 = 0.55;
+
 /// The colour ramp from transparent at the top to opaque at the bottom, over the whole of a
 /// rect: between the middles of the texture's two texels.
 const RAMP_DOWN: Rect = Rect::from_min_max(Pos2::new(0.0, 0.25), Pos2::new(1.0, 0.75));
@@ -79,6 +82,18 @@ impl<'a> Material<'a> {
         shapes.push(layer(Color32::WHITE).with_texture(grain, uv).into());
         Shape::Vec(shapes)
     }
+}
+
+/// The left side of a window over `rect`, on its base: a level above it, with a little of the cover
+/// showing through.
+pub fn side(t: &PanelTheme, rect: Rect) -> Shape {
+    let radius = t.px(WINDOW_RADIUS).round() as u8;
+    let radius = CornerRadius {
+        nw: radius,
+        sw: radius,
+        ..CornerRadius::ZERO
+    };
+    RectShape::filled(rect, radius, with_alpha(t.recess, SIDE)).into()
 }
 
 /// The cover `art` in the base over `rect`, below its tint, with `opacity` over what is there: its
@@ -185,7 +200,7 @@ mod tests {
     use image::{Rgb, RgbImage};
 
     use super::super::super::panel_theme::BRIGHTEST_TEXEL;
-    use super::super::super::scheme::luminance;
+    use super::super::super::scheme::{contrast, luminance, mix};
     use super::*;
     use crate::art::{cover_images, upload, ArtImages};
 
@@ -310,6 +325,30 @@ mod tests {
             let brightest = pixels.into_iter().map(|c| luminance(dark(c)));
             let brightest = brightest.fold(0.0, f32::max);
             assert!(brightest <= most, "cover {i}: {brightest} over {most}");
+        }
+    }
+
+    #[test]
+    fn texts_are_readable_on_the_side_of_a_window() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        for color in [RED, BLUE, [0; 3], [255; 3], [250, 220, 40]] {
+            let scheme = Scheme::from_art(Color32::from_rgb(color[0], color[1], color[2]));
+            for (light, texels) in [(false, [0, BRIGHTEST_TEXEL]), (true, [0, 255])] {
+                let t = PanelTheme::new(Some(&scheme), light, WINDOW);
+                let Shape::Rect(side) = side(&t, rect) else {
+                    panic!("the side is one shape");
+                };
+                for texel in texels {
+                    let top = mix(t.base, Color32::from_gray(texel), t.tint());
+                    for base in [top, mix(t.foot, top, FOOT)] {
+                        let surface = base.blend(side.fill);
+                        for (role, min) in [(t.heading, 9.0), (t.text, 7.0)] {
+                            let ratio = contrast(role, surface);
+                            assert!(ratio >= min, "{color:?} light {light} {ratio}");
+                        }
+                    }
+                }
+            }
         }
     }
 
