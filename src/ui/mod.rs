@@ -1,4 +1,6 @@
 pub mod backdrop;
+#[cfg(test)]
+mod bench;
 pub mod blend;
 pub mod classic;
 pub mod doodles;
