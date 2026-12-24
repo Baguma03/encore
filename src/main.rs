@@ -2,11 +2,14 @@ mod app;
 mod art;
 mod config;
 mod export;
+mod gpu;
 mod layout;
 mod player;
 mod ui;
 
+use std::cell::Cell;
 use std::ffi::OsStr;
+use std::rc::Rc;
 
 use log::{error, info, LevelFilter};
 use simple_logger::SimpleLogger;
@@ -54,6 +57,48 @@ fn logger(rust_log: Option<&OsStr>) -> SimpleLogger {
     }
 }
 
+/// Shows the window until it is closed, with the first of the graphics attempts that works.
+fn run_window(config: &Config) -> eframe::Result {
+    let attempts = gpu::attempts();
+    let mut result = Ok(());
+    for (index, attempt) in attempts.iter().enumerate() {
+        let window_begun = Rc::new(Cell::new(false));
+        let begun = Rc::clone(&window_begun);
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("Encore")
+                .with_app_id("encore")
+                .with_icon(window_icon())
+                .with_inner_size([1280.0, 720.0])
+                .with_fullscreen(true),
+            wgpu_options: gpu::window_configuration(*attempt),
+            window_builder: Some(Box::new(move |builder| {
+                begun.set(true);
+                builder
+            })),
+            ..Default::default()
+        };
+        let app_created = Cell::new(false);
+        result = eframe::run_native(
+            "Encore",
+            options,
+            Box::new(|cc| {
+                app_created.set(true);
+                Ok(Box::new(app::App::new(cc, config.clone())))
+            }),
+        );
+        let failure = result.as_ref().err().map(gpu::Failure::from);
+        let last = index + 1 == attempts.len();
+        if !gpu::another_follows(failure, window_begun.get(), app_created.get(), last) {
+            break;
+        }
+        if let Err(e) = &result {
+            info!("trying other graphics drivers: {e}");
+        }
+    }
+    result
+}
+
 fn main() {
     if let Err(e) = logger(std::env::var_os("RUST_LOG").as_deref()).init() {
         eprintln!("failed to initialise logger: {e}");
@@ -70,21 +115,7 @@ fn main() {
         if config.lyrics_enabled { "on" } else { "off" },
     );
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Encore")
-            .with_app_id("encore")
-            .with_icon(window_icon())
-            .with_inner_size([1280.0, 720.0])
-            .with_fullscreen(true),
-        ..Default::default()
-    };
-    let result = eframe::run_native(
-        "Encore",
-        options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, config)))),
-    );
-    if let Err(e) = result {
+    if let Err(e) = run_window(&config) {
         error!("failed to run window: {e}");
         std::process::exit(1);
     }

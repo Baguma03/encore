@@ -3,6 +3,9 @@
 use std::sync::mpsc;
 
 use egui::{Pos2, RawInput, Rect, Vec2, ViewportId, ViewportIdMap, ViewportInfo};
+use log::info;
+
+use crate::gpu::{self, Attempt};
 
 /// Gamma-space target, the format egui-wgpu prefers; bytes come out as sRGB RGBA.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -25,22 +28,7 @@ pub struct Renderer {
 impl Renderer {
     /// Opens a GPU device without a surface and prepares a `size` (width, height) target.
     pub fn new(size: [u32; 2]) -> Result<Self, String> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("export"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("failed to open GPU device: {e}"))?;
-        let info = adapter.get_info();
-        let adapter_name = format!("{} ({:?})", info.name, info.backend);
-
+        let (adapter_name, device, queue) = open_device()?;
         let (target, view, readback, padded_row) = create_target(&device, size)?;
         let egui = new_egui_renderer(&device);
         Ok(Self {
@@ -210,6 +198,47 @@ impl Renderer {
         self.readback.unmap();
         Ok(&self.pixels)
     }
+}
+
+/// The adapter's name, the device and its queue from the first attempt that works.
+fn open_device() -> Result<(String, wgpu::Device, wgpu::Queue), String> {
+    let mut attempts = gpu::attempts().into_iter().peekable();
+    loop {
+        let attempt = attempts.next().ok_or("no GPU adapter")?;
+        match try_device(attempt) {
+            Err(e) if attempts.peek().is_some() => {
+                info!("trying other graphics drivers: {e}");
+            }
+            result => return result,
+        }
+    }
+}
+
+fn try_device(attempt: Attempt) -> Result<(String, wgpu::Device, wgpu::Queue), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: attempt.backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no GPU adapter: {e}"))?;
+    let info = adapter.get_info();
+    let name = format!("{} ({:?})", info.name, info.backend);
+    // The best adapter comes first, so there is no hardware behind one that is not.
+    if attempt.hardware_only && !gpu::is_hardware(info.device_type) {
+        return Err(format!("no GPU adapter: {name} is not a graphics card"));
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&gpu::saving_memory(
+        wgpu::DeviceDescriptor {
+            label: Some("export"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        },
+    )))
+    .map_err(|e| format!("failed to open GPU device: {e}"))?;
+    Ok((name, device, queue))
 }
 
 fn new_context() -> egui::Context {
