@@ -28,14 +28,14 @@ use encore::portal::{FilePicker, PickResult};
 
 use super::kit::{
     self, body_font, button, card, card_inset, chip, control_font, heading, hit, hit_at, mono_font,
-    muted, small_font, switch_cell, title_font, Emphasis, Material, ACTION_HEIGHT, CARD_RADIUS,
-    CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, WINDOW_RADIUS,
+    muted, settings, small_font, switch_row, title_font, Emphasis, Icon, Material, Setting,
+    ACTION_HEIGHT, CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, WINDOW_RADIUS,
 };
 use super::panel_theme::PanelTheme;
 use super::scheme::Ink;
 use super::shortcuts::paint_key_cap;
 use super::toasts::Toast;
-use super::widgets::{ease, lerp, paint_icon, paint_seek_bar, seek_input, Icon};
+use super::widgets::{ease, lerp, paint_seek_bar, seek_input};
 use super::{fmt_time, font_bold, with_alpha};
 use crate::player::{Command, SongInfo};
 
@@ -78,8 +78,6 @@ const SPINNER: f32 = 32.0;
 const PREVIEW_LINES: usize = 2;
 /// Gap below each line of text in a card.
 const LINE_GAP: f32 = 3.0;
-/// Side of the icon in front of the current lyrics' title.
-const TITLE_ICON: f32 = 20.0;
 /// Height of the badge that names a result's source.
 const BADGE_HEIGHT: f32 = 20.0;
 
@@ -109,6 +107,8 @@ const TRANSPORT_TRACK: f32 = 4.0;
 /// Room around the seek bar that takes clicks.
 const TRANSPORT_REACH: Vec2 = Vec2::new(6.0, 16.0);
 const MIN_TRANSPORT_BAR: f32 = 40.0;
+/// Side of the icon on the play button, for the button's radius.
+const PLAY_ICON: f32 = 1.05;
 /// Clicking a line's time plays from this long before the line, to hear the lead-in.
 const LEAD_IN: Duration = Duration::from_secs(1);
 /// Step of a line's ± nudges, in milliseconds.
@@ -1227,7 +1227,7 @@ impl LyricsPanel {
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let (id, rect) = ui.allocate_space(Vec2::splat(t.px(CONTROL_HEIGHT)));
-                let close = kit::icon_button(ui, &t, rect, id, &kit::paint_cross, false, true);
+                let close = kit::icon_button(ui, &t, rect, id, Icon::Cross, false, true);
                 if close.on_hover_text("Close (Esc)").clicked() {
                     out.close = true;
                 }
@@ -1249,7 +1249,7 @@ impl LyricsPanel {
                 search = true;
             }
             let (id, rect) = ui.allocate_space(Vec2::splat(side));
-            let fill = kit::icon_button(ui, &t, rect, id, &Glyph::Fill.painter(), false, true)
+            let fill = kit::icon_button(ui, &t, rect, id, Icon::Fill, false, true)
                 .on_hover_text("Use the song's artist and title");
             if fill.clicked() {
                 self.draft.query = self.draft.song_query();
@@ -1283,7 +1283,7 @@ impl LyricsPanel {
             }
         }
         let icons = if shown.has_override { 3.0 } else { 2.0 };
-        let title_left = t.px(TITLE_ICON) + gap;
+        let title_left = t.px(kit::ICON) + gap;
         let title_width = inner - title_left - icons * (side + gap);
         let title = one_line(&painter, &title, control_font(&t), t.heading, title_width);
 
@@ -1326,9 +1326,9 @@ impl LyricsPanel {
         let left = rect.left() + pad;
         let icon = Align2::LEFT_CENTER.anchor_size(
             Pos2::new(left, top + side / 2.0),
-            Vec2::splat(t.px(TITLE_ICON)),
+            Vec2::splat(t.px(kit::ICON)),
         );
-        paint_glyph(&painter, Glyph::Lines, icon, t.text);
+        Icon::Lyrics.paint(&painter, icon, t.text);
         painter.galley(
             Pos2::new(left + title_left, top + (side - title.size().y) / 2.0),
             title,
@@ -1337,15 +1337,15 @@ impl LyricsPanel {
 
         // Buttons from the right: copy, timing, delete.
         let mut x = rect.right() - pad - side;
-        let mut button = |ui: &mut Ui, glyph: Glyph, tip: &str, on: bool, enabled: bool| {
+        let mut button = |ui: &mut Ui, icon: Icon, tip: &str, on: bool, enabled: bool| {
             let r = Rect::from_min_size(Pos2::new(x, top), Vec2::splat(side));
             x -= side + gap;
-            let id = Id::unique(("lyrics-current", glyph as u8));
-            kit::icon_button(ui, &t, r, id, &glyph.painter(), on, enabled)
+            let id = Id::unique(("lyrics-current", icon));
+            kit::icon_button(ui, &t, r, id, icon, on, enabled)
                 .on_hover_text(tip)
                 .clicked()
         };
-        if button(ui, Glyph::Copy, "Copy the lyrics", false, selectable) {
+        if button(ui, Icon::Copy, "Copy the lyrics", false, selectable) {
             if let Some(text) = &text {
                 ui.ctx().copy_text(text.to_string());
                 out.toasts.push(
@@ -1353,14 +1353,14 @@ impl LyricsPanel {
                 );
             }
         }
-        if button(ui, Glyph::Timer, "Timing", self.draft.timing, true) {
+        if button(ui, Icon::Timer, "Timing", self.draft.timing, true) {
             self.draft.timing = !self.draft.timing;
             self.draft.confirm_delete = false;
         }
         if shown.has_override
             && button(
                 ui,
-                Glyph::Trash,
+                Icon::Trash,
                 "Remove the saved lyrics",
                 self.draft.confirm_delete,
                 true,
@@ -1724,8 +1724,7 @@ impl LyricsPanel {
             } else {
                 "Add LRC file"
             };
-            let icon = Glyph::Plus.painter();
-            if button(ui, &t, Emphasis::Quiet, Some(&icon), label, !pending)
+            if button(ui, &t, Emphasis::Quiet, Some(Icon::Plus), label, !pending)
                 .on_hover_text("Pick a .lrc or .txt file, or drop one on the window")
                 .clicked()
             {
@@ -2049,21 +2048,20 @@ impl LyricsPanel {
                 small_font(&t),
             ));
             let blocker = stretch_blocker(shown.info.as_deref(), self.draft.song.duration);
-            let width = ui.available_width();
-            let stretch = switch_cell(
-                ui,
-                &t,
+            let setting = Setting::full(
+                Icon::Stretch,
                 "Stretch to song length",
-                adj.stretch,
-                blocker.is_none(),
-                width,
+                "For a sped-up or slowed version of the song",
             );
-            let stretch = match blocker {
-                Some(why) => stretch.on_hover_text(why),
-                None => stretch.on_hover_text(
-                    "Scales line times by the song's length over the lyrics' [length:] tag, for \
-                     sped-up or slowed versions",
-                ),
+            let stretch = settings(ui, |ui| {
+                switch_row(ui, &t, &setting.blocked(blocker), adj.stretch)
+            });
+            let stretch = if blocker.is_none() {
+                stretch.on_hover_text(
+                    "Scales line times by the song's length over the lyrics' [length:] tag",
+                )
+            } else {
+                stretch
             };
             if stretch.clicked() {
                 next.stretch = !adj.stretch;
@@ -2333,15 +2331,8 @@ fn paint_play_button(
         t.disabled_text()
     };
     let icon = if playing { Icon::Pause } else { Icon::Play };
-    // The play triangle sits a little right of centre to look centred.
-    let nudge = if playing { 0.0 } else { t.px(1.0) };
-    paint_icon(
-        painter,
-        icon,
-        rect.center() + Vec2::new(nudge, 0.0),
-        r * 0.85,
-        color,
-    );
+    let side = Vec2::splat(r * PLAY_ICON);
+    icon.paint(painter, Rect::from_center_size(rect.center(), side), color);
 }
 
 /// The playback position as `mm:ss.xx` in monospace, or blanks when the song isn't playing.
@@ -2454,22 +2445,26 @@ fn sync_row(
     let mut right = rect.right() - t.px(GAP_S);
     if controls {
         let side = Vec2::splat(t.px(CONTROL_HEIGHT));
-        let mut button = |id: &str, icon: kit::PaintIcon<'_>, tip: &str, enabled: bool| {
+        let mut button = |id: &str, icon: Icon, tip: &str, enabled: bool| {
             let r = Align2::RIGHT_CENTER.anchor_size(Pos2::new(right, rect.center().y), side);
             right = r.left() - t.px(GAP_S);
             kit::nudge(ui, t, r, Id::unique((id, row.index)), icon, enabled)
                 .on_hover_text(tip)
                 .clicked()
         };
-        let timer = Glyph::Timer.painter();
-        if button("sync-stamp", &timer, "Set to the playback position", live) {
+        if button(
+            "sync-stamp",
+            Icon::Timer,
+            "Set to the playback position",
+            live,
+        ) {
             action = Some(RowAction::StampNow);
         }
         let timed = row.time.is_some();
-        if button("sync-later", &kit::paint_plus, "0.1 s later", timed) {
+        if button("sync-later", Icon::Plus, "0.1 s later", timed) {
             action = Some(RowAction::Nudge(LINE_NUDGE_MS));
         }
-        if button("sync-earlier", &kit::paint_minus, "0.1 s earlier", timed) {
+        if button("sync-earlier", Icon::Minus, "0.1 s earlier", timed) {
             action = Some(RowAction::Nudge(-LINE_NUDGE_MS));
         }
     }
@@ -2804,7 +2799,7 @@ fn drop_hint(ctx: &egui::Context, t: &PanelTheme, rect: Rect) {
     );
     let below = |y: f32| rect.center() + Vec2::new(0.0, t.px(y));
     let icon = Rect::from_center_size(below(-30.0), Vec2::splat(t.px(40.0)));
-    paint_glyph(&painter, Glyph::Plus, icon, t.accent);
+    Icon::Plus.paint(&painter, icon, t.accent);
     painter.text(
         below(16.0),
         Align2::CENTER_TOP,
@@ -2819,82 +2814,6 @@ fn drop_hint(ctx: &egui::Context, t: &PanelTheme, rect: Rect) {
         body_font(t),
         t.muted,
     );
-}
-
-// ---------------------------------------------------------------------------------------------
-// Icons
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Glyph {
-    /// An arrow pointing down-left onto a line: fill the field from the song.
-    Fill,
-    Copy,
-    Timer,
-    Trash,
-    /// A page of text lines.
-    Lines,
-    /// A plus in a circle.
-    Plus,
-}
-
-impl Glyph {
-    /// What the kit's buttons draw the icon with.
-    fn painter(self) -> impl Fn(&Painter, Rect, Color32) {
-        move |painter, rect, color| paint_glyph(painter, self, rect, color)
-    }
-}
-
-/// Paints an outlined icon filling `rect`.
-fn paint_glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
-    let u = rect.width() / 20.0;
-    let p = |x: f32, y: f32| rect.min + Vec2::new(x, y) * u;
-    let stroke = Stroke::new((1.6 * u).max(1.0), color);
-    match glyph {
-        Glyph::Fill => {
-            painter.line_segment([p(4.0, 17.0), p(16.0, 17.0)], stroke);
-            painter.line_segment([p(5.5, 13.5), p(14.5, 4.5)], stroke);
-            painter.line(vec![p(5.5, 7.5), p(5.5, 13.5), p(11.5, 13.5)], stroke);
-        }
-        Glyph::Copy => {
-            let back = Rect::from_min_max(p(3.0, 3.0), p(12.5, 12.5));
-            let front = Rect::from_min_max(p(7.5, 7.5), p(17.0, 17.0));
-            painter.rect_stroke(back, 2.5 * u, stroke, StrokeKind::Middle);
-            painter.rect_filled(front, 2.5 * u, Color32::TRANSPARENT);
-            painter.rect_stroke(front, 2.5 * u, stroke, StrokeKind::Middle);
-        }
-        Glyph::Timer => {
-            let c = p(10.0, 11.5);
-            painter.circle_stroke(c, 6.5 * u, stroke);
-            painter.line_segment([c, p(10.0, 7.5)], stroke);
-            painter.line_segment([p(8.0, 2.5), p(12.0, 2.5)], stroke);
-            painter.line_segment([p(10.0, 2.5), p(10.0, 5.0)], stroke);
-        }
-        Glyph::Trash => {
-            painter.line_segment([p(3.5, 5.5), p(16.5, 5.5)], stroke);
-            painter.line(
-                vec![p(8.0, 5.5), p(8.0, 3.0), p(12.0, 3.0), p(12.0, 5.5)],
-                stroke,
-            );
-            painter.line(
-                vec![p(5.0, 5.5), p(6.0, 17.0), p(14.0, 17.0), p(15.0, 5.5)],
-                stroke,
-            );
-            painter.line_segment([p(8.5, 8.5), p(8.5, 14.0)], stroke);
-            painter.line_segment([p(11.5, 8.5), p(11.5, 14.0)], stroke);
-        }
-        Glyph::Lines => {
-            let page = Rect::from_min_max(p(3.5, 2.5), p(16.5, 17.5));
-            painter.rect_stroke(page, 3.0 * u, stroke, StrokeKind::Middle);
-            for y in [7.0, 10.0, 13.0] {
-                painter.line_segment([p(6.5, y), p(13.5, y)], stroke);
-            }
-        }
-        Glyph::Plus => {
-            painter.circle_stroke(p(10.0, 10.0), 8.0 * u, stroke);
-            painter.line_segment([p(10.0, 6.0), p(10.0, 14.0)], stroke);
-            painter.line_segment([p(6.0, 10.0), p(14.0, 10.0)], stroke);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3809,6 +3728,30 @@ mod tests {
                     assert!(off.is_none(), "{view} {window:?} {off:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_timing_view_says_why_lyrics_cannot_be_stretched() {
+        let (hint, why) = (
+            "For a sped-up or slowed version of the song",
+            "The lyrics have no [length:] tag",
+        );
+        for tagged in [true, false] {
+            let mut b = Bench::new("stretch");
+            let duration = song("A").duration.expect("length").as_secs();
+            let tag = format!("[length:{}:{:02}]\n", duration / 60, duration % 60);
+            let text = if tagged { tag + LRC } else { LRC.to_owned() };
+            let key = song("A").lyrics_key();
+            b.provider.save_override(&key, &text).unwrap();
+            b.panel.draft.timing = true;
+            let drawn = b.frame(1.0, vec![]);
+            assert_eq!(drawn.find(hint).is_some(), tagged);
+            assert_eq!(drawn.find(why).is_some(), !tagged);
+            // The whole row is the switch, but only when there is something to stretch.
+            b.click(2.0, "Stretch to song length");
+            let info = b.provider.info(&key).expect("lyrics");
+            assert_eq!(info.adjustments.stretch, tagged);
         }
     }
 

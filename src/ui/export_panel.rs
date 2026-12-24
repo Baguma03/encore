@@ -16,9 +16,9 @@ use encore::lyrics::{LyricLine, Lyrics, LyricsState, SongKey};
 
 use super::fonts::TextLook;
 use super::kit::{
-    self, body_font, button, card, chip, control_font, heading, hit, muted, row, row_label,
-    small_font, switch_cell, title_font, Emphasis, Material, ACTION_HEIGHT, CONTROL_HEIGHT,
-    CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
+    self, body_font, button, card, chip, control_font, heading, hit, muted, row_label, segmented,
+    segmented_width, setting_row, settings, small_font, switch_row, title_font, Emphasis, Icon,
+    Material, Setting, ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, GAP_XL,
 };
 use super::panel_theme::PanelTheme;
 use super::{with_alpha, SongLyrics};
@@ -54,7 +54,7 @@ const WINDOW_ROOM: f32 = 80.0;
 const TWO_COLUMNS: f32 = 800.0;
 /// Share of the width taken by the clip column, and the least it needs.
 const CLIP_SHARE: f32 = 0.43;
-const MIN_CLIP_COLUMN: f32 = 368.0;
+const MIN_CLIP_COLUMN: f32 = 360.0;
 const LIST_HEIGHT: f32 = 290.0;
 /// Room at both sides together of the message in place of the list.
 const MESSAGE_ROOM: f32 = 64.0;
@@ -76,8 +76,12 @@ const SLIDER_TICKS: [f32; 2] = [8.0, 13.0];
 /// Radius of the range slider's handles, and how close a press must be to grab one.
 const HANDLE_RADIUS: f32 = 8.0;
 const HANDLE_REACH: f32 = 14.0;
+/// What the first of a card's settings moves up by, as its row has room above the label.
+const ROW_SLACK: f32 = 8.0;
 /// Opacity of the scrim over the layout.
 const BACKDROP: f32 = 160.0 / 255.0;
+
+const NO_ARTIST_IMAGE: &str = "No artist image for this artist.";
 
 /// Clip range for lyric lines `first..=last`: from just before the first line to the start of
 /// the line after the last one, the song end, or a few seconds past the last line.
@@ -322,10 +326,35 @@ struct Drag {
     pointer: f64,
 }
 
-/// Hint on an option only the layouts with a capability have, e.g. "Encore Classic style only".
-fn styles_only(has: fn(&LayoutSpec) -> bool) -> String {
+/// Why a setting cannot be used in the style `layout`: that it has no `what`, and which styles
+/// have, e.g. "The Vibrant style has no lyrics flow. Encore Classic and Blend do."
+fn lacks(layout: Layout, what: &str, has: fn(&LayoutSpec) -> bool) -> String {
     let names: Vec<_> = Layout::all().filter(|l| has(l)).map(|l| l.name).collect();
-    format!("{} style only", names.join(", "))
+    let others = match names.as_slice() {
+        [] => String::new(),
+        [one] => format!(" {one} does."),
+        [first @ .., last] => format!(" {} and {last} do.", first.join(", ")),
+    };
+    format!("The {} style has no {what}.{others}", layout.name)
+}
+
+/// The row of a setting whose `options` exclude each other. Returns the one that is clicked.
+fn choice<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    setting: &Setting<'_>,
+    options: &[(T, &str)],
+    chosen: T,
+) -> Option<T> {
+    let names: Vec<&str> = options.iter().map(|(_, name)| *name).collect();
+    let selected = options.iter().position(|(option, _)| *option == chosen);
+    let width = segmented_width(ui, t, &names);
+    let enabled = setting.blocked.is_none();
+    let segments = setting_row(ui, t, setting, width, |ui| {
+        segmented(ui, t, &names, selected.unwrap_or(0), enabled)
+    });
+    let clicked = segments.iter().position(|segment| segment.clicked());
+    clicked.map(|i| options[i].0)
 }
 
 /// The alignment of `layout` in `live`, else the layout's own default.
@@ -735,102 +764,131 @@ impl ExportPanel {
         let t = self.theme;
         card(ui, &t, None, |ui| {
             heading(ui, &t, "Look");
-            row(ui, &t, "Style", |ui| {
-                for layout in Layout::all() {
-                    if chip(ui, &t, layout.name, self.layout == layout, true).clicked() {
-                        self.layout = layout;
-                        self.artist_bg = self.artist_bg_live.get(&layout).copied().unwrap_or(false);
-                        self.lyrics_align = align_of(&self.lyrics_align_live, layout);
-                    }
-                }
+            ui.add_space(-t.px(ROW_SLACK));
+            settings(ui, |ui| {
+                self.choices(ui, formats);
             });
-            row(ui, &t, "Size", |ui| {
-                for aspect in Aspect::ALL {
-                    let enabled = self.layout.supports(aspect);
-                    let on = if self.layout.sole_aspect().is_some() {
-                        enabled
-                    } else {
-                        enabled && formats.contains(&aspect)
-                    };
-                    if chip(ui, &t, aspect.display_name(), on, enabled).clicked() {
-                        if on {
-                            formats.retain(|&a| a != aspect);
-                        } else {
-                            formats.push(aspect);
-                        }
-                    }
-                }
-            });
-            row(ui, &t, "Lyrics", |ui| {
-                let enabled = self.layout.aligns_lyrics;
-                for align in LyricsAlign::ALL {
-                    let on = self.lyrics_align == align;
-                    let chip = chip(ui, &t, align.display_name(), on, enabled);
-                    let chip = if enabled {
-                        chip
-                    } else {
-                        chip.on_hover_text(styles_only(|l| l.aligns_lyrics))
-                    };
-                    if chip.clicked() {
-                        self.lyrics_align = align;
-                    }
-                }
-            });
-            // A style whose lyrics are written out has their timing in place of the flow.
-            let writes = self.layout.writes_lyrics;
-            row(ui, &t, if writes { "Writing" } else { "Flow" }, |ui| {
-                if writes {
-                    for writing in LyricsWriting::ALL {
-                        let on = self.lyrics_writing == writing;
-                        if chip(ui, &t, writing.display_name(), on, true).clicked() {
-                            self.lyrics_writing = writing;
-                        }
-                    }
-                    return;
-                }
-                let enabled = self.layout.flows_lyrics;
-                for flow in LyricsFlow::ALL {
-                    let on = self.lyrics_flow == flow;
-                    let chip = chip(ui, &t, flow.display_name(), on, enabled);
-                    let chip = if enabled {
-                        chip
-                    } else {
-                        chip.on_hover_text(styles_only(|l| l.flows_lyrics))
-                    };
-                    if chip.clicked() {
-                        self.lyrics_flow = flow;
-                    }
-                }
-            });
-            let cell = cell_width(ui, &t);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0 * t.px(CELL_GAP);
-                if switch_cell(ui, &t, "Motion", self.motion, true, cell).clicked() {
-                    self.motion = !self.motion;
-                }
-                let can = self.can_use_artist_image();
-                let on = self.artist_bg && can;
-                if switch_cell(ui, &t, "Artist background", on, can, cell).clicked() {
-                    self.artist_bg = !self.artist_bg;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0 * t.px(CELL_GAP);
-                if switch_cell(ui, &t, "Album colours", self.tint, true, cell).clicked() {
-                    self.tint = !self.tint;
-                }
-                let can = self.can_have_notes(formats);
-                let on = self.notes_on && can;
-                let switch = switch_cell(ui, &t, "Genius notes", on, can, cell);
-                let switch = if self.layout.shows_notes {
-                    switch
+            self.switches(ui, formats);
+        });
+    }
+
+    /// The style, the sizes, and where the lyrics are and how they come.
+    fn choices(&mut self, ui: &mut Ui, formats: &mut Vec<Aspect>) {
+        let t = self.theme;
+        let styles: Vec<_> = Layout::all().map(|l| (l, l.name)).collect();
+        let setting = Setting::compact(Icon::Style, "Style");
+        if let Some(layout) = choice(ui, &t, &setting, &styles, self.layout) {
+            self.layout = layout;
+            self.artist_bg = self.artist_bg_live.get(&layout).copied().unwrap_or(false);
+            self.lyrics_align = align_of(&self.lyrics_align_live, layout);
+        }
+
+        let widths = Aspect::ALL.map(|a| kit::chip_width(ui, &t, a.display_name()));
+        let width = widths.iter().sum::<f32>() + t.px(GAP_S) * (widths.len() - 1) as f32;
+        let setting = Setting::compact(Icon::Size, "Size");
+        setting_row(ui, &t, &setting, width, |ui| {
+            for aspect in Aspect::ALL {
+                let enabled = self.layout.supports(aspect);
+                let on = if self.layout.sole_aspect().is_some() {
+                    enabled
                 } else {
-                    switch.on_hover_text(styles_only(|l| l.shows_notes))
+                    enabled && formats.contains(&aspect)
                 };
-                if switch.clicked() {
-                    self.notes_on = !self.notes_on;
+                if chip(ui, &t, aspect.display_name(), on, enabled).clicked() {
+                    if on {
+                        formats.retain(|&a| a != aspect);
+                    } else {
+                        formats.push(aspect);
+                    }
                 }
-            });
+            }
+        });
+
+        let blocked = (!self.layout.aligns_lyrics)
+            .then(|| lacks(self.layout, "choice of alignment", |l| l.aligns_lyrics));
+        let setting = Setting::compact(Icon::Alignment, "Lyrics").blocked(blocked.as_deref());
+        let options = LyricsAlign::ALL.map(|a| (a, a.display_name()));
+        if let Some(align) = choice(ui, &t, &setting, &options, self.lyrics_align) {
+            self.lyrics_align = align;
+        }
+
+        // A style whose lyrics are written out has their timing in place of the flow.
+        if self.layout.writes_lyrics {
+            let setting = Setting::compact(Icon::Writing, "Writing");
+            let options = LyricsWriting::ALL.map(|w| (w, w.display_name()));
+            if let Some(writing) = choice(ui, &t, &setting, &options, self.lyrics_writing) {
+                self.lyrics_writing = writing;
+            }
+            return;
+        }
+        let blocked = (!self.layout.flows_lyrics)
+            .then(|| lacks(self.layout, "lyrics flow", |l| l.flows_lyrics));
+        let setting = Setting::compact(Icon::Flow, "Flow").blocked(blocked.as_deref());
+        let options = LyricsFlow::ALL.map(|f| (f, f.display_name()));
+        if let Some(flow) = choice(ui, &t, &setting, &options, self.lyrics_flow) {
+            self.lyrics_flow = flow;
+        }
+    }
+
+    /// The parts of the look that are on or off, side by side where there is room.
+    fn switches(&mut self, ui: &mut Ui, formats: &[Aspect]) {
+        let t = self.theme;
+        let no_artist = if !self.layout.artist_image {
+            Some(lacks(self.layout, "artist background", |l| l.artist_image))
+        } else {
+            (!self.has_artist_image).then(|| NO_ARTIST_IMAGE.to_owned())
+        };
+        let no_notes = if !self.layout.shows_notes {
+            Some(lacks(self.layout, "Genius notes", |l| l.shows_notes))
+        } else {
+            self.without_notes(formats).map(str::to_owned)
+        };
+        let mut rows = [
+            (Setting::compact(Icon::Motion, "Motion"), &mut self.motion),
+            (
+                Setting::compact(Icon::ArtistBackground, "Artist background")
+                    .blocked(no_artist.as_deref()),
+                &mut self.artist_bg,
+            ),
+            (
+                Setting::compact(Icon::AlbumColours, "Album colours"),
+                &mut self.tint,
+            ),
+            (
+                Setting::compact(Icon::GeniusNotes, "Genius notes").blocked(no_notes.as_deref()),
+                &mut self.notes_on,
+            ),
+        ];
+        let gap = t.px(GAP_XL);
+        let room = ui.available_width() - gap;
+        let least = [0, 1].map(|column| {
+            let settings = rows.iter().skip(column).step_by(2);
+            let widths = settings.map(|(setting, _)| kit::switch_width(ui, &t, setting));
+            widths.fold(0.0, f32::max)
+        });
+        let half = (room / 2.0).floor();
+        let spare = room - least[0] - least[1];
+        let widths = if spare < 0.0 {
+            vec![ui.available_width()]
+        } else if least[0].max(least[1]) <= half {
+            vec![half; 2]
+        } else {
+            least.map(|w| (w + spare / 2.0).floor()).to_vec()
+        };
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let columns = widths.len();
+            for (column, width) in widths.into_iter().enumerate() {
+                settings(ui, |ui| {
+                    ui.set_width(width);
+                    for (setting, on) in rows.iter_mut().skip(column).step_by(columns) {
+                        let shown = **on && setting.blocked.is_none();
+                        if switch_row(ui, &t, setting, shown).clicked() {
+                            **on = !**on;
+                        }
+                    }
+                });
+            }
         });
     }
 
@@ -845,30 +903,13 @@ impl ExportPanel {
         let t = self.theme;
         card(ui, &t, bottom, |ui| {
             heading(ui, &t, "Output");
-            let cell = cell_width(ui, &t);
-            ui.horizontal(|ui| {
-                if switch_cell(ui, &t, "Audio", self.with_audio, true, cell).clicked() {
+            ui.add_space(-t.px(ROW_SLACK));
+            settings(ui, |ui| {
+                let setting = Setting::compact(Icon::Audio, "Audio");
+                if switch_row(ui, &t, &setting, self.with_audio).clicked() {
                     self.with_audio = !self.with_audio;
                 }
-            });
-            row(ui, &t, "Quality", |ui| {
-                for q in Quality::ALL {
-                    let name = match q {
-                        Quality::Share => "Share",
-                        Quality::High => "High",
-                    };
-                    if chip(ui, &t, name, *quality == q, true)
-                        .on_hover_text(q.display_name())
-                        .clicked()
-                    {
-                        *quality = q;
-                    }
-                }
-                let bytes = self.estimate_bytes(formats, *quality);
-                if bytes > 0 {
-                    let size = muted(&t, &format!("~{}", fmt_size(bytes)), body_font(&t));
-                    ui.add(egui::Label::new(size).extend());
-                }
+                self.quality_row(ui, formats, quality);
             });
             let mut notes = Vec::new();
             if let Some(aspect) = self.layout.sole_aspect() {
@@ -879,7 +920,7 @@ impl ExportPanel {
                 ));
             }
             if self.layout.artist_image && !self.has_artist_image {
-                notes.push("No artist image for this artist.".to_owned());
+                notes.push(NO_ARTIST_IMAGE.to_owned());
             }
             if self.layout.shows_notes {
                 notes.extend(self.without_notes(formats).map(str::to_owned));
@@ -896,6 +937,39 @@ impl ExportPanel {
             }
             if let Some(msg) = verdict.message() {
                 ui.label(RichText::new(msg).font(small_font(&t)).color(t.warning));
+            }
+        });
+    }
+
+    /// The quality, with the size that the files will have about.
+    fn quality_row(&self, ui: &mut Ui, formats: &[Aspect], quality: &mut Quality) {
+        let t = self.theme;
+        let names = Quality::ALL.map(|q| match q {
+            Quality::Share => "Share",
+            Quality::High => "High",
+        });
+        let bytes = self.estimate_bytes(formats, *quality);
+        let size = (bytes > 0).then(|| {
+            let text = format!("~{}", fmt_size(bytes));
+            let painter = ui.painter();
+            painter.layout_no_wrap(text, body_font(&t), t.muted)
+        });
+        let mut width = segmented_width(ui, &t, &names);
+        if let Some(size) = &size {
+            width += (size.size().x + t.px(GAP_M)).round_ui();
+        }
+        let setting = Setting::compact(Icon::Quality, "Quality");
+        setting_row(ui, &t, &setting, width, |ui| {
+            ui.spacing_mut().item_spacing.x = t.px(GAP_M);
+            if let Some(size) = size {
+                ui.add(egui::Label::new(size).selectable(false));
+            }
+            let selected = Quality::ALL.iter().position(|q| q == quality);
+            let segments = segmented(ui, &t, &names, selected.unwrap_or(0), true);
+            for (q, segment) in Quality::ALL.into_iter().zip(segments) {
+                if segment.on_hover_text(q.display_name()).clicked() {
+                    *quality = q;
+                }
             }
         });
     }
@@ -1123,10 +1197,7 @@ impl ExportPanel {
                     control_font(&t),
                     t.heading,
                 );
-                for (icon, sign) in [
-                    (&kit::paint_minus as kit::PaintIcon, -1.0),
-                    (&kit::paint_plus, 1.0),
-                ] {
+                for (icon, sign) in [(Icon::Minus, -1.0), (Icon::Plus, 1.0)] {
                     let hint = "0.5 s · Shift: 5 s";
                     let (id, rect) = ui.allocate_space(Vec2::splat(t.px(CONTROL_HEIGHT)));
                     let nudge = kit::nudge(ui, &t, rect, id, icon, true);
@@ -1226,14 +1297,6 @@ pub fn fmt_size(bytes: u64) -> String {
     } else {
         format!("{mb:.0} MB")
     }
-}
-
-/// Half the gap between two switch cells.
-const CELL_GAP: f32 = 12.0;
-
-/// Width of a switch cell when two share a row of `ui`.
-fn cell_width(ui: &Ui, t: &PanelTheme) -> f32 {
-    (ui.available_width() - 2.0 * t.px(CELL_GAP)) / 2.0
 }
 
 #[cfg(test)]
@@ -1595,6 +1658,125 @@ mod tests {
         }
     }
 
+    /// The places of the texts reading `text`.
+    fn find(shapes: &[egui::Shape], text: &str) -> Vec<Pos2> {
+        let places = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        places.collect()
+    }
+
+    #[test]
+    fn a_click_on_an_option_picks_it() {
+        let pick = |style: &str, text: &str, last: bool| {
+            let mut panel = with_notes(style, SongNotes::Awaited);
+            let mut screen = Screen::new();
+            let shapes = screen.shapes(&mut panel, WIDE, vec![]);
+            let places = find(&shapes, text);
+            let pos = if last { places.last() } else { places.first() };
+            screen.click(&mut panel, WIDE, *pos.expect(text));
+            let layout = panel.layout.id;
+            let writing = panel.lyrics_writing;
+            (layout, panel.lyrics_align, panel.lyrics_flow, writing)
+        };
+        let (right, stacked) = (LyricsAlign::Right, LyricsFlow::Stacked);
+        let ahead = LyricsWriting::Ahead;
+        for (style, text, last, expected) in [
+            ("vibrant", "Blend", false, ("blend", right, stacked, ahead)),
+            // The style's name comes before the flow's.
+            (
+                "blend",
+                "Classic",
+                false,
+                ("classic", right, stacked, ahead),
+            ),
+            (
+                "blend",
+                "Classic",
+                true,
+                ("blend", right, LyricsFlow::Classic, ahead),
+            ),
+            (
+                "blend",
+                "Left",
+                false,
+                ("blend", LyricsAlign::Left, stacked, ahead),
+            ),
+            (
+                "handwritten",
+                "Live",
+                false,
+                (
+                    "handwritten",
+                    LyricsAlign::Left,
+                    stacked,
+                    LyricsWriting::Live,
+                ),
+            ),
+            // The style has neither an alignment nor a flow.
+            ("vibrant", "Left", false, ("vibrant", right, stacked, ahead)),
+            (
+                "vibrant",
+                "Scrolling",
+                false,
+                ("vibrant", right, stacked, ahead),
+            ),
+        ] {
+            assert_eq!(pick(style, text, last), expected, "{style} {text}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_choice_says_which_styles_have_it() {
+        for (label, why) in [
+            (
+                "Lyrics",
+                "The Vibrant style has no choice of alignment. Encore Classic and Blend do.",
+            ),
+            (
+                "Flow",
+                "The Vibrant style has no lyrics flow. Encore Classic and Blend do.",
+            ),
+        ] {
+            let mut screen = Screen::new();
+            let mut panel = with_notes("vibrant", SongNotes::Awaited);
+            let shapes = screen.shapes(&mut panel, WIDE, vec![]);
+            assert!(find(&shapes, why).is_empty());
+            let moved = egui::Event::PointerMoved(find(&shapes, label)[0]);
+            screen.shapes(&mut panel, WIDE, vec![moved]);
+            let shapes = screen.shapes(&mut panel, WIDE, vec![]);
+            assert_eq!(find(&shapes, why).len(), 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn the_dialog_stays_inside_a_narrow_window() {
+        for style in Layout::all() {
+            for notes in [SongNotes::NoToken, SongNotes::Page(page(true, true))] {
+                let mut screen = Screen::new();
+                screen.window = Vec2::new(909.0, 998.0);
+                let mut panel = with_notes(style.id, notes);
+                // With every remark that the panel can make about the clip.
+                panel.has_artist_image = false;
+                panel.set_range((Duration::ZERO, LONG_CLIP * 2));
+                screen.shapes(&mut panel, &[], vec![]);
+                let id = Id::unique("export-panel");
+                let area = screen.ctx.memory(|m| m.area_rect(id)).expect("dialog");
+                let window = Rect::from_min_size(Pos2::ZERO, screen.window);
+                let edge = Vec2::new(0.0, 24.0);
+                assert!(
+                    window.shrink2(edge).contains_rect(area),
+                    "{style:?} {area:?}"
+                );
+                // Its two columns are side by side.
+                assert!(area.width() > 800.0);
+            }
+        }
+    }
+
     /// The texts of the panel in a window of size `window`, with their places.
     fn texts(window: Vec2, style: &str) -> Vec<(String, Rect)> {
         let mut screen = Screen::new();
@@ -1608,6 +1790,25 @@ mod tests {
             _ => None,
         });
         texts.collect()
+    }
+
+    #[test]
+    fn switches_are_in_two_columns() {
+        for window in [Vec2::new(909.0, 998.0), Vec2::new(1920.0, 1080.0)] {
+            let texts = texts(window, "vibrant");
+            let place = |label: &str| {
+                let found = texts.iter().find(|(text, _)| text == label);
+                found.expect(label).1
+            };
+            for [left, right] in [
+                ["Motion", "Artist background"],
+                ["Album colours", "Genius notes"],
+            ] {
+                let (left, right) = (place(left), place(right));
+                assert!(left.right() < right.left());
+                assert!(left.y_range().intersects(right.y_range()));
+            }
+        }
     }
 
     #[test]
@@ -1704,14 +1905,14 @@ mod tests {
             assert_eq!(reasons, Vec::from_iter(reason));
             assert!(!on, "{reason:?}");
             assert_eq!(notes_of(&panel, formats), None);
-            // The style is named in a hint once the pointer rests on the switch.
+            // The switch says it too once the pointer rests on it.
             screen.shapes(&mut panel, formats, vec![egui::Event::PointerMoved(pos)]);
-            let shapes = screen.shapes(&mut panel, formats, vec![]);
-            let hint = shapes.iter().any(|shape| match shape {
-                egui::Shape::Text(text) => text.galley.text() == "Handwritten style only",
-                _ => false,
-            });
-            assert_eq!(hint, reason.is_none(), "{reason:?}");
+            let (said, _, _) = screen.switch(&mut panel, formats);
+            let style = panel.layout.name;
+            let lacks = format!("The {style} style has no Genius notes. Handwritten does.");
+            let hint = reason.unwrap_or(&lacks);
+            assert_eq!(said.last().map(String::as_str), Some(hint));
+            assert_eq!(said.len(), reasons.len() + 1);
             // A click changes nothing, and nothing holds up the export.
             screen.click(&mut panel, formats, pos);
             assert!(panel.notes_on, "{reason:?}");

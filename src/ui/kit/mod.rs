@@ -1,13 +1,23 @@
 //! What the panels are built from: sizes, text, cards and rows here, buttons and other controls
-//! in `controls.rs`, and what their surfaces are made of in `surface.rs`. The sizes are those of a
+//! in `controls.rs`, the icons in `icons.rs`, and what their surfaces are made of in `surface.rs`.
+//! `sheet.rs` shows all of it in one picture. The sizes are those of a
 //! 1920×1080 window; whatever draws with one passes it through [`PanelTheme::px`] once.
 
 mod controls;
+mod icons;
+#[cfg(test)]
+mod sheet;
 mod surface;
 
-use egui::{Align2, FontId, Frame, Label, Margin, Painter, Rect, RichText, Sense, Shape, Ui, Vec2};
+use egui::emath::GuiRounding;
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{
+    Align, Align2, FontId, Frame, Label, Layout, Margin, Painter, Pos2, Rect, Response, RichText,
+    Sense, Shape, Ui, UiBuilder, Vec2,
+};
 
 pub use controls::*;
+pub use icons::Icon;
 pub use surface::*;
 
 use super::panel_theme::PanelTheme;
@@ -40,6 +50,12 @@ pub const ACTION_HEIGHT: f32 = 38.0;
 const WELL_PAD: f32 = 4.0;
 /// Width of the labels in front of rows of controls.
 const ROW_LABEL: f32 = 64.0;
+/// Heights of a setting's row, and the gap between its label and its quiet line.
+const COMPACT_ROW: f32 = 40.0;
+const FULL_ROW: f32 = 56.0;
+const LABEL_GAP: f32 = 2.0;
+/// Opacity, of 255, of the line between two settings.
+const HAIRLINE: u8 = 18;
 
 pub fn title_font(t: &PanelTheme) -> FontId {
     font_bold(t.px(TITLE))
@@ -113,7 +129,9 @@ pub fn card<R>(
     let shown = Frame::new().inner_margin(card_margin(t)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if let Some(bottom) = bottom {
-            ui.set_min_height(bottom - card_inset(t) - ui.max_rect().top());
+            // Nothing to fill when the card starts below that.
+            let room = bottom - card_inset(t) - ui.max_rect().top();
+            ui.set_min_height(room.max(0.0));
         }
         ui.spacing_mut().item_spacing.y = t.px(GAP_M);
         contents(ui)
@@ -166,32 +184,236 @@ pub fn row_label(ui: &mut Ui, t: &PanelTheme, text: &str) {
     );
 }
 
-/// A label and the controls it names, whose further lines start right of the label.
-pub fn row<R>(ui: &mut Ui, t: &PanelTheme, label: &str, controls: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.horizontal_top(|ui| {
-        row_label(ui, t, label);
-        wrapping(ui, t, controls)
+/// How much room the row of a setting takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Density {
+    /// One line; the hint is a tooltip.
+    Compact,
+    /// The hint is a quiet line below the label.
+    Full,
+}
+
+/// What the row of a setting says about it.
+#[derive(Clone, Copy, Debug)]
+pub struct Setting<'a> {
+    pub icon: Icon,
+    pub label: &'a str,
+    pub hint: Option<&'a str>,
+    /// Why the setting cannot be used, shown in place of the hint, or `None` when it can.
+    pub blocked: Option<&'a str>,
+    pub density: Density,
+}
+
+impl<'a> Setting<'a> {
+    pub fn compact(icon: Icon, label: &'a str) -> Self {
+        Self {
+            icon,
+            label,
+            hint: None,
+            blocked: None,
+            density: Density::Compact,
+        }
+    }
+
+    pub fn full(icon: Icon, label: &'a str, hint: &'a str) -> Self {
+        Self {
+            hint: Some(hint),
+            density: Density::Full,
+            ..Self::compact(icon, label)
+        }
+    }
+
+    pub fn blocked(self, blocked: Option<&'a str>) -> Self {
+        Self { blocked, ..self }
+    }
+
+    fn height(&self, t: &PanelTheme) -> f32 {
+        t.px(match self.density {
+            Density::Compact => COMPACT_ROW,
+            Density::Full => FULL_ROW,
+        })
+    }
+
+    fn label_font(&self, t: &PanelTheme) -> FontId {
+        match self.density {
+            Density::Compact => body_font(t),
+            Density::Full => control_font(t),
+        }
+    }
+
+    /// The hint, or why the setting cannot be used.
+    fn note(&self) -> Option<&'a str> {
+        self.blocked.or(self.hint)
+    }
+
+    /// The tooltip of a row that does not show the whole note.
+    fn tooltip(&self, response: Response, shown: bool) -> Response {
+        match self.note().filter(|_| !shown) {
+            Some(note) => response.on_hover_text(note),
+            None => response,
+        }
+    }
+
+    /// Paints the icon, the label and the quiet line at the left of `rect`, `lit` up by a pointer.
+    /// Returns whether the whole note is there to read.
+    fn paint(&self, ui: &Ui, t: &PanelTheme, rect: Rect, lit: f32) -> bool {
+        let painter = ui.painter();
+        let (icon, label) = if self.blocked.is_some() {
+            (t.disabled_text(), t.disabled_text())
+        } else {
+            let lift = |color: egui::Color32| color.lerp_to_gamma(t.heading, lit);
+            (lift(t.body), lift(t.text))
+        };
+        let side = Vec2::splat(t.px(ICON));
+        let place = Align2::LEFT_CENTER.align_size_within_rect(side, rect);
+        self.icon.paint(painter, place, icon);
+
+        let left = rect.left() + label_inset(t);
+        let line = |text: &str, font, color| {
+            let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+            job.wrap = TextWrapping::truncate_at_width((rect.right() - left).max(0.0));
+            painter.layout_job(job)
+        };
+        let note = self.note().filter(|_| self.density == Density::Full);
+        let mut lines = vec![(line(self.label, self.label_font(t), label), label)];
+        let note = note.map(|note| line(note, small_font(t), t.muted));
+        let whole = note.as_ref().is_some_and(|note| !note.elided);
+        lines.extend(note.map(|note| (note, t.muted)));
+        let gap = t.px(LABEL_GAP);
+        let height = lines.iter().map(|(l, _)| l.size().y + gap).sum::<f32>() - gap;
+        let mut top = rect.center().y - height / 2.0;
+        for (galley, color) in lines {
+            let below = galley.size().y + gap;
+            painter.galley(Pos2::new(left, top), galley, color);
+            top += below;
+        }
+        whole
+    }
+}
+
+/// From the left of a setting's row to its label, right of the icon.
+fn label_inset(t: &PanelTheme) -> f32 {
+    t.px(ICON) + t.px(GAP_M)
+}
+
+/// Rows of settings that belong together, one below the other with hairlines between them.
+pub fn settings<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        rows(ui)
     })
     .inner
+}
+
+/// Draws the hairline above a row, unless it is the first of its [`settings`].
+fn hairline(ui: &Ui, t: &PanelTheme) {
+    let top = ui.next_widget_position().y;
+    if top > ui.min_rect().top() {
+        let row = ui.available_rect_before_wrap();
+        let x = row.left() + label_inset(t)..=row.right();
+        let line = Rect::from_x_y_ranges(x, top..=top + t.px(1.0));
+        ui.painter().rect_filled(line, 0.0, t.layer(HAIRLINE));
+    }
+}
+
+/// The row of a setting: its icon and label, and `control`, which is `width` wide, at the right.
+/// A control wider than half the row goes below the label, in a justified layout from the label's
+/// left edge to the end of the row.
+pub fn setting_row<R>(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    setting: &Setting<'_>,
+    width: f32,
+    control: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    hairline(ui, t);
+    let gaps = Vec2::splat(t.px(GAP_S));
+    let room = ui.available_width();
+    let below = width > room / 2.0;
+    let size = Vec2::new(room, setting.height(t));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let mut label = rect;
+    let result = if below {
+        let mut place = ui.available_rect_before_wrap();
+        place.min.x += label_inset(t);
+        let layout = Layout::top_down_justified(Align::Min);
+        let shown = ui.scope_builder(UiBuilder::new().max_rect(place).layout(layout), |ui| {
+            ui.spacing_mut().item_spacing = gaps;
+            control(ui)
+        });
+        ui.add_space(t.px(GAP_M));
+        shown.inner
+    } else {
+        let size = Vec2::new(width, t.px(CONTROL_HEIGHT));
+        let place = Align2::RIGHT_CENTER.align_size_within_rect(size, rect);
+        label.max.x = place.left() - t.px(GAP_M);
+        let layout = Layout::left_to_right(Align::Center);
+        let place = place.round_ui();
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(place).layout(layout));
+        ui.spacing_mut().item_spacing = gaps;
+        control(&mut ui)
+    };
+    let whole = setting.paint(ui, t, label, 0.0);
+    // A blocked setting says why wherever the pointer is; a hint must not cover the control.
+    if setting.blocked.is_some() {
+        label = rect.with_max_y(ui.min_rect().bottom());
+    }
+    let label = ui.interact(label, response.id.with("label"), Sense::hover());
+    setting.tooltip(label, whole);
+    result
+}
+
+/// The least width of a [`switch_row`] that shows its whole label.
+pub fn switch_width(ui: &Ui, t: &PanelTheme, setting: &Setting<'_>) -> f32 {
+    let font = setting.label_font(t);
+    let label = setting.label.to_owned();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label, font, egui::Color32::PLACEHOLDER);
+    let width = label_inset(t) + galley.size().x + t.px(GAP_M) + switch_size(t).x;
+    width.ceil()
+}
+
+/// The row of a setting that is on or off. The whole row takes the click, and the caller flips the
+/// setting; one that is blocked takes none.
+pub fn switch_row(ui: &mut Ui, t: &PanelTheme, setting: &Setting<'_>, on: bool) -> Response {
+    hairline(ui, t);
+    let enabled = setting.blocked.is_none();
+    let size = Vec2::new(ui.available_width(), setting.height(t));
+    let (rect, response) = hit(ui, size, enabled);
+    let light = touch(ui, &response, enabled).light(t);
+    let switch = Align2::RIGHT_CENTER.align_size_within_rect(switch_size(t), rect);
+    let place = rect.with_max_x(switch.left() - t.px(GAP_M));
+    let whole = setting.paint(ui, t, place, light.min(1.0));
+    paint_switch(ui, t, switch, &response, on, enabled, light);
+    setting.tooltip(response, whole)
 }
 
 #[cfg(test)]
 mod tests {
     use egui::epaint::ClippedShape;
-    use egui::{Color32, Id, Pos2, RawInput, Rect, Shape};
+    use egui::{Color32, Event, Id, RawInput};
 
-    use super::super::scheme::{contrast, Scheme};
+    use super::super::scheme::{contrast, luminance, Scheme};
     use super::*;
 
     /// What `draw` leaves on a screen of its own once its animations are over.
-    fn shapes(mut draw: impl FnMut(&mut Ui)) -> Vec<Shape> {
+    fn shapes(draw: impl FnMut(&mut Ui)) -> Vec<Shape> {
+        shapes_after(vec![], draw)
+    }
+
+    /// As [`shapes`], after `events`, and with the tooltips that they open.
+    fn shapes_after(events: Vec<Event>, mut draw: impl FnMut(&mut Ui)) -> Vec<Shape> {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
         let mut shapes = vec![];
-        for frame in 0..3 {
+        let events = std::iter::once(vec![]).chain([events]);
+        for (frame, events) in events.chain(vec![vec![]; 3]).enumerate() {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(4000.0))),
-                time: Some(f64::from(frame)),
+                // Long enough for animations and tooltips, and short enough for a press to last.
+                time: Some(0.25 * frame as f64),
+                events,
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, &mut draw);
@@ -227,63 +449,132 @@ mod tests {
         looks.collect()
     }
 
+    /// Every text of `shapes` with its colour and what it is on: the fill painted last under it,
+    /// or the card.
+    fn inks(t: &PanelTheme, shapes: &[Shape]) -> Vec<(Color32, Color32)> {
+        let mut inks = vec![];
+        for (i, shape) in shapes.iter().enumerate() {
+            let Shape::Text(text) = shape else {
+                continue;
+            };
+            let at = text.visual_bounding_rect().center();
+            let under = shapes[..i].iter().rev().find_map(|shape| match shape {
+                Shape::Rect(r) if r.fill != Color32::TRANSPARENT && r.rect.contains(at) => {
+                    Some(r.fill)
+                }
+                _ => None,
+            });
+            inks.push((text_color(text), under.unwrap_or(t.card)));
+        }
+        inks
+    }
+
+    type Draw = fn(&mut Ui, &PanelTheme);
+
     #[test]
     fn disabled_controls_are_drawn_readable() {
-        type Draw = fn(&mut Ui, &PanelTheme) -> egui::Response;
-        let controls: [Draw; 5] = [
-            |ui, t| chip(ui, t, "Right", true, false),
-            |ui, t| chip(ui, t, "Right", false, false),
-            |ui, t| button(ui, t, Emphasis::Primary, None, "Save", false),
-            |ui, t| button(ui, t, Emphasis::Secondary, None, "Search", false),
-            |ui, t| button(ui, t, Emphasis::Quiet, None, "Add", false),
+        let controls: [Draw; 7] = [
+            |ui, t| drop(chip(ui, t, "Right", true, false)),
+            |ui, t| drop(chip(ui, t, "Right", false, false)),
+            |ui, t| drop(segmented(ui, t, &["Left", "Right"], 1, false)),
+            |ui, t| drop(button(ui, t, Emphasis::Primary, None, "Save", false)),
+            |ui, t| drop(button(ui, t, Emphasis::Secondary, None, "Search", false)),
+            |ui, t| drop(button(ui, t, Emphasis::Quiet, None, "Add", false)),
+            |ui, t| {
+                let setting = Setting::full(Icon::Motion, "Motion", "Hint");
+                switch_row(ui, t, &setting.blocked(Some("Why")), true);
+            },
         ];
         for t in looks() {
             for (i, draw) in controls.into_iter().enumerate() {
-                let drawn = shapes(|ui| {
-                    draw(ui, &t);
-                });
-                let fill = drawn.iter().find_map(|s| match s {
-                    Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some(r.fill),
-                    _ => None,
-                });
-                let text = drawn.iter().find_map(|s| match s {
-                    Shape::Text(text) => Some(text_color(text)),
-                    _ => None,
-                });
-                // Without a fill of its own, a control shows the card under it.
-                let (fill, text) = (fill.unwrap_or(t.card), text.expect("text"));
-                assert!(
-                    fill.is_opaque() && text.is_opaque(),
-                    "{i} {fill:?} {text:?}"
-                );
-                assert!(contrast(text, fill) >= 3.0, "{i} {fill:?} {text:?}");
-                assert_ne!(fill, t.accent, "{i}");
+                let inks = inks(&t, &shapes(|ui| draw(ui, &t)));
+                assert!(!inks.is_empty(), "{i}");
+                for (text, fill) in inks {
+                    assert!(
+                        fill.is_opaque() && text.is_opaque(),
+                        "{i} {fill:?} {text:?}"
+                    );
+                    assert!(contrast(text, fill) >= 3.0, "{i} {fill:?} {text:?}");
+                    assert_ne!(fill, t.accent, "{i}");
+                }
             }
         }
     }
 
-    /// Whether a click on what `draw` puts at the top left reaches it.
-    fn takes_click(draw: impl Fn(&mut Ui) -> egui::Response) -> bool {
+    #[test]
+    fn segments_are_drawn_readable() {
+        for t in looks() {
+            let drawn = shapes(|ui| {
+                segmented(ui, &t, &["Left", "Right"], 1, true);
+            });
+            let inks = inks(&t, &drawn);
+            assert_eq!(inks.len(), 2);
+            assert_eq!(inks[1].1, t.accent);
+            for (text, fill) in inks {
+                assert!(contrast(text, fill) >= 4.5, "{fill:?} {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_darkens_and_stays_readable() {
+        let controls: [Draw; 5] = [
+            |ui, t| drop(chip(ui, t, "Right", true, true)),
+            |ui, t| drop(chip(ui, t, "Right", false, true)),
+            |ui, t| drop(button(ui, t, Emphasis::Secondary, None, "Right", true)),
+            |ui, t| drop(button(ui, t, Emphasis::Quiet, None, "Right", true)),
+            |ui, t| drop(segmented(ui, t, &["Right", "Left"], 1, true)),
+        ];
+        let pos = Pos2::new(30.0, 15.0);
+        let hovered = vec![Event::PointerMoved(pos)];
+        let pressed = Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let pressed = vec![hovered[0].clone(), pressed];
+        for t in looks() {
+            for (i, draw) in controls.into_iter().enumerate() {
+                let ink = |events: &[Event]| {
+                    let drawn = shapes_after(events.to_vec(), |ui| draw(ui, &t));
+                    let (text, fill) = inks(&t, &drawn)[0];
+                    let fill = t.card.blend(fill);
+                    assert!(contrast(text, fill) >= 4.5, "{i} {fill:?} {text:?}");
+                    luminance(fill)
+                };
+                let [rest, hover, press] = [&[][..], &hovered, &pressed].map(ink);
+                assert_ne!(rest, hover, "{i}");
+                assert!(press < hover, "{i} {hover} {press}");
+            }
+        }
+    }
+
+    /// Runs `draw` through a click at `pos`.
+    fn click(pos: Pos2, mut draw: impl FnMut(&mut Ui)) {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
-        let pos = Pos2::new(20.0, 20.0);
-        let button = |pressed| egui::Event::PointerButton {
+        let button = |pressed| Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: Default::default(),
         };
-        let moved = egui::Event::PointerMoved(pos);
-        let mut clicked = false;
+        let moved = Event::PointerMoved(pos);
         for events in [vec![], vec![moved], vec![button(true)], vec![button(false)]] {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(1000.0))),
                 events,
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| clicked |= draw(ui).clicked());
-            output.textures_delta.clear();
+            ctx.run_ui(input, &mut draw).textures_delta.clear();
         }
+    }
+
+    /// Whether a click on what `draw` puts at the top left reaches it.
+    fn takes_click(draw: impl Fn(&mut Ui) -> Response) -> bool {
+        let mut clicked = false;
+        click(Pos2::new(20.0, 20.0), |ui| clicked |= draw(ui).clicked());
         clicked
     }
 
@@ -295,74 +586,312 @@ mod tests {
             let id = Id::unique("control");
             let taken = [
                 takes_click(|ui| chip(ui, &t, "Right", false, enabled)),
-                takes_click(|ui| switch_cell(ui, &t, "Motion", true, enabled, 200.0)),
+                takes_click(|ui| {
+                    let blocked = (!enabled).then_some("Why");
+                    let setting = Setting::compact(Icon::Motion, "Motion").blocked(blocked);
+                    switch_row(ui, &t, &setting, true)
+                }),
                 takes_click(|ui| button(ui, &t, Emphasis::Primary, None, "Save", enabled)),
-                takes_click(|ui| icon_button(ui, &t, place, id, &paint_cross, false, enabled)),
-                takes_click(|ui| nudge(ui, &t, place, id, &paint_plus, enabled)),
+                takes_click(|ui| icon_button(ui, &t, place, id, Icon::Cross, false, enabled)),
+                takes_click(|ui| nudge(ui, &t, place, id, Icon::Plus, enabled)),
             ];
             assert_eq!(taken, [enabled; 5]);
         }
     }
 
-    /// The label's and the chips' rects of a row in `width`, at `scale`.
-    fn row_in(width: f32, scale: f32) -> (Rect, Vec<Rect>) {
-        let t = PanelTheme {
+    const STYLES: [&str; 5] = [
+        "Encore Classic",
+        "Classic",
+        "Vibrant",
+        "Blend",
+        "Handwritten",
+    ];
+
+    fn scaled(scale: f32) -> PanelTheme {
+        PanelTheme {
             scale,
             ..PanelTheme::default()
-        };
-        let (mut chips, mut place) = (vec![], Rect::NOTHING);
+        }
+    }
+
+    /// Where `selected` of [`STYLES`] and the others are in a column `width` wide, and the least
+    /// width that has them on one line.
+    fn segments_in(width: f32, t: &PanelTheme, selected: usize) -> (Rect, Vec<Rect>, f32) {
+        let (mut place, mut rects, mut least) = (Rect::NOTHING, vec![], 0.0);
         shapes(|ui| {
-            chips.clear();
             ui.set_max_width(width);
             place = ui.max_rect();
-            // The gaps around a row do not reach into it.
-            ui.spacing_mut().item_spacing.x = t.px(GAP_XL);
-            row(ui, &t, "Style", |ui| {
-                for name in [
-                    "Encore Classic",
-                    "Classic",
-                    "Vibrant",
-                    "Blend",
-                    "Handwritten",
-                ] {
-                    chips.push(chip(ui, &t, name, false, true).rect);
-                }
-            });
+            least = segmented_width(ui, t, &STYLES);
+            let segments = segmented(ui, t, &STYLES, selected, true);
+            rects = segments.iter().map(|s| s.rect).collect();
         });
-        (place, chips)
+        (place, rects, least)
     }
 
     #[test]
-    fn a_row_of_chips_wraps_right_of_its_label() {
+    fn segments_that_fit_share_a_line() {
         for scale in [1.0, 4.0 / 3.0, 2.0] {
-            let (place, chips) = row_in(300.0 * scale, scale);
-            let left = chips[0].left();
-            assert!(left >= place.left() + ROW_LABEL * scale, "{scale}");
-            let mut lines = 1;
-            for pair in chips.windows(2) {
-                let (before, chip) = (pair[0], pair[1]);
-                let gap = if chip.top() > before.top() {
-                    lines += 1;
-                    assert!((chip.left() - left).abs() < 0.5, "{scale} {chip:?}");
-                    chip.top() - before.bottom()
-                } else {
-                    chip.left() - before.right()
-                };
-                assert!((gap - GAP_S * scale).abs() < 1.0, "{scale} {gap}");
-            }
-            assert!(lines > 1, "{scale}");
-            for chip in &chips {
-                assert!(chip.right() <= place.right() + 0.5, "{scale} {chip:?}");
-                assert!((chip.height() - CONTROL_HEIGHT * scale).abs() < 1.0);
+            let t = scaled(scale);
+            let (_, _, least) = segments_in(4000.0, &t, 0);
+            for width in [least, least + 1.0, 2.0 * least] {
+                let (place, rects, _) = segments_in(width, &t, 0);
+                assert_eq!(rects.len(), STYLES.len());
+                assert!(rects.iter().all(|r| r.y_range() == rects[0].y_range()));
+                assert!((rects[0].height() - CONTROL_HEIGHT * scale).abs() < 0.5);
+                assert_eq!(rects[0].left(), place.left());
+                // Every spot of the track belongs to an option.
+                for pair in rects.windows(2) {
+                    assert_eq!(pair[0].right(), pair[1].left(), "{scale} {width}");
+                }
+                let used = rects[4].right() - place.left();
+                assert!((used - least).abs() < 0.1, "{scale} {width} {used}");
             }
         }
     }
 
     #[test]
-    fn a_row_of_chips_that_fits_stays_on_one_line() {
-        for scale in [1.0, 2.0] {
-            let (_, chips) = row_in(800.0 * scale, scale);
-            assert!(chips.iter().all(|c| c.top() == chips[0].top()), "{scale}");
+    fn segments_that_do_not_fit_are_chips_that_wrap() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            let (_, _, least) = segments_in(4000.0, &t, 0);
+            for width in [least - 0.5, 300.0 * scale, 150.0 * scale] {
+                let (place, rects, _) = segments_in(width, &t, 0);
+                let mut lines = 1;
+                for pair in rects.windows(2) {
+                    let (before, chip) = (pair[0], pair[1]);
+                    let gap = if chip.top() > before.top() {
+                        lines += 1;
+                        assert!((chip.left() - place.left()).abs() < 0.5, "{chip:?}");
+                        chip.top() - before.bottom()
+                    } else {
+                        chip.left() - before.right()
+                    };
+                    assert!((gap - GAP_S * scale).abs() < 1.0, "{scale} {gap}");
+                }
+                assert!(lines > 1, "{scale} {width}");
+                for rect in &rects {
+                    assert!(rect.right() <= place.right() + 0.1, "{scale} {rect:?}");
+                    assert!((rect.height() - CONTROL_HEIGHT * scale).abs() < 1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segments_stay_where_they_are_when_another_is_selected() {
+        let t = PanelTheme::default();
+        let (_, first, _) = segments_in(1000.0, &t, 0);
+        for selected in 1..STYLES.len() {
+            assert_eq!(segments_in(1000.0, &t, selected).1, first);
+        }
+    }
+
+    #[test]
+    fn a_click_selects_the_segment_under_it() {
+        let t = PanelTheme::default();
+        for width in [1000.0, 300.0] {
+            let (_, rects, _) = segments_in(width, &t, 2);
+            for enabled in [true, false] {
+                for (i, rect) in rects.iter().enumerate() {
+                    // Next to the edge too, above and below the text.
+                    for pos in [rect.center(), rect.left_top() + Vec2::new(1.0, 4.0)] {
+                        let mut clicked = vec![];
+                        click(pos, |ui| {
+                            ui.set_max_width(width);
+                            let segments = segmented(ui, &t, &STYLES, 2, enabled);
+                            let hits = segments.iter().enumerate().filter(|(_, s)| s.clicked());
+                            clicked.extend(hits.map(|(i, _)| i));
+                        });
+                        let expected = if enabled { vec![i] } else { vec![] };
+                        assert_eq!(clicked, expected, "{width} {pos:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The height of a row in a column 400 wide, and the place of its control, which is asked to
+    /// be `width` wide.
+    fn row_with(t: &PanelTheme, setting: &Setting<'_>, width: f32) -> (Rect, Rect) {
+        let (mut row, mut control) = (Rect::NOTHING, Rect::NOTHING);
+        shapes(|ui| {
+            ui.set_max_width(t.px(400.0));
+            let shown = ui.scope(|ui| {
+                settings(ui, |ui| {
+                    setting_row(ui, t, setting, width, |ui| control = ui.max_rect());
+                });
+            });
+            row = shown.response.rect;
+        });
+        (row, control)
+    }
+
+    #[test]
+    fn a_setting_has_two_heights_and_its_control_at_the_right() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            for (setting, height) in [
+                (Setting::compact(Icon::Motion, "Motion"), COMPACT_ROW),
+                (Setting::full(Icon::Motion, "Motion", "Hint"), FULL_ROW),
+            ] {
+                // Up to half of the row.
+                for width in [t.px(60.0), t.px(400.0) / 2.0] {
+                    let (row, control) = row_with(&t, &setting, width);
+                    assert_eq!(row.height(), t.px(height), "{scale}");
+                    assert!((control.right() - row.right()).abs() < 0.1, "{control:?}");
+                    assert!((control.width() - width).abs() < 0.1, "{control:?}");
+                    assert!(
+                        (control.center().y - row.center().y).abs() < 0.6,
+                        "{control:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_control_goes_below_the_label() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            for (setting, height) in [
+                (Setting::compact(Icon::Style, "Style"), COMPACT_ROW),
+                (Setting::full(Icon::Style, "Style", "Hint"), FULL_ROW),
+            ] {
+                let (row, control) = row_with(&t, &setting, t.px(400.0) / 2.0 + 1.0);
+                assert_eq!(control.top(), row.top() + t.px(height), "{scale}");
+                assert_eq!(control.left(), row.left() + label_inset(&t), "{scale}");
+                assert!((control.right() - row.right()).abs() < 0.1, "{scale}");
+            }
+        }
+        // Segments take the whole width there.
+        let t = PanelTheme::default();
+        let (mut row, mut rects) = (Rect::NOTHING, vec![]);
+        shapes(|ui| {
+            ui.set_max_width(600.0);
+            row = ui.max_rect();
+            let width = segmented_width(ui, &t, &STYLES);
+            let setting = Setting::compact(Icon::Style, "Style");
+            let segments = setting_row(ui, &t, &setting, width, |ui| {
+                segmented(ui, &t, &STYLES, 0, true)
+            });
+            rects = segments.iter().map(|s| s.rect).collect();
+        });
+        assert_eq!(rects[0].left(), row.left() + label_inset(&t));
+        assert!((rects[4].right() - row.right()).abs() < 0.1, "{rects:?}");
+    }
+
+    /// The texts of a setting's row, at rest and with the pointer resting on its label.
+    fn texts_of(setting: &Setting<'_>, switch: bool) -> [Vec<String>; 2] {
+        let t = PanelTheme::default();
+        let on_label = vec![Event::PointerMoved(Pos2::new(60.0, 20.0))];
+        [vec![], on_label].map(|events| {
+            let drawn = shapes_after(events, |ui| {
+                ui.set_max_width(400.0);
+                if switch {
+                    switch_row(ui, &t, setting, true);
+                } else {
+                    setting_row(ui, &t, setting, 60.0, |_| ());
+                }
+            });
+            let texts = drawn.iter().filter_map(|shape| match shape {
+                Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            });
+            texts.collect()
+        })
+    }
+
+    #[test]
+    fn a_blocked_setting_says_why_in_place_of_its_hint() {
+        let (hint, why) = ("What it does", "Why it is blocked");
+        for switch in [true, false] {
+            let full = Setting::full(Icon::Motion, "Motion", hint);
+            for (setting, note) in [(full, hint), (full.blocked(Some(why)), why)] {
+                // There is nothing more to say in a tooltip.
+                assert_eq!(texts_of(&setting, switch), [["Motion", note]; 2]);
+            }
+            let compact = Setting {
+                density: Density::Compact,
+                ..full
+            };
+            for (setting, note) in [(compact, hint), (compact.blocked(Some(why)), why)] {
+                let [rest, hovered] = texts_of(&setting, switch);
+                assert_eq!(rest, ["Motion"]);
+                assert_eq!(hovered, ["Motion", note]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_quiet_line_that_is_cut_off_is_a_tooltip_too() {
+        let long = "It reaches further than the row has room for. ".repeat(4);
+        let setting = Setting::full(Icon::Motion, "Motion", &long);
+        let [rest, hovered] = texts_of(&setting, true);
+        assert_eq!((rest.len(), hovered.len()), (2, 3));
+    }
+
+    #[test]
+    fn hairlines_are_between_settings_and_start_at_the_label() {
+        let t = PanelTheme::default();
+        let mut place = Rect::NOTHING;
+        let drawn = shapes(|ui| {
+            ui.set_max_width(400.0);
+            heading(ui, &t, "Look");
+            settings(ui, |ui| {
+                place = ui.max_rect();
+                for label in ["Motion", "Audio", "Quality"] {
+                    let setting = Setting::compact(Icon::Motion, label);
+                    setting_row(ui, &t, &setting, 60.0, |_| ());
+                }
+            });
+        });
+        let lines = drawn.iter().filter_map(|shape| match shape {
+            Shape::Rect(line) if line.rect.height() == 1.0 => Some(line.rect),
+            _ => None,
+        });
+        let lines: Vec<Rect> = lines.collect();
+        let tops: Vec<f32> = lines.iter().map(|l| l.top() - place.top()).collect();
+        assert_eq!(tops, [COMPACT_ROW, 2.0 * COMPACT_ROW]);
+        for line in lines {
+            assert_eq!(line.left(), place.left() + label_inset(&t));
+            assert_eq!(line.right(), place.right());
+        }
+    }
+
+    #[test]
+    fn the_control_with_the_keyboard_has_a_ring() {
+        let t = PanelTheme::default();
+        let rings = |focus: bool| {
+            let drawn = shapes(|ui| {
+                let chip = chip(ui, &t, "Right", false, true);
+                if focus {
+                    chip.request_focus();
+                }
+            });
+            let ring = |s: &&Shape| matches!(s, Shape::Rect(r) if !r.stroke.is_empty());
+            drawn.iter().filter(ring).count()
+        };
+        assert_eq!([rings(false), rings(true)], [0, 1]);
+    }
+
+    #[test]
+    fn every_icon_fills_its_box_and_stays_inside() {
+        for side in [16.0, 24.0, 48.0] {
+            // On a pixel and between two.
+            for corner in [40.0, 40.4] {
+                let place = Rect::from_min_size(Pos2::new(corner, corner), Vec2::splat(side));
+                for icon in Icon::ALL {
+                    let drawn = shapes(|ui| icon.paint(ui.painter(), place, Color32::WHITE));
+                    let bounds = drawn.iter().map(Shape::visual_bounding_rect);
+                    let bounds = bounds.fold(Rect::NOTHING, Rect::union);
+                    assert!(place.contains_rect(bounds), "{icon:?} {side} {bounds:?}");
+                    let longest = bounds.size().max_elem() / side;
+                    assert!(longest > 0.5, "{icon:?} {side} {longest}");
+                    // The play button's triangle is off centre to look centred.
+                    let off = bounds.center() - place.center();
+                    assert!(off.length() < 0.13 * side, "{icon:?} {side} {off:?}");
+                }
+            }
         }
     }
 }

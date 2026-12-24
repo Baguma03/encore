@@ -123,15 +123,16 @@ const DISABLED_STEP: f32 = 0.5;
 const DISABLED_WEIGHT: f32 = 0.08;
 /// Weight of the heading colour when the control is selected or a primary button, in dark and in
 /// light panels.
-const DISABLED_ON_WEIGHT: [f32; 2] = [0.07, 0.18];
+const DISABLED_ON_WEIGHT: [f32; 2] = [0.07, 0.14];
 /// Weight of the accent in a selection in dark panels, the rest being the controls' level.
 const SELECTED_WEIGHT: f32 = 0.09;
 /// Lightness of a selection in light panels, and its saturation for a cover full of colour: level
 /// with the base, and more of the cover's hue than any other level has.
 const SELECTED_LIGHTNESS: f32 = 0.9;
 const SELECTED_SATURATION: f32 = 0.8;
-/// Weight of [`glare`] in a control under the pointer: filled with a level, and with the accent.
-const LIT_WEIGHT: f32 = 0.05;
+/// Weights in a control under the pointer: of the accent in one filled with a level, in dark and in
+/// light panels, and of [`glare`] in one filled with the accent.
+const LIT_WEIGHT: [f32; 2] = [0.05, 0.12];
 const LIT_ACCENT_WEIGHT: f32 = 0.12;
 /// Weight of white in the top edge of a surface, in dark and in light panels.
 const EDGE_WEIGHT: [f32; 2] = [0.08, 0.7];
@@ -205,7 +206,8 @@ impl PanelTheme {
         let heading = if light { level(0.13, 0.5) } else { on_dark };
         // Text is lighter than every surface of dark panels and darker than every one of light
         // ones, so what reads on the nearest surface reads on all.
-        let lit = mix(glare(mode_light), control, LIT_WEIGHT);
+        // No accent takes a control under the pointer further than this.
+        let lit = mix(glare(mode_light), control, LIT_WEIGHT[usize::from(light)]);
         let mut surfaces = base_range(base, foot, mode).to_vec();
         surfaces.extend([recess, card, control, lit]);
         let by_luminance = |a: &Color32, b: &Color32| luminance(*a).total_cmp(&luminance(*b));
@@ -324,9 +326,10 @@ impl PanelTheme {
         mix(Color32::WHITE, fill, lerp(dark, light, self.light))
     }
 
-    /// `fill`, one of the levels, `lit` up by a pointer over it.
+    /// `fill`, one of the levels, `lit` up by a pointer over it, towards the accent.
     pub fn lit(&self, fill: Color32, lit: f32) -> Color32 {
-        mix(glare(self.light), fill, LIT_WEIGHT * lit)
+        let [dark, light] = LIT_WEIGHT;
+        mix(self.accent, fill, lerp(dark, light, self.light) * lit)
     }
 
     /// `tone`, the accent or an end of its gradient, `lit` up by a pointer over it: away from the

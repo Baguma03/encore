@@ -1,0 +1,374 @@
+//! The test sheet: every component of the kit in every state on one picture, over the base made
+//! from a cover. The look of the panels is judged on it.
+
+use std::sync::{Arc, Mutex};
+
+use egui::{Area, Context, Event, Modifiers, PointerButton, RawInput};
+use image::RgbaImage;
+
+use super::*;
+use crate::art;
+use crate::export::render::Renderer;
+use crate::ui::panel_theme::{is_light, theme_named};
+use crate::ui::ArtView;
+
+const SIZE: [u32; 2] = [1480, 1544];
+/// Width of the names in front of the rows of controls, and of a cell with one of them.
+const NAME: f32 = 132.0;
+const CELL: f32 = 250.0;
+const CELL_HEIGHT: f32 = 48.0;
+/// Width of an icon's column.
+const ICON_CELL: f32 = 62.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Rest,
+    Hovered,
+    Pressed,
+    Focused,
+    Disabled,
+}
+
+const STATES: [State; 5] = [
+    State::Rest,
+    State::Hovered,
+    State::Pressed,
+    State::Focused,
+    State::Disabled,
+];
+
+/// A control that is to be shown in `state`, and the part of the picture that belongs to it.
+struct Cell {
+    place: Rect,
+    control: Rect,
+    id: egui::Id,
+    state: State,
+}
+
+/// Draws a control, enabled or not, with an id for those that take one.
+type Draw = fn(&mut Ui, &PanelTheme, egui::Id, bool) -> Response;
+
+const CONTROLS: [(&str, Draw); 16] = [
+    ("Chip", |ui, t, _, on| chip(ui, t, "Classic", false, on)),
+    ("Chip, selected", |ui, t, _, on| {
+        chip(ui, t, "Classic", true, on)
+    }),
+    ("Segments", |ui, t, _, on| {
+        segmented(ui, t, &OPTIONS, 0, on).swap_remove(1)
+    }),
+    ("Segment, selected", |ui, t, _, on| {
+        segmented(ui, t, &OPTIONS, 1, on).swap_remove(1)
+    }),
+    ("Primary", |ui, t, _, on| {
+        button(ui, t, Emphasis::Primary, None, "Export", on)
+    }),
+    ("Secondary", |ui, t, _, on| {
+        button(ui, t, Emphasis::Secondary, None, "Cancel", on)
+    }),
+    ("Quiet", |ui, t, _, on| {
+        button(ui, t, Emphasis::Quiet, Some(Icon::Plus), "Add LRC file", on)
+    }),
+    ("Icon button", |ui, t, id, on| {
+        let place = square(ui, t);
+        icon_button(ui, t, place, id, Icon::Copy, false, on)
+    }),
+    ("Icon button, open", |ui, t, id, on| {
+        let place = square(ui, t);
+        icon_button(ui, t, place, id, Icon::Timer, true, on)
+    }),
+    ("Nudge", |ui, t, id, on| {
+        let place = square(ui, t);
+        nudge(ui, t, place, id, Icon::Plus, on)
+    }),
+    ("Field, empty", |ui, t, id, _| {
+        field(ui, t, id, &mut String::new(), "Artist and title", 200.0)
+    }),
+    ("Field", |ui, t, id, _| {
+        field(ui, t, id, &mut "Lanterns".to_owned(), "", 200.0)
+    }),
+    ("Row, off", |ui, t, _, on| {
+        let setting = Setting::compact(Icon::Motion, "Motion");
+        switch_row(ui, t, &setting.blocked((!on).then_some("Why")), false)
+    }),
+    ("Row, on", |ui, t, _, on| {
+        let setting = Setting::compact(Icon::AlbumColours, "Album colours");
+        switch_row(ui, t, &setting.blocked((!on).then_some("Why")), true)
+    }),
+    ("Full row, off", |ui, t, _, on| {
+        let setting = Setting::full(Icon::Audio, "Audio", "The clip has its sound");
+        switch_row(ui, t, &setting.blocked((!on).then_some(BLOCKED)), false)
+    }),
+    ("Full row, on", |ui, t, _, on| {
+        let setting = Setting::full(Icon::Audio, "Audio", "The clip has its sound");
+        switch_row(ui, t, &setting.blocked((!on).then_some(BLOCKED)), true)
+    }),
+];
+
+const OPTIONS: [&str; 3] = ["Classic", "Stacked", "Live"];
+const BLOCKED: &str = "No audio file found";
+
+fn square(ui: &mut Ui, t: &PanelTheme) -> Rect {
+    ui.allocate_space(Vec2::splat(t.px(CONTROL_HEIGHT))).1
+}
+
+/// Every control in every state, one kind to a row.
+fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
+    let name = |ui: &mut Ui, text: &str, width: f32, height: f32| {
+        let size = Vec2::new(t.px(width), t.px(height));
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let at = rect.left_center();
+        let font = small_font(t);
+        ui.painter()
+            .text(at, Align2::LEFT_CENTER, text, font, t.muted);
+    };
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    ui.horizontal(|ui| {
+        name(ui, "", NAME, GAP_L);
+        for state in STATES {
+            name(ui, &format!("{state:?}"), CELL, GAP_L);
+        }
+    });
+    for (i, (kind, draw)) in CONTROLS.into_iter().enumerate() {
+        let height = if kind.starts_with("Full") {
+            FULL_ROW + GAP_S
+        } else {
+            CELL_HEIGHT
+        };
+        ui.horizontal(|ui| {
+            name(ui, kind, NAME, height);
+            for state in STATES {
+                let size = Vec2::new(t.px(CELL), t.px(height));
+                let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+                // A field has no disabled state.
+                if kind.starts_with("Field") && state == State::Disabled {
+                    continue;
+                }
+                // Room for the ring and the shadow at both sides.
+                let inner = place.shrink2(Vec2::new(t.px(GAP_M), 0.0));
+                let layout = Layout::left_to_right(Align::Center);
+                let mut ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(layout));
+                let id = egui::Id::unique(("sheet", i, state as u8));
+                let shown = draw(&mut ui, t, id, state != State::Disabled);
+                cells.push(Cell {
+                    place,
+                    control: shown.rect,
+                    id: shown.id,
+                    state,
+                });
+            }
+        });
+    }
+}
+
+/// Every icon in the sizes it is used in and larger.
+fn icons(ui: &mut Ui, t: &PanelTheme) {
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    for (side, height) in [(16.0, 28.0), (ICON, 30.0), (24.0, 36.0), (48.0, 60.0)] {
+        ui.horizontal(|ui| {
+            for icon in Icon::ALL {
+                let size = Vec2::new(t.px(ICON_CELL), t.px(height));
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let side = Vec2::splat(t.px(side));
+                let place = Align2::LEFT_CENTER.align_size_within_rect(side, rect);
+                icon.paint(ui.painter(), place, t.text);
+            }
+        });
+    }
+}
+
+/// Settings as a page has them: controls at the right, below the label and wrapped, and one that
+/// cannot be used.
+fn sample(ui: &mut Ui, t: &PanelTheme, density: Density) {
+    let styles = ["Encore Classic", "Classic", "Vibrant", "Blend"];
+    let more = [
+        "Encore Classic",
+        "Classic",
+        "Vibrant",
+        "Blend",
+        "Handwritten",
+        "Right, left-aligned",
+    ];
+    let row = |icon, label, hint| Setting {
+        density,
+        ..Setting::full(icon, label, hint)
+    };
+    heading(ui, t, "Look");
+    settings(ui, |ui| {
+        let mut choice = |setting: Setting<'_>, options: &[&str], selected| {
+            let width = segmented_width(ui, t, options);
+            let enabled = setting.blocked.is_none();
+            setting_row(ui, t, &setting, width, |ui| {
+                segmented(ui, t, options, selected, enabled);
+            });
+        };
+        let style = row(Icon::Style, "Style", "The layout of the picture");
+        choice(style, &styles, 2);
+        let flow = row(Icon::Flow, "Flow", "How the lines come");
+        choice(flow, &OPTIONS, 1);
+        let why = "The Vibrant style has no lyrics flow";
+        choice(flow.blocked(Some(why)), &OPTIONS, 1);
+        if density == Density::Compact {
+            choice(row(Icon::Alignment, "Wrapped", ""), &more, 3);
+        }
+        let motion = row(Icon::Motion, "Motion", "A moving backdrop");
+        switch_row(ui, t, &motion, true);
+        let notes = row(Icon::GeniusNotes, "Genius notes", "From the song's page");
+        switch_row(ui, t, &notes.blocked(Some("16:9 only")), false);
+    });
+}
+
+/// The text sizes and colours, and the levels.
+fn surfaces(ui: &mut Ui, t: &PanelTheme) {
+    let line = |ui: &mut Ui, text: &str, font, color| {
+        ui.label(RichText::new(text).font(font).color(color));
+    };
+    line(ui, "Lanterns over water", title_font(t), t.heading);
+    line(ui, "A heading or a control", control_font(t), t.heading);
+    line(ui, "Text", body_font(t), t.text);
+    line(ui, "Body text", body_font(t), t.body);
+    line(ui, "Quiet text", body_font(t), t.muted);
+    line(ui, "A hint, small", small_font(t), t.muted);
+    line(ui, "0:42.50", mono_font(t), t.heading);
+    line(ui, "A warning", small_font(t), t.warning);
+    well(t).show(ui, |ui| {
+        let size = Vec2::new(ui.available_width(), t.px(COMPACT_ROW));
+        for (text, fill) in [("In a list", None), ("Selected", Some(t.selected))] {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            if let Some(fill) = fill {
+                ui.painter().rect_filled(rect, t.px(CONTROL_RADIUS), fill);
+            }
+            let at = rect.left_center() + Vec2::new(t.px(GAP_M), 0.0);
+            let font = body_font(t);
+            ui.painter()
+                .text(at, Align2::LEFT_CENTER, text, font, t.heading);
+        }
+    });
+}
+
+fn sheet(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
+    ui.spacing_mut().item_spacing = Vec2::splat(t.px(GAP_M));
+    card(ui, t, None, |ui| controls(ui, t, cells));
+    card(ui, t, None, |ui| icons(ui, t));
+    ui.horizontal_top(|ui| {
+        let width = ((ui.available_width() - 2.0 * t.px(GAP_M)) / 3.0).floor();
+        for column in 0..3 {
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                card(ui, t, None, |ui| match column {
+                    0 => sample(ui, t, Density::Compact),
+                    1 => sample(ui, t, Density::Full),
+                    _ => surfaces(ui, t),
+                });
+            });
+        }
+    });
+}
+
+/// Hands the queued events to egui, which the renderer has no way to.
+struct Script(Arc<Mutex<Vec<Event>>>);
+
+impl egui::Plugin for Script {
+    fn debug_name(&self) -> &'static str {
+        "sheet-script"
+    }
+
+    fn input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        input.events.append(&mut self.0.lock().expect("events"));
+    }
+}
+
+/// Renders the sheet to the PNG named by `ENCORE_KIT_SHEET`, or `kit-sheet.png` in the temp
+/// folder. `ENCORE_KIT_SHEET_COVER=<image file>` gives the cover, without which it is neutral, and
+/// `ENCORE_KIT_SHEET_THEME=dark|light|cover` picks the theme.
+///
+/// A pointer or the keyboard can only be on one control at a time, so each state that needs one
+/// is rendered by itself and only its cell is taken into the picture.
+#[test]
+#[ignore = "needs a GPU"]
+fn kit_sheet() {
+    let env = |name: &str| std::env::var_os(name);
+    let out = env("ENCORE_KIT_SHEET")
+        .map_or_else(|| std::env::temp_dir().join("kit-sheet.png"), Into::into);
+    let [w, h] = SIZE;
+    let mut renderer = Renderer::new(SIZE).expect("renderer");
+    let events = Arc::new(Mutex::new(vec![]));
+    renderer.ctx().add_plugin(Script(Arc::clone(&events)));
+    let cover = env("ENCORE_KIT_SHEET_COVER").map(|path| {
+        let cover = image::open(path).expect("cover");
+        art::upload(renderer.ctx(), "cover", art::cover_images(cover, None))
+    });
+    let art = ArtView {
+        current: cover.as_ref(),
+        fade: 1.0,
+        ..Default::default()
+    };
+    let material = Material::new(art, true);
+    let light = is_light(theme_named("ENCORE_KIT_SHEET_THEME"), &art);
+    // The sizes are those of a 1920×1080 window, whatever the picture has.
+    let window_size = Vec2::new(1920.0, 1080.0);
+    let t = PanelTheme::new(material.scheme().as_ref(), light, window_size);
+
+    let mut time = 0.0;
+    let mut cells = vec![];
+    // The frame that the sheet has come to rest on, before a tooltip opens.
+    let mut settle = |given: Vec<Event>, focus: Option<egui::Id>, cells: &mut Vec<Cell>| {
+        *events.lock().expect("events") = given;
+        let mut pixels = vec![];
+        for _ in 0..5 {
+            time += 0.05;
+            let frame = renderer.render_frame(time, 0.05, |ui| {
+                let ctx = ui.ctx().clone();
+                ctx.memory_mut(|m| match (focus, m.focused()) {
+                    (Some(id), _) => m.request_focus(id),
+                    (None, Some(id)) => m.surrender_focus(id),
+                    (None, None) => {}
+                });
+                t.scope(&ctx, || {
+                    let area = Area::new(egui::Id::unique("sheet")).fixed_pos(Pos2::ZERO);
+                    area.show(&ctx, |ui| {
+                        cells.clear();
+                        let margin = window_margin(&t).sum();
+                        let size = Vec2::new(w as f32, h as f32) - margin;
+                        window(ui, &t, &material, |ui| {
+                            ui.set_min_size(size);
+                            ui.set_max_size(size);
+                            sheet(ui, &t, cells);
+                        });
+                    });
+                });
+            });
+            pixels = frame.expect("frame").to_vec();
+        }
+        RgbaImage::from_raw(w, h, pixels).expect("image")
+    };
+
+    let mut picture = settle(vec![], None, &mut cells);
+    let shown: Vec<_> = cells
+        .iter()
+        .map(|c| (c.place, c.control.center(), c.id, c.state))
+        .collect();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for (place, center, id, state) in shown {
+        // Lets go of the control before, beside it, which clicks nothing.
+        let gone = [Event::PointerMoved(Pos2::ZERO), button(Pos2::ZERO, false)];
+        let mut events = gone.to_vec();
+        match state {
+            State::Rest | State::Disabled => continue,
+            State::Hovered => events.push(Event::PointerMoved(center)),
+            State::Pressed => events.extend([Event::PointerMoved(center), button(center, true)]),
+            State::Focused => events.push(Event::PointerGone),
+        }
+        let focus = (state == State::Focused).then_some(id);
+        let frame = settle(events, focus, &mut cells);
+        let [x, y] = [place.left(), place.top()].map(|v| v as u32);
+        let [width, height] = [place.width(), place.height()].map(|v| v as u32);
+        let cell = image::imageops::crop_imm(&frame, x, y, width, height).to_image();
+        image::imageops::replace(&mut picture, &cell, x.into(), y.into());
+    }
+    picture.save(&out).expect("save");
+}

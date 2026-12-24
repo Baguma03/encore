@@ -8,8 +8,8 @@ use std::time::Duration;
 use egui::{Align2, CursorIcon, Frame, Id, Order, Rect, RichText, Sense, Shape, Ui, Vec2};
 
 use super::kit::{
-    self, control_font, muted, raised, shadow, small_font, CARD_RADIUS, CONTROL_HEIGHT, GAP_L,
-    GAP_M, GAP_S, GAP_XL,
+    self, control_font, muted, raised, shadow, small_font, Icon, CARD_RADIUS, CONTROL_HEIGHT,
+    GAP_L, GAP_M, GAP_S, GAP_XL,
 };
 use super::panel_theme::PanelTheme;
 
@@ -218,7 +218,7 @@ fn progress_card(ui: &mut Ui, t: &PanelTheme, p: &Progress) -> bool {
         let center = Vec2::new(bar.right() - row / 2.0, line.top() + row * 0.6);
         let close = Rect::from_center_size(center.to_pos2(), Vec2::splat(side));
         let id = Id::unique(CANCEL);
-        cancel = kit::icon_button(ui, t, close, id, &kit::paint_cross, false, true)
+        cancel = kit::icon_button(ui, t, close, id, Icon::Cross, false, true)
             .on_hover_text("Cancel export")
             .clicked();
     });
