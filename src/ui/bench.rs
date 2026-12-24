@@ -482,9 +482,12 @@ fn mib(bytes: usize) -> f64 {
 /// default), `ENCORE_BENCH_SECONDS` sets how long each plays (60 by default) and
 /// `ENCORE_BENCH_SONGS` how many songs share that time (1 by default), each with a file, a title
 /// and lyrics of its own.
+///
+/// The allocator has the settings of the app, here and in [`memory`].
 #[test]
 #[ignore = "a measurement"]
 fn costs() {
+    assert!(crate::give_back_large_blocks());
     let playback = Playback::from_env();
     for case in chosen_cases() {
         let ctx = egui::Context::default();
@@ -667,6 +670,7 @@ fn save(path: &Path, pixels: &[u8]) {
 #[test]
 #[ignore = "needs a GPU"]
 fn memory() {
+    assert!(crate::give_back_large_blocks());
     let playback = Playback::from_env();
     let mut screen = Screen::new();
     println!("drawn by {}", screen.renderer.adapter_name());

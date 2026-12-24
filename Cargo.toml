@@ -34,6 +34,9 @@ base64 = "0.23"
 percent-encoding = "2"
 toml = "1.1.8"
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 # Debian package built by cargo-deb (see docs/releasing.md).
 # The binary dlopens its windowing and graphics libraries at runtime, so
 # `$auto` only finds libc; the X11, Wayland, xkbcommon and GL/Vulkan

@@ -1040,6 +1040,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "image",
+ "libc",
  "log",
  "mpd",
  "percent-encoding",
