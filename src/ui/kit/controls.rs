@@ -1,16 +1,17 @@
-//! The panels' controls: chips, segments, switches, buttons and the search field. A control that
-//! cannot be used takes no clicks and has a neutral fill with muted text, selected or not.
+//! The panels' controls: chips, segments, switches, buttons and the search field, and the caps of
+//! the keys that do the same. A control that cannot be used takes no clicks and has a neutral fill
+//! with muted text, selected or not.
 
 use egui::emath::GuiRounding;
 use egui::{
-    Align2, Color32, CursorIcon, Frame, Id, Pos2, Rect, Response, RichText, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2,
+    Align2, Color32, CursorIcon, FontId, Frame, Id, Painter, Pos2, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 
 use super::super::panel_theme::PanelTheme;
 use super::super::scheme::mix;
 use super::super::widgets::lerp;
-use super::super::with_alpha;
+use super::super::{font_light, with_alpha};
 use super::{
     body_font, control_font, fill_accent, margin, raised, wrapping, Icon, ACTION_HEIGHT,
     CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
@@ -41,6 +42,15 @@ const INSET: f32 = 3.0;
 /// thickness.
 const FOCUS_GAP: f32 = 2.0;
 const FOCUS_STROKE: f32 = 1.5;
+/// Size of the text on a key cap, the cap's height, which is its least width too, the room beside
+/// its text, its corner radius and the room at both sides of what joins two caps.
+const CAP_TEXT: f32 = 13.0;
+const CAP: f32 = 21.0;
+const CAP_PAD: f32 = 5.0;
+const CAP_RADIUS: f32 = 4.0;
+const CAP_GAP: f32 = 4.0;
+/// Opacity of a key cap's outline.
+const CAP_OUTLINE: f32 = 0.45;
 
 fn sense(enabled: bool) -> Sense {
     if enabled {
@@ -502,6 +512,40 @@ pub fn nudge(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, icon: Icon, enabled: b
     icon.paint(painter, icon_place(t, rect), color);
     ring_focus(ui, t, &response, rect, radius);
     response
+}
+
+/// Monospace, or for arrows the proportional font, whose arrows are larger.
+fn cap_font(t: &PanelTheme, text: &str) -> FontId {
+    if text.chars().all(|c| ('\u{2190}'..='\u{21ff}').contains(&c)) {
+        font_light(t.px(CAP_TEXT))
+    } else {
+        FontId::monospace(t.px(CAP_TEXT))
+    }
+}
+
+/// Paints the outlined cap of the key named `text`, its left edge on `left_center`; returns its
+/// width.
+pub fn paint_key_cap(painter: &Painter, t: &PanelTheme, text: &str, left_center: Pos2) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_owned(), cap_font(t, text), t.text);
+    let width = (galley.size().x + 2.0 * t.px(CAP_PAD)).max(t.px(CAP));
+    let size = Vec2::new(width, t.px(CAP));
+    let cap = Align2::LEFT_CENTER.anchor_size(left_center, size);
+    let radius = t.px(CAP_RADIUS);
+    // A whole outline would stand out more than what the key does.
+    let stroke = Stroke::new(t.px(1.0), with_alpha(t.outline, CAP_OUTLINE));
+    painter.rect(cap, radius, t.control, stroke, StrokeKind::Inside);
+    let place = Align2::CENTER_CENTER.anchor_size(cap.center(), galley.size());
+    painter.galley(place.min, galley, t.text);
+    width
+}
+
+/// Paints the quiet `text` between two key caps, such as `+` or `/`, where the first cap ends;
+/// returns how far the second is from it.
+pub fn paint_key_join(painter: &Painter, t: &PanelTheme, text: &str, left_center: Pos2) -> f32 {
+    let at = left_center + Vec2::new(t.px(CAP_GAP), 0.0);
+    let font = cap_font(t, text);
+    let place = painter.text(at, Align2::LEFT_CENTER, text, font, t.muted);
+    place.width() + 2.0 * t.px(CAP_GAP)
 }
 
 /// A one-line text field of `width`, with `hint` in it while it is empty.

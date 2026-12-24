@@ -2,6 +2,7 @@
 //! shown in the window. The others are dialogs of their own.
 
 pub mod about;
+pub mod shortcuts;
 
 use egui::Key;
 use encore::lyrics::LyricsState;

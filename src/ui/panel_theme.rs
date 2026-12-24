@@ -1,7 +1,7 @@
-//! Colours and scale of the panels drawn over the layouts (the app window, the shortcuts overlay,
-//! the clip export panel, the lyrics manager, the notifications): opaque surfaces in a few steps of
-//! lightness, tinted with the cover's hue, dark or light, with the cover's colour as the accent.
-//! Without a cover, or with album colours off, they are neutral grey.
+//! Colours and scale of the panels drawn over the layouts (the app window, the clip export panel,
+//! the lyrics manager, the notifications): opaque surfaces in a few steps of lightness, tinted with
+//! the cover's hue, dark or light, with the cover's colour as the accent. Without a cover, or with
+//! album colours off, they are neutral grey.
 
 use std::time::Instant;
 

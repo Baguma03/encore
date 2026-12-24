@@ -255,6 +255,16 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme) {
         "A fact",
         "Its value, which goes on below when it is long",
     );
+    let (keys, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), t.px(CONTROL_HEIGHT)),
+        Sense::hover(),
+    );
+    let mut at = keys.left_center();
+    for keys in [["Space", "/", "←"], ["Shift", "+", "y"], ["3", "–", "6"]] {
+        at.x += paint_key_cap(ui.painter(), t, keys[0], at);
+        at.x += paint_key_join(ui.painter(), t, keys[1], at);
+        at.x += paint_key_cap(ui.painter(), t, keys[2], at) + t.px(GAP_M);
+    }
     well(t).show(ui, |ui| {
         let size = Vec2::new(ui.available_width(), t.px(COMPACT_ROW));
         for (text, fill) in [("In a list", None), ("Selected", Some(t.selected))] {

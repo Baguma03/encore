@@ -20,7 +20,7 @@ use crate::ui::kit::Material;
 use crate::ui::lyrics_panel::{self, LyricsPanel};
 use crate::ui::pages;
 use crate::ui::panel_theme::{is_light, PanelTheme, ThemeSwitch};
-use crate::ui::toasts::{Progress, Toast, Toasts};
+use crate::ui::toasts::{self, Clicked, Progress, Toast, Toasts};
 use crate::ui::window::{AppWindow, Choice};
 use crate::ui::{self, ArtView, ColourSource, SongLyrics, View};
 use keys::{Action, Keys, Open};
@@ -191,7 +191,6 @@ pub struct App {
     theme_switch: ThemeSwitch,
     keys: Keys,
     window: AppWindow,
-    show_shortcuts: bool,
     lyrics_panel: Option<LyricsPanel>,
     pending_seek: Option<PendingSeek>,
 }
@@ -276,7 +275,6 @@ impl App {
             theme_switch: ThemeSwitch::new(light),
             keys: Keys::default(),
             window: AppWindow::default(),
-            show_shortcuts: false,
             lyrics_panel: None,
             pending_seek: None,
         }
@@ -288,7 +286,6 @@ impl App {
             let open = Open {
                 export: self.export_panel.is_some(),
                 lyrics: self.lyrics_panel.is_some(),
-                shortcuts: self.show_shortcuts,
                 page: self.window.page(),
                 syncing: self
                     .lyrics_panel
@@ -310,7 +307,7 @@ impl App {
         }
         match action {
             Action::Fullscreen => self.fullscreen = !self.fullscreen,
-            Action::Quit | Action::ToggleWindow | Action::CloseWindow => {}
+            Action::Quit | Action::ToggleWindow | Action::OpenPage(_) | Action::CloseWindow => {}
             Action::Cursor => {
                 self.cursor_visible = !self.cursor_visible;
                 ctx.send_viewport_cmd(ViewportCommand::CursorVisible(self.cursor_visible));
@@ -365,7 +362,6 @@ impl App {
             Action::Next => self.player.send(Command::Next),
             Action::OpenExport => {
                 if let Some(song) = &state.current {
-                    self.show_shortcuts = false;
                     self.open_export_panel(song.clone(), state.next.clone(), state.elapsed());
                 }
             }
@@ -384,11 +380,8 @@ impl App {
                 self.toasts.replace(label, toast);
             }
             Action::MarkIn | Action::MarkOut => {}
-            Action::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
-            Action::CloseShortcuts | Action::OpenAbout => self.show_shortcuts = false,
             Action::OpenLyricsPanel => {
                 if let Some(song) = &state.current {
-                    self.show_shortcuts = false;
                     self.export_panel = None;
                     let ctx = ctx.clone();
                     self.lyrics_panel = Some(LyricsPanel::new(
@@ -583,7 +576,7 @@ impl App {
                     .unwrap_or_default();
                 let detail = match paths.len() {
                     0 | 1 => "Click to open the folder".to_owned(),
-                    n => format!("and {} more · click to open the folder", n - 1),
+                    n => format!("and {} more. Click to open the folder", n - 1),
                 };
                 Toast::new(format!("Saved: {name}"), SAVED_TOAST)
                     .detail(detail)
@@ -606,7 +599,7 @@ impl App {
                     _ => String::new(),
                 };
                 format!(
-                    "Exporting {}{step} · {:.0}%",
+                    "Exporting {}{step}, {:.0}%",
                     aspect.display_name(),
                     fraction * 100.0
                 )
@@ -722,11 +715,10 @@ impl App {
             .as_ref()
             .is_some_and(|(song, lyrics)| self.genius.has_nothing(song, lyrics.as_ref()));
         let cmd = (self.layout.draw)(ui, &view);
-        // The backdrops of the app window and the panels and the shortcuts overlay block clicks;
-        // this guards against any that slip through.
+        // The backdrops of the app window and the panels block clicks; this guards against any that
+        // slip through.
         let covered = self.export_panel.is_some()
             || self.lyrics_panel.is_some()
-            || self.show_shortcuts
             || self.window.page().is_some();
         if let Some(cmd) = cmd.filter(|_| !covered) {
             self.player.send(cmd);
@@ -786,12 +778,7 @@ impl eframe::App for App {
         let lyrics = self.update_lyrics(&state);
 
         egui::CentralPanel::no_frame().show(ui, |ui| self.draw_layout(ui, &state, &lyrics));
-        // Clicking the overlay closes it.
         let theme = self.panel_theme(&ctx);
-        if ui::shortcuts::draw(&ctx, self.show_shortcuts, &theme, &self.material()) {
-            self.show_shortcuts = false;
-        }
-
         if let Some(choice) = self.show_window(&ctx, &theme, &state, &lyrics.state) {
             self.run_action(&ctx, keys::chosen(choice), &state);
         }
@@ -800,10 +787,15 @@ impl eframe::App for App {
         self.show_lyrics_panel(&ctx, &theme, &state);
         self.poll_exports(&ctx);
         let progress = self.export_progress();
-        if self.toasts.show(&ctx, &theme, progress.as_ref()) {
-            if let Some(job) = &self.export_job {
-                job.cancel();
+        let window = self.window.rect(&ctx, &theme);
+        match self.toasts.show(&ctx, &theme, window, progress.as_ref()) {
+            Some(Clicked::Cancel) => {
+                if let Some(job) = &self.export_job {
+                    job.cancel();
+                }
             }
+            Some(Clicked::Open(folder)) => toasts::open_on_desktop(folder),
+            None => {}
         }
 
         let now = Instant::now();
@@ -813,7 +805,6 @@ impl eframe::App for App {
         // The app window is not among them: it asks for the frames of its own animations.
         let overlays = self.export_panel.is_some()
             || self.lyrics_panel.is_some()
-            || self.show_shortcuts
             || progress.is_some()
             || !self.toasts.is_empty();
         // The moving backdrop keeps flowing while paused.

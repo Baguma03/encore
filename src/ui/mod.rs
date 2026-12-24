@@ -15,7 +15,6 @@ pub mod notes;
 pub mod pages;
 pub mod panel_theme;
 pub mod scheme;
-pub mod shortcuts;
 pub mod toasts;
 pub mod up_next;
 pub mod vibrant;

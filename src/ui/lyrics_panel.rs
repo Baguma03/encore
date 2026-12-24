@@ -28,12 +28,12 @@ use encore::portal::{FilePicker, PickResult};
 
 use super::kit::{
     self, body_font, button, card, card_inset, chip, control_font, heading, hit, hit_at, mono_font,
-    muted, settings, small_font, switch_row, title_font, Emphasis, Icon, Material, Setting,
-    ACTION_HEIGHT, CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, WINDOW_RADIUS,
+    muted, paint_key_cap, settings, small_font, switch_row, title_font, Emphasis, Icon, Material,
+    Setting, ACTION_HEIGHT, CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
+    WINDOW_RADIUS,
 };
 use super::panel_theme::PanelTheme;
 use super::scheme::Ink;
-use super::shortcuts::paint_key_cap;
 use super::toasts::Toast;
 use super::widgets::{ease, lerp, paint_seek_bar, seek_input};
 use super::{fmt_time, font_bold, with_alpha};
@@ -2532,7 +2532,7 @@ fn key_hints(ui: &mut Ui, t: &PanelTheme, hints: &Hints) {
             }
             for cap in caps.iter() {
                 let off = Pos2::new(-10_000.0, -10_000.0);
-                x += paint_key_cap(painter, t, cap, off, t.scale) + cap_gap;
+                x += paint_key_cap(painter, t, cap, off) + cap_gap;
             }
             x += text_gap
                 + painter
@@ -2550,7 +2550,7 @@ fn key_hints(ui: &mut Ui, t: &PanelTheme, hints: &Hints) {
             x += group_gap;
         }
         for cap in caps.iter() {
-            x += paint_key_cap(painter, t, cap, Pos2::new(x, mid), t.scale) + cap_gap;
+            x += paint_key_cap(painter, t, cap, Pos2::new(x, mid)) + cap_gap;
         }
         x += text_gap;
         let galley = painter.layout_no_wrap((*label).to_owned(), small_font(t), t.body);
@@ -3489,7 +3489,7 @@ mod tests {
                 for toast in out.toasts {
                     self.toasts.push(toast);
                 }
-                self.toasts.show(&ctx, &theme, None);
+                self.toasts.show(&ctx, &theme, None, None);
             });
             output.textures_delta.clear();
             let root = &output.viewport_output[&egui::ViewportId::ROOT];
@@ -4185,7 +4185,7 @@ mod snapshot {
                             .unwrap_or(Rect::NOTHING);
                         drop_hint(&ctx, &theme, rect);
                     }
-                    toasts.show(&ctx, &theme, None);
+                    toasts.show(&ctx, &theme, None, None);
                 })
                 .expect("frame");
             pixels = px.to_vec();

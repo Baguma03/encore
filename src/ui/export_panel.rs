@@ -2077,7 +2077,7 @@ mod snapshot {
     use crate::player::{Origin, PlayState, PlayerState};
     use crate::ui::panel_theme::{is_light, theme_named};
     use crate::ui::toasts::{Progress, Toast, Toasts};
-    use crate::ui::{classic, shortcuts, ArtView, View};
+    use crate::ui::{classic, ArtView, View};
 
     /// Renders the panel and toasts over the Classic layout to the PNG named by
     /// `ENCORE_EXPORT_PANEL_SNAPSHOT`, or `export-panel.png` in the temp folder.
@@ -2086,7 +2086,7 @@ mod snapshot {
     /// `ENCORE_EXPORT_PANEL_COVER=<image file>` or `ENCORE_EXPORT_PANEL_SONG=<MPD file>` gives the
     /// art, which the layout and the panel take their colours from;
     /// `ENCORE_EXPORT_PANEL_TINT=off` turns album colours off, and
-    /// `ENCORE_EXPORT_PANEL_THEME=dark|light|cover` picks the theme. `ENCORE_EXPORT_PANEL_SHORTCUTS=on` draws the shortcuts overlay instead of the panel.
+    /// `ENCORE_EXPORT_PANEL_THEME=dark|light|cover` picks the theme.
     /// `ENCORE_EXPORT_PANEL_DISPLAY_FONT` sets the layout in another display font, given as a
     /// display font list entry. `ENCORE_EXPORT_PANEL_NOTES` adds 16:9 to the sizes and is what is
     /// known about the Genius notes: `on` or `off` for a page with the switch on or off,
@@ -2159,7 +2159,6 @@ mod snapshot {
             std::env::var(name).map_or(default, |v| !matches!(v.as_str(), "off" | "0" | ""))
         };
         let tint = env_on("ENCORE_EXPORT_PANEL_TINT", true);
-        let shortcuts = env_on("ENCORE_EXPORT_PANEL_SHORTCUTS", false);
         let art_song = std::env::var("ENCORE_EXPORT_PANEL_SONG")
             .ok()
             .map(|file| SongInfo {
@@ -2194,7 +2193,7 @@ mod snapshot {
             .warning(Some("no audio: file not found".into())),
         );
         let progress = Progress {
-            title: "Exporting 9:16 (1/2) · 42%".into(),
+            title: "Exporting 9:16 (1/2), 42%".into(),
             fraction: 0.21,
             queued: 2,
         };
@@ -2258,12 +2257,8 @@ mod snapshot {
                     };
                     classic::draw(ui, &view);
                     let ctx = ui.ctx().clone();
-                    if shortcuts {
-                        shortcuts::draw(&ctx, true, &theme, &material);
-                    } else {
-                        panel.show(&ctx, &theme, &material, &mut formats, &mut quality);
-                        toasts.show(&ctx, &theme, Some(&progress));
-                    }
+                    panel.show(&ctx, &theme, &material, &mut formats, &mut quality);
+                    toasts.show(&ctx, &theme, None, Some(&progress));
                 })
                 .expect("frame");
             pixels = px.to_vec();

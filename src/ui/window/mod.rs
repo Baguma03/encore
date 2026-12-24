@@ -14,7 +14,7 @@ use super::kit::{
     icon_button, side, title_font, Icon, Material, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL,
     NAV_HEIGHT,
 };
-use super::pages::{about, Env, Page};
+use super::pages::{about, shortcuts, Env, Page};
 use super::panel_theme::PanelTheme;
 use super::widgets::ease;
 use super::with_alpha;
@@ -100,25 +100,45 @@ impl Parts {
 }
 
 /// Whether the app window is open, and on which page.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AppWindow {
     open: bool,
+    /// The page that shows, or that showed last while the window is closed.
+    page: Page,
+}
+
+impl Default for AppWindow {
+    fn default() -> Self {
+        Self {
+            open: false,
+            page: Page::About,
+        }
+    }
 }
 
 impl AppWindow {
     /// The page showing, or `None` while the window is closed.
     pub fn page(&self) -> Option<Page> {
-        self.open.then_some(Page::About)
+        self.open.then_some(self.page)
     }
 
-    pub fn open(&mut self) {
+    /// Where the window is, or `None` while it is closed.
+    pub fn rect(&self, ctx: &Context, t: &PanelTheme) -> Option<Rect> {
+        self.open
+            .then(|| placement(ctx.content_rect(), t.scale).rect)
+    }
+
+    /// Opens the window on `page`, or switches to it.
+    pub fn open(&mut self, page: Page) {
         self.open = true;
+        self.page = page;
     }
 
     pub fn close(&mut self) {
         self.open = false;
     }
 
+    /// Closes the window, or opens it on the page that it showed last.
     pub fn toggle(&mut self) {
         self.open = !self.open;
     }
@@ -169,7 +189,7 @@ impl AppWindow {
                 ui.multiply_opacity(shown);
                 ui.allocate_exact_size(place.rect.size(), Sense::hover());
                 ui.painter().add(material.base(ctx, t, place.rect));
-                contents(ui, t, place, env)
+                contents(ui, t, place, self.page, env)
             });
         if modal.backdrop_response.clicked() {
             return Some(Choice::Close);
@@ -185,9 +205,14 @@ fn part(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
     part
 }
 
-fn contents(ui: &mut Ui, t: &PanelTheme, place: Placement, env: &Env<'_>) -> Option<Choice> {
+fn contents(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    place: Placement,
+    page: Page,
+    env: &Env<'_>,
+) -> Option<Choice> {
     let parts = Parts::of(place, t);
-    let page = Page::About;
     ui.painter().add(side(t, parts.sidebar));
     let mut ui_side = part(ui, "sidebar", parts.sidebar);
     let choice = sidebar::show(&mut ui_side, t, page, place.sidebar_icons, env);
@@ -199,7 +224,9 @@ fn contents(ui: &mut Ui, t: &PanelTheme, place: Placement, env: &Env<'_>) -> Opt
     } else {
         2
     };
+    // Each page keeps its place.
     ScrollArea::vertical()
+        .id_salt(page.title())
         .auto_shrink(false)
         .show(&mut body, |ui| {
             let side = t.px(GAP_XL);
@@ -209,7 +236,12 @@ fn contents(ui: &mut Ui, t: &PanelTheme, place: Placement, env: &Env<'_>) -> Opt
             };
             Frame::new()
                 .inner_margin(padding)
-                .show(ui, |ui| about::show(ui, t, env, columns));
+                .show(ui, |ui| match page {
+                    Page::Shortcuts => shortcuts::show(ui, t),
+                    Page::About => about::show(ui, t, env, columns),
+                    // Dialogs of their own, which the window makes room for.
+                    Page::Lyrics | Page::Export => {}
+                });
         });
     choice.or(closed.then_some(Choice::Close))
 }
@@ -251,13 +283,15 @@ mod snapshot {
     use crate::layout::Layout;
     use crate::player::{Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::panel_theme::{is_light, theme_named};
+    use crate::ui::toasts::{Progress, Toast, Toasts};
     use crate::ui::{ArtView, View};
 
     /// Renders Encore with the app window open to the PNG named by `ENCORE_WINDOW_SNAPSHOT`, or
     /// `window.png` in the temp folder. `ENCORE_WINDOW_SNAPSHOT_PAGE` names the page, `about` by
-    /// default, `_LAYOUT` the layout behind it by its id, `_FRAME=<width>x<height>` sets the size,
-    /// 1920x1080 by default, `_COVER=<image file>` gives the cover and `_THEME=dark|light|cover`
-    /// picks the theme. With `_SONG=off` nothing is playing.
+    /// default, or is `none` for a closed window. `_LAYOUT` gives the layout behind it by its id,
+    /// `_FRAME=<width>x<height>` sets the size, 1920x1080 by default, `_COVER=<image file>` gives
+    /// the cover and `_THEME=dark|light|cover` picks the theme. With `_SONG=off` nothing is playing.
+    /// `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress of an export.
     #[test]
     #[ignore = "needs a GPU"]
     fn window_snapshot() {
@@ -265,13 +299,30 @@ mod snapshot {
         let out = std::env::var_os("ENCORE_WINDOW_SNAPSHOT")
             .map_or_else(|| std::env::temp_dir().join("window.png"), Into::into);
         let page = env("PAGE").unwrap_or_else(|| "about".into());
-        let page = Page::ALL
-            .into_iter()
-            .find(|p| p.title().to_lowercase() == page);
-        let page = page.expect("a page");
         let mut window = AppWindow::default();
-        steer(&mut window, chosen(Choice::Page(page)));
-        assert_eq!(window.page(), Some(page), "not a page of the window");
+        if page != "none" {
+            let mut pages = Page::ALL.into_iter();
+            let page = pages.find(|p| p.title().to_lowercase() == page);
+            let page = page.expect("a page");
+            steer(&mut window, chosen(Choice::Page(page)));
+            assert_eq!(window.page(), Some(page), "not a page of the window");
+        }
+        let mut toasts = Toasts::default();
+        let ttl = Duration::from_secs(8);
+        let saved = "Saved: Marlow Fern - Lanterns Over Water (0m26-0m41) 9x16.mp4";
+        let count = env("TOASTS").map_or(0, |n| n.parse().expect("a number"));
+        for i in 0..count {
+            toasts.push(match i % 3 {
+                0 => Toast::new("Display font: Figtree", ttl),
+                1 => Toast::new("In 0:41", ttl).detail("Press E to export"),
+                _ => Toast::new(saved, ttl).detail("Click to open the folder"),
+            });
+        }
+        let progress = env("EXPORT").map(|_| Progress {
+            title: "Exporting 9:16 (1/2), 42%".into(),
+            fraction: 0.42,
+            queued: 1,
+        });
         let layout = env("LAYOUT").map_or_else(Layout::default, |id| {
             Layout::from_id(&id).expect("a layout")
         });
@@ -365,7 +416,9 @@ mod snapshot {
                     up_next_size: 1.0,
                 };
                 (layout.draw)(ui, &view);
-                window.show(&ui.ctx().clone(), &theme, &material, &shown);
+                let ctx = ui.ctx().clone();
+                window.show(&ctx, &theme, &material, &shown);
+                toasts.show(&ctx, &theme, window.rect(&ctx, &theme), progress.as_ref());
             });
             pixels = frame.expect("frame").to_vec();
         }
@@ -387,6 +440,11 @@ mod tests {
     use crate::config::Config;
     use crate::layout::Layout;
     use crate::player::{Origin, PlayState, PlayerState, SongInfo};
+    use crate::ui::pages::shortcuts::Group;
+    use crate::ui::toasts::{Clicked, Progress, Toast, Toasts};
+
+    /// The pages that the window shows itself.
+    const PAGES: [Page; 2] = [Page::Shortcuts, Page::About];
 
     /// Sizes of Encore's window, with that of the app window in each and whether its sidebar has
     /// icons alone.
@@ -459,6 +517,8 @@ mod tests {
         config: Config,
         player: PlayerState,
         fullscreen: bool,
+        toasts: Toasts,
+        progress: Option<Progress>,
         /// Clicks that reached the layout.
         through: usize,
     }
@@ -473,6 +533,8 @@ mod tests {
     #[derive(Default)]
     struct Drawn {
         choice: Option<Choice>,
+        /// What was clicked in the toasts.
+        clicked: Option<Clicked>,
         texts: Vec<Text>,
         /// Filled boxes, with the area that they are cut off at.
         boxes: Vec<(Rect, Rect)>,
@@ -499,13 +561,13 @@ mod tests {
     }
 
     impl Bench {
-        /// The window open on a page, with a song playing.
-        fn new(screen: impl Into<Vec2>) -> Self {
+        /// The window open on `page`, with a song playing.
+        fn new(screen: impl Into<Vec2>, page: Page) -> Self {
             let ctx = Context::default();
             crate::ui::install_fonts(&ctx);
             let player = PlayerState::snapshot(song(), Duration::from_secs(5), PlayState::Playing);
             let mut window = AppWindow::default();
-            window.open();
+            window.open(page);
             let mut bench = Self {
                 ctx,
                 screen: screen.into(),
@@ -514,6 +576,8 @@ mod tests {
                 config: config("localhost"),
                 player,
                 fullscreen: true,
+                toasts: Toasts::default(),
+                progress: None,
                 through: 0,
             };
             // The first frame only measures the window.
@@ -552,6 +616,9 @@ mod tests {
                 let ctx = ui.ctx().clone();
                 let choice = self.window.show(&ctx, &t, &Material::default(), &env);
                 drawn.choice = drawn.choice.or(choice);
+                let window = self.window.rect(&ctx, &t);
+                let clicked = self.toasts.show(&ctx, &t, window, self.progress.as_ref());
+                drawn.clicked = drawn.clicked.take().or(clicked);
             });
             output.textures_delta.clear();
             drawn.repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
@@ -561,8 +628,13 @@ mod tests {
             drawn
         }
 
-        /// Clicks at `pos` and returns what that chose.
+        /// Clicks at `pos` and returns what that chose in the window.
         fn click(&mut self, pos: Pos2) -> Option<Choice> {
+            self.click_any(pos).0
+        }
+
+        /// Clicks at `pos` and returns what that chose in the window and in the toasts.
+        fn click_any(&mut self, pos: Pos2) -> (Option<Choice>, Option<Clicked>) {
             let button = |pressed| Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,
@@ -571,7 +643,12 @@ mod tests {
             };
             self.frame(vec![Event::PointerMoved(pos)]);
             let frames = [vec![button(true)], vec![button(false)], vec![]];
-            frames.into_iter().find_map(|e| self.frame(e).choice)
+            let mut hit = (None, None);
+            for events in frames {
+                let drawn = self.frame(events);
+                hit = (hit.0.or(drawn.choice), hit.1.or(drawn.clicked));
+            }
+            hit
         }
 
         /// The middle of the entry at `index` of the sidebar, counted from its bottom when
@@ -593,7 +670,7 @@ mod tests {
     #[test]
     fn every_entry_of_the_sidebar_does_what_it_says() {
         for (screen, _, icons) in SCREENS {
-            let mut b = Bench::new(screen);
+            let mut b = Bench::new(screen, Page::About);
             let drawn = b.frame(vec![]);
             let entries = Page::ALL.into_iter().enumerate();
             let entries =
@@ -618,7 +695,7 @@ mod tests {
     #[test]
     fn pages_that_need_a_song_do_nothing_without_one() {
         for screen in [[640.0, 480.0], [1920.0, 1080.0]] {
-            let mut b = Bench::new(screen);
+            let mut b = Bench::new(screen, Page::About);
             b.player = PlayerState::default();
             for (i, page) in Page::ALL.into_iter().enumerate() {
                 let open = !matches!(page, Page::Lyrics | Page::Export);
@@ -641,7 +718,7 @@ mod tests {
 
     #[test]
     fn the_fullscreen_entry_says_what_it_does() {
-        let mut b = Bench::new([1920.0, 1080.0]);
+        let mut b = Bench::new([1920.0, 1080.0], Page::About);
         for (fullscreen, shown, not) in [
             (true, "Leave fullscreen", "Fullscreen"),
             (false, "Fullscreen", "Leave fullscreen"),
@@ -660,7 +737,7 @@ mod tests {
     #[test]
     fn a_click_outside_closes_the_window_and_one_inside_does_not() {
         for (screen, ..) in SCREENS {
-            let mut b = Bench::new(screen);
+            let mut b = Bench::new(screen, Page::About);
             let parts = b.parts();
             let window = parts.sidebar.union(parts.page);
             for outside in [
@@ -693,13 +770,29 @@ mod tests {
     }
 
     #[test]
+    fn a_window_at_rest_asks_for_no_frames() {
+        for (screen, ..) in SCREENS {
+            for page in PAGES {
+                let mut b = Bench::new(screen, page);
+                for _ in 0..10 {
+                    b.frame(vec![]);
+                }
+                let rest = b.frame(vec![]);
+                assert!(rest.find(page.title()).is_some());
+                assert!(
+                    rest.repaint > Duration::from_secs(60),
+                    "{screen:?} {page:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_closed_window_takes_no_clicks_and_no_frames() {
-        let mut b = Bench::new([1920.0, 1080.0]);
+        let mut b = Bench::new([1920.0, 1080.0], Page::About);
         for _ in 0..10 {
             b.frame(vec![]);
         }
-        // Open and at rest it asks for no frames either.
-        assert!(b.frame(vec![]).repaint > Duration::from_secs(60));
         b.window.close();
         // It fades out over a few frames.
         let fading = b.frame(vec![]);
@@ -765,7 +858,122 @@ mod tests {
     #[test]
     fn about_fits_its_area_at_every_size() {
         for (screen, ..) in SCREENS {
-            assert_page_fits(&mut Bench::new(screen), "Online lyrics");
+            assert_page_fits(&mut Bench::new(screen, Page::About), "Online lyrics");
+        }
+    }
+
+    #[test]
+    fn shortcuts_fit_their_area_at_every_size() {
+        for (screen, ..) in SCREENS {
+            assert_page_fits(&mut Bench::new(screen, Page::Shortcuts), "Quit");
+        }
+    }
+
+    #[test]
+    fn shortcuts_line_up_in_one_column_or_two() {
+        let columns = [1, 2, 2, 2, 2, 2];
+        for ((screen, ..), columns) in SCREENS.into_iter().zip(columns) {
+            let mut b = Bench::new(screen, Page::Shortcuts);
+            let drawn = b.frame(vec![]);
+            let t = theme(b.screen);
+            // What is cut off at the edges of the page; the rest of it scrolls.
+            let page = b.parts().page;
+            let texts = drawn.texts.iter();
+            let on_page: Vec<&Text> = texts.filter(|t| page.contains_rect(t.clip)).collect();
+            let mut lefts = [None; 2];
+            let mut end = 0.0_f32;
+            for shortcut in shortcuts::SHORTCUTS {
+                let text = on_page.iter().find(|t| t.text == shortcut.description);
+                let text = text.unwrap_or_else(|| panic!("no {}", shortcut.description));
+                let first = matches!(shortcut.group, Group::Playback | Group::Display);
+                let column = usize::from(columns == 2 && !first);
+                let left = text.rect.left();
+                assert_eq!(*lefts[column].get_or_insert(left), left, "{}", text.text);
+                if column == 0 {
+                    end = end.max(text.rect.right());
+                }
+
+                // Its keys end before it.
+                let from = [page.left(), page.center().x][column];
+                let keys = on_page.iter().filter(|key| {
+                    let level = (key.rect.center().y - text.rect.center().y).abs() < t.px(4.0);
+                    level && (from..left).contains(&key.rect.left())
+                });
+                let ends: Vec<f32> = keys.map(|key| key.rect.right()).collect();
+                assert!(!ends.is_empty(), "{screen:?} {}", text.text);
+                let room = left - t.px(GAP_M);
+                assert!(ends.iter().all(|end| *end <= room), "{}", text.text);
+            }
+            // The keys of the second column start well after the first.
+            let first_keys = page.left() + t.px(GAP_XL + GAP_L);
+            let step = lefts[1].zip(lefts[0]).map(|(second, first)| second - first);
+            let apart = step.map(|step| first_keys + step - end >= t.px(2.0 * GAP_L));
+            assert_eq!(apart, (columns == 2).then_some(true), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn each_page_keeps_its_place() {
+        let mut b = Bench::new([640.0, 480.0], Page::Shortcuts);
+        assert_page_fits(&mut b, "Quit");
+        let page = b.parts().page;
+        let shows = |b: &mut Bench, text| {
+            b.frame(vec![]);
+            let drawn = b.frame(vec![]);
+            let shown = drawn.find(text).expect("text");
+            page.contains_rect(shown.rect)
+        };
+        b.window.open(Page::About);
+        assert!(shows(&mut b, "Frame rate"));
+        b.window.open(Page::Shortcuts);
+        assert!(shows(&mut b, "Quit"));
+    }
+
+    #[test]
+    fn toasts_take_clicks_above_the_open_window() {
+        let long = Duration::from_secs(600);
+        for (screen, ..) in SCREENS {
+            for page in PAGES {
+                let mut b = Bench::new(screen, page);
+                let folder = std::path::PathBuf::from("/srv/media/clips");
+                b.toasts.push(Toast::new("Plain", long));
+                b.toasts
+                    .push(Toast::new("Saved", long).opens(folder.clone()));
+                b.progress = Some(Progress {
+                    title: "Exporting".into(),
+                    fraction: 0.4,
+                    queued: 0,
+                });
+                for _ in 0..10 {
+                    b.frame(vec![]);
+                }
+                let drawn = b.frame(vec![]);
+                let at = |text| drawn.find(text).expect("toast").rect;
+                let t = theme(b.screen);
+                let middle = b.screen.x / 2.0;
+
+                // On its text, and beside that.
+                let text = at("Saved");
+                for saved in [text.center(), Pos2::new(middle, text.center().y)] {
+                    let open = Some(Clicked::Open(folder.clone()));
+                    assert_eq!(b.click_any(saved), (None, open), "{screen:?}");
+                }
+                // The cancel button is at the end of the title's line.
+                let line = at("Exporting");
+                let right = middle + t.px(320.0) / 2.0 - t.px(GAP_L);
+                let cancel = Pos2::new(right - line.height() / 2.0, line.center().y);
+                let cancelled = Some(Clicked::Cancel);
+                assert_eq!(b.click_any(cancel), (None, cancelled), "{screen:?}");
+                // The rest neither does anything nor closes the window.
+                let plain = Pos2::new(middle + t.px(100.0), at("Plain").center().y);
+                for nothing in [plain, line.left_center(), at("Plain").center()] {
+                    assert_eq!(b.click_any(nothing), (None, None), "{screen:?} {nothing}");
+                }
+                assert_eq!(b.through, 0);
+                // Beside the toasts a click still closes the window.
+                let beside = Pos2::new(5.0, 5.0);
+                assert_eq!(b.click_any(beside), (Some(Choice::Close), None));
+            }
         }
     }
 
@@ -780,7 +988,7 @@ mod tests {
         ] {
             // As the settings are read, and with the password left in the host.
             for left_in in [false, true] {
-                let mut b = Bench::new([1920.0, 1080.0]);
+                let mut b = Bench::new([1920.0, 1080.0], Page::About);
                 b.config = config(host);
                 if left_in && !host.ends_with('@') {
                     b.config.mpd_host = host.to_owned();

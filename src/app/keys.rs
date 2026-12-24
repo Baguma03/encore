@@ -33,13 +33,12 @@ pub enum Action {
     CloseExport,
     MarkIn,
     MarkOut,
-    Shortcuts,
-    CloseShortcuts,
     OpenLyricsPanel,
     CloseLyricsPanel,
     /// Opens the app window on its last page, or closes it.
     ToggleWindow,
-    OpenAbout,
+    /// Opens the app window on this page, or switches to it.
+    OpenPage(Page),
     CloseWindow,
 }
 
@@ -66,7 +65,6 @@ impl Press {
 pub struct Open {
     pub export: bool,
     pub lyrics: bool,
-    pub shortcuts: bool,
     /// The page that the app window shows, while it is open.
     pub page: Option<Page>,
     /// The lyrics manager's sync view is open; it takes its own keys, Escape included.
@@ -89,7 +87,6 @@ pub struct Open {
 ///   keys meant for the panel never reach playback. The lyrics manager takes ←, → and P (and Alt
 ///   with them) for its own seeking and play/pause, and in its sync view Escape is left to the
 ///   view, which goes back to the editor.
-/// - While the shortcuts overlay is open Escape closes it instead of quitting, and Tab does nothing.
 /// - While the app window is open Escape closes it, and so does the key of the page it shows. The
 ///   number keys switch to its pages. Every other key acts as it does without the window.
 /// - The keys of a page that is [blocked](Page::blocked) do nothing.
@@ -132,8 +129,7 @@ pub fn key_action(press: Press, open: Open) -> Option<Action> {
             .then_some(page_action(page));
     }
     Some(match key {
-        Key::Tab if !open.shortcuts => Action::ToggleWindow,
-        Key::Escape if open.shortcuts => Action::CloseShortcuts,
+        Key::Tab => Action::ToggleWindow,
         Key::Escape if open.page.is_some() => Action::CloseWindow,
         Key::F => Action::Fullscreen,
         Key::C => Action::Cursor,
@@ -166,8 +162,7 @@ fn page_action(page: Page) -> Action {
     match page {
         Page::Lyrics => Action::OpenLyricsPanel,
         Page::Export => Action::OpenExport,
-        Page::Shortcuts => Action::Shortcuts,
-        Page::About => Action::OpenAbout,
+        Page::Shortcuts | Page::About => Action::OpenPage(page),
     }
 }
 
@@ -185,10 +180,8 @@ pub fn chosen(choice: Choice) -> Action {
 pub fn steer(window: &mut AppWindow, action: Action) {
     match action {
         Action::ToggleWindow => window.toggle(),
-        Action::OpenAbout => window.open(),
-        Action::CloseWindow | Action::OpenLyricsPanel | Action::OpenExport | Action::Shortcuts => {
-            window.close()
-        }
+        Action::OpenPage(page) => window.open(page),
+        Action::CloseWindow | Action::OpenLyricsPanel | Action::OpenExport => window.close(),
         _ => {}
     }
 }
@@ -312,13 +305,12 @@ fn presses(events: &[Event]) -> Vec<Press> {
 mod tests {
     use super::*;
     use crate::ui::lyrics_panel;
-    use crate::ui::shortcuts::{Input, SHORTCUTS as LISTED};
+    use crate::ui::pages::shortcuts::{Input, SHORTCUTS as LISTED};
 
     /// Nothing is open, and a song is playing.
     const NONE: Open = Open {
         export: false,
         lyrics: false,
-        shortcuts: false,
         page: None,
         syncing: false,
         typing: false,
@@ -328,12 +320,12 @@ mod tests {
         page: Some(Page::About),
         ..NONE
     };
-    const EXPORT: Open = Open {
-        export: true,
+    const SHORTCUTS: Open = Open {
+        page: Some(Page::Shortcuts),
         ..NONE
     };
-    const SHORTCUTS: Open = Open {
-        shortcuts: true,
+    const EXPORT: Open = Open {
+        export: true,
         ..NONE
     };
     const LYRICS: Open = Open {
@@ -463,7 +455,7 @@ mod tests {
         let shift_u = Press::shift(Key::U);
         assert_eq!(act(Key::U, NONE), Some(Action::DisplayFont));
         assert_eq!(key_action(shift_u, NONE), Some(Action::DisplayFontBack));
-        // It works over the shortcuts overlay, like the other display keys.
+        // It works on the Shortcuts page, like the other display keys.
         assert_eq!(act(Key::U, SHORTCUTS), Some(Action::DisplayFont));
         assert_eq!(
             key_action(shift_u, SHORTCUTS),
@@ -586,20 +578,51 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_overlay_keys() {
-        assert_eq!(act(Key::Questionmark, NONE), Some(Action::Shortcuts));
-        assert_eq!(act(Key::Questionmark, SHORTCUTS), Some(Action::Shortcuts));
-        assert_eq!(act(Key::Questionmark, EXPORT), None);
-        assert_eq!(act(Key::Escape, SHORTCUTS), Some(Action::CloseShortcuts));
-        assert_eq!(act(Key::Q, SHORTCUTS), Some(Action::Quit));
-        let both = Open {
-            export: true,
-            ..SHORTCUTS
+    fn question_mark_opens_the_shortcuts_page_and_closes_the_window_on_it() {
+        let mut window = AppWindow::default();
+        let mut press = |key| {
+            let open = Open {
+                page: window.page(),
+                ..NONE
+            };
+            steer(&mut window, act(key, open).expect("an action"));
+            window.page()
         };
-        assert_eq!(act(Key::Escape, both), Some(Action::CloseExport));
-        assert_eq!(act(Key::L, SHORTCUTS), Some(Action::Layout));
-        assert_eq!(act(Key::H, SHORTCUTS), Some(Action::LayoutBack));
-        assert_eq!(act(Key::H, EXPORT), None);
+        assert_eq!(press(Key::Questionmark), Some(Page::Shortcuts));
+        assert_eq!(press(Key::Questionmark), None);
+        // From another page it switches, and back again.
+        assert_eq!(press(Key::D), Some(Page::About));
+        assert_eq!(press(Key::Questionmark), Some(Page::Shortcuts));
+        assert_eq!(press(Key::D), Some(Page::About));
+        assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
+        assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
+        assert_eq!(press(Key::Escape), None);
+        // The panels keep it to themselves.
+        assert_eq!(act(Key::Questionmark, EXPORT), None);
+        assert_eq!(act(Key::Questionmark, LYRICS), None);
+    }
+
+    #[test]
+    fn tab_reopens_the_page_last_used() {
+        let mut window = AppWindow::default();
+        let mut press = |key| {
+            let open = Open {
+                page: window.page(),
+                ..NONE
+            };
+            steer(&mut window, act(key, open).expect("an action"));
+            window.page()
+        };
+        assert_eq!(press(Key::Tab), Some(Page::About));
+        assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
+        assert_eq!(press(Key::Tab), None);
+        assert_eq!(press(Key::Tab), Some(Page::Shortcuts));
+        // However the window closed.
+        assert_eq!(press(Key::Escape), None);
+        assert_eq!(press(Key::Tab), Some(Page::Shortcuts));
+        assert_eq!(press(Key::D), Some(Page::About));
+        assert_eq!(press(Key::D), None);
+        assert_eq!(press(Key::Tab), Some(Page::About));
     }
 
     #[test]
@@ -612,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_overlay_lists_every_key() {
+    fn the_shortcuts_page_lists_every_key() {
         let inputs: Vec<Input> = LISTED.iter().flat_map(|sc| sc.inputs).copied().collect();
         let states = [NONE, SHORTCUTS, EXPORT, LYRICS, ABOUT];
         for &key in Key::ALL {
@@ -699,27 +722,40 @@ mod tests {
             (Press::key(Key::Escape), Action::Quit),
             (Press::shift(Key::Y), Action::OpenLyricsPanel),
             (Press::key(Key::E), Action::OpenExport),
-            (Press::key(Key::Questionmark), Action::Shortcuts),
-            (Press::key(Key::D), Action::OpenAbout),
+            (
+                Press::key(Key::Questionmark),
+                Action::OpenPage(Page::Shortcuts),
+            ),
+            (Press::key(Key::D), Action::OpenPage(Page::About)),
         ];
         assert_keys(NONE, &own);
     }
 
     #[test]
-    fn keys_with_the_window_on_about() {
-        let own = [
-            (Press::key(Key::Escape), Action::CloseWindow),
-            (Press::shift(Key::Y), Action::OpenLyricsPanel),
-            (Press::key(Key::E), Action::OpenExport),
-            (Press::key(Key::Questionmark), Action::Shortcuts),
-            (Press::key(Key::D), Action::CloseWindow),
-            (Press::key(Key::Num3), Action::OpenLyricsPanel),
-            (Press::key(Key::Num4), Action::OpenExport),
-            (Press::key(Key::Num5), Action::Shortcuts),
-            (Press::key(Key::Num6), Action::OpenAbout),
-        ];
-        // This also covers `p` and the numbers without a page.
-        assert_keys(ABOUT, &own);
+    fn keys_with_the_window_on_shortcuts_or_about() {
+        for (open, page) in [(SHORTCUTS, Page::Shortcuts), (ABOUT, Page::About)] {
+            let key = |key, of| {
+                let action = if of == page {
+                    Action::CloseWindow
+                } else {
+                    Action::OpenPage(of)
+                };
+                (Press::key(key), action)
+            };
+            let own = [
+                (Press::key(Key::Escape), Action::CloseWindow),
+                (Press::shift(Key::Y), Action::OpenLyricsPanel),
+                (Press::key(Key::E), Action::OpenExport),
+                key(Key::Questionmark, Page::Shortcuts),
+                key(Key::D, Page::About),
+                (Press::key(Key::Num3), Action::OpenLyricsPanel),
+                (Press::key(Key::Num4), Action::OpenExport),
+                (Press::key(Key::Num5), Action::OpenPage(Page::Shortcuts)),
+                (Press::key(Key::Num6), Action::OpenPage(Page::About)),
+            ];
+            // This also covers `p` and the numbers without a page.
+            assert_keys(open, &own);
+        }
     }
 
     #[test]
@@ -744,7 +780,7 @@ mod tests {
             syncing: true,
             ..LYRICS
         };
-        for open in [SHORTCUTS, EXPORT, LYRICS, syncing] {
+        for open in [EXPORT, LYRICS, syncing] {
             for key in DIGITS.into_iter().chain([Key::Tab]) {
                 assert_eq!(act(key, open), None, "{key:?} {open:?}");
             }
@@ -762,7 +798,7 @@ mod tests {
             for key in [Key::E, Key::Num3, Key::Num4] {
                 assert_eq!(act(key, open), None, "{key:?}");
             }
-            assert_eq!(act(Key::Questionmark, open), Some(Action::Shortcuts));
+            assert!(act(Key::Questionmark, open).is_some());
             assert!(act(Key::D, open).is_some());
         }
     }
@@ -784,36 +820,37 @@ mod tests {
     #[test]
     fn a_dialog_takes_the_place_of_the_window() {
         let opens = [
-            Action::OpenLyricsPanel,
-            Action::OpenExport,
-            Action::Shortcuts,
+            (Page::Lyrics, Action::OpenLyricsPanel),
+            (Page::Export, Action::OpenExport),
         ];
-        for (action, page) in opens
-            .into_iter()
-            .zip([Page::Lyrics, Page::Export, Page::Shortcuts])
-        {
+        for (page, action) in opens {
             assert_eq!(chosen(Choice::Page(page)), action);
-            let mut window = AppWindow::default();
-            window.open();
-            steer(&mut window, action);
-            assert_eq!(window.page(), None, "{action:?}");
-            // Tab does not go back to what was a dialog.
-            steer(&mut window, Action::ToggleWindow);
-            assert_eq!(window.page(), Some(Page::About), "{action:?}");
+            for before in [Page::Shortcuts, Page::About] {
+                let mut window = AppWindow::default();
+                window.open(before);
+                steer(&mut window, action);
+                assert_eq!(window.page(), None, "{action:?}");
+                // Tab goes back to the page before, not to the dialog.
+                steer(&mut window, Action::ToggleWindow);
+                assert_eq!(window.page(), Some(before), "{action:?}");
+            }
         }
     }
 
     #[test]
-    fn choices_open_about_and_steer_encores_window() {
+    fn choices_open_pages_and_steer_encores_window() {
         let mut window = AppWindow::default();
-        for _ in 0..2 {
-            // Choosing the page that is showing leaves it open.
-            steer(&mut window, chosen(Choice::Page(Page::About)));
-            assert_eq!(window.page(), Some(Page::About));
-        }
-        for action in [Action::Fullscreen, Action::Layout, Action::TogglePause] {
-            steer(&mut window, action);
-            assert_eq!(window.page(), Some(Page::About), "{action:?}");
+        for page in [Page::Shortcuts, Page::About] {
+            for _ in 0..2 {
+                // Choosing the page that is showing leaves it open.
+                steer(&mut window, chosen(Choice::Page(page)));
+                assert_eq!(window.page(), Some(page));
+            }
+            for action in [Action::Fullscreen, Action::Layout, Action::TogglePause] {
+                steer(&mut window, action);
+                assert_eq!(window.page(), Some(page), "{action:?}");
+            }
+            assert_eq!(viewport_command(chosen(Choice::Page(page)), true), None);
         }
         steer(&mut window, chosen(Choice::Close));
         assert_eq!(window.page(), None);
@@ -824,7 +861,6 @@ mod tests {
             assert_eq!(asked(Choice::Fullscreen), Some(toggled));
             assert_eq!(asked(Choice::Quit), Some(ViewportCommand::Close));
             assert_eq!(asked(Choice::Close), None);
-            assert_eq!(asked(Choice::Page(Page::About)), None);
         }
     }
 
