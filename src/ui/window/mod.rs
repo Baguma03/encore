@@ -39,6 +39,9 @@ const HEADER_MIDDLE: f32 = GAP_M + NAV_HEIGHT / 2.0;
 const PAGE_TOP: f32 = GAP_M + NAV_HEIGHT + GAP_S - HEADER;
 /// Width of a page, its padding included, from which on it has two columns.
 const TWO_COLUMNS: f32 = 860.0;
+/// The same for the Display page. Its cards are narrow, and side by side all of them show in a
+/// window docked above or below the lyrics.
+const DISPLAY_COLUMNS: f32 = 780.0;
 
 /// Width of a docked window beside the lyrics, and the least that it leaves of Encore's.
 const DOCKED_WIDTH: f32 = 640.0;
@@ -356,7 +359,12 @@ fn contents(
     let width = rest.width();
     let mut body = part(ui, "page", parts.page.with_max_x(parts.page.left() + width));
     body.shrink_clip_rect(parts.page);
-    let columns = if width < t.px(TWO_COLUMNS) { 1 } else { 2 };
+    let two = if page == Page::Display {
+        DISPLAY_COLUMNS
+    } else {
+        TWO_COLUMNS
+    };
+    let columns = if width < t.px(two) { 1 } else { 2 };
     let height = rest.height() - t.px(PAGE_TOP) - t.px(GAP_XL);
     let mut chosen = None;
     // Each page keeps its place.
@@ -496,7 +504,7 @@ mod snapshot {
         for i in 0..count {
             toasts.push(match i % 3 {
                 0 => Toast::new("Display font: Figtree", ttl),
-                1 => Toast::new("In 0:41", ttl).detail("Press E to export"),
+                1 => Toast::new("In 0:41", ttl).detail("Press e to export"),
                 _ => Toast::new(saved, ttl).detail("Click to open the folder"),
             });
         }
@@ -907,6 +915,7 @@ mod tests {
         toasts: Toasts,
         progress: Option<Progress>,
         next_cover: Option<Thumb>,
+        art_file: Option<String>,
         /// Clicks that reached the layout.
         through: usize,
     }
@@ -926,6 +935,8 @@ mod tests {
         texts: Vec<Text>,
         /// Filled boxes, with the area that they are cut off at.
         boxes: Vec<(Rect, Rect)>,
+        /// Those of them that can be seen and are no shadows.
+        solid: Vec<(Rect, Rect)>,
         /// Pictures that boxes are filled with.
         pictures: Vec<TextureId>,
         repaint: Duration,
@@ -958,6 +969,9 @@ mod tests {
                 }),
                 Shape::Rect(r) => {
                     self.boxes.push((r.rect, clip));
+                    if r.blur_width == 0.0 && r.fill != egui::Color32::TRANSPARENT {
+                        self.solid.push((r.rect, clip));
+                    }
                     let picture = r.brush.as_ref().map(|brush| brush.fill_texture_id);
                     self.pictures.extend(picture);
                 }
@@ -986,6 +1000,7 @@ mod tests {
                 toasts: Toasts::default(),
                 progress: None,
                 next_cover: None,
+                art_file: Some("Marlow Fern/Cover.flac".into()),
                 through: 0,
             };
             // The first frame only measures the window.
@@ -1022,7 +1037,7 @@ mod tests {
                     layout: self.settings.layout,
                     font: "Figtree",
                     fullscreen: self.fullscreen,
-                    art_file: Some("Marlow Fern/Cover.flac"),
+                    art_file: self.art_file.as_deref(),
                     art: ArtView::default(),
                     next_cover: self.next_cover.as_ref(),
                 };
@@ -1317,19 +1332,214 @@ mod tests {
         }
     }
 
+    /// More than any page shows of it.
+    fn endless() -> String {
+        "Unaligned harbours and tides ".repeat(9).trim().to_owned()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Queue {
+        Next,
+        End,
+        /// The player does not tell what comes next.
+        Untold,
+    }
+
+    /// Has `b` play a song called `title` with what comes next.
+    fn play(b: &mut Bench, title: &str, queue: Queue) {
+        let current = b.player.current.as_mut().expect("song");
+        current.title = title.to_owned();
+        current.artist = title.to_owned();
+        current.origin = match queue {
+            Queue::Untold => Origin::Mpris { art_url: None },
+            _ => Origin::Mpd,
+        };
+        b.player.next = (queue == Queue::Next).then(song);
+    }
+
+    /// The Now playing page as it is drawn.
+    struct Shown {
+        /// The song is below its cover, not beside it.
+        poster: bool,
+        cover: Rect,
+        /// From the end of what it shows to the end of the page.
+        empty: f32,
+    }
+
+    fn now_playing(b: &mut Bench) -> Shown {
+        b.frame(vec![]);
+        let drawn = b.frame(vec![]);
+        let page = b.parts().page;
+        let title = &b.player.current.as_ref().expect("song").title;
+        let on_page = |text: &&Text| page.contains_rect(text.clip) && text.text == *title;
+        let title = drawn.texts.iter().find(on_page).expect("title").rect;
+        let boxes = drawn.solid.iter().filter(|(_, clip)| *clip == page);
+        let boxes: Vec<Rect> = boxes.map(|(rect, _)| *rect).collect();
+        let square = |r: &&Rect| (r.width() - r.height()).abs() < 1.5 && r.width() > 100.0;
+        let cover = boxes.iter().filter(square);
+        let cover = cover.min_by(|a, b| a.top().total_cmp(&b.top()));
+        let cover = *cover.expect("cover");
+        let end = boxes.iter().map(|r| r.bottom()).fold(0.0, f32::max);
+        Shown {
+            poster: title.top() > cover.bottom(),
+            cover,
+            empty: page.bottom() - end,
+        }
+    }
+
     #[test]
     fn now_playing_fits_its_area_at_every_size() {
-        for (screen, ..) in SCREENS {
-            for title in [
-                "Lanterns Over Water",
-                "Unaligned harbours and tides ".repeat(9).trim(),
+        let screens = SCREENS.map(|(screen, ..)| screen);
+        let others = [
+            [860.0, 998.0],
+            [979.0, 998.0],
+            [981.0, 998.0],
+            [700.0, 1100.0],
+            [640.0, 1200.0],
+        ];
+        let mut posters = vec![];
+        for screen in screens.into_iter().chain(others) {
+            for title in ["Lanterns Over Water", &endless()] {
+                for queue in [Queue::Next, Queue::End, Queue::Untold] {
+                    let mut b = Bench::new(screen, Page::NowPlaying);
+                    play(&mut b, title, queue);
+                    let shown = now_playing(&mut b);
+                    let t = theme(b.screen);
+                    if shown.poster {
+                        posters.push((screen, title.len() < 20, queue));
+                        assert!(shown.empty.abs() <= t.px(GAP_XL) + 1.0, "{screen:?}");
+                        let page = b.parts().page;
+                        assert!((shown.cover.center().x - page.center().x).abs() < 1.0);
+                        // Its shadow is whole.
+                        assert!(shown.cover.left() - page.left() >= t.px(GAP_XL) - 1.0);
+                    }
+                    assert_page_fits(&mut b, "Repeat");
+                }
+            }
+        }
+        let is = |screen, short, queue| posters.contains(&(screen, short, queue));
+        for queue in [Queue::Next, Queue::End, Queue::Untold] {
+            for screen in [[909.0, 998.0], [860.0, 998.0], [979.0, 998.0]] {
+                assert!(is(screen, true, queue) && is(screen, false, queue));
+            }
+            assert!(is([981.0, 998.0], true, queue));
+            for screen in [[640.0, 480.0], [1280.0, 720.0], [1920.0, 1080.0]] {
+                assert!(!is(screen, true, queue) && !is(screen, false, queue));
+            }
+        }
+    }
+
+    #[test]
+    fn now_playing_is_a_poster_from_its_limits_on() {
+        // Where the cover beside the song would leave a hole below it.
+        let mut b = Bench::new([909.0, 700.0], Page::NowPlaying);
+        play(&mut b, "Lanterns Over Water", Queue::Next);
+        let mut last: Option<Shown> = None;
+        let mut changes = 0;
+        for height in (700..=998).step_by(2) {
+            b.screen.y = height as f32;
+            let shown = now_playing(&mut b);
+            let hole = 80.0 + GAP_XL;
+            if !shown.poster {
+                assert!(shown.empty < hole + 1.0, "{height} {}", shown.empty);
+            } else if last.as_ref().is_some_and(|last| !last.poster) {
+                changes += 1;
+                let before = last.as_ref().map_or(0.0, |last| last.empty);
+                assert!(before > hole - 4.0, "{height} {before}");
+            }
+            assert!(shown.poster || last.is_none_or(|last| !last.poster));
+            last = Some(shown);
+        }
+        assert_eq!(changes, 1);
+
+        // Where the texts leave it a large cover.
+        let mut b = Bench::new([981.0, 998.0], Page::NowPlaying);
+        play(&mut b, "Lanterns Over Water", Queue::Next);
+        let short = now_playing(&mut b);
+        assert!(short.poster && short.cover.width() >= 300.0);
+        play(&mut b, &endless(), Queue::Next);
+        assert!(!now_playing(&mut b).poster);
+        // With more height for them it has one again.
+        b.screen.x = 979.0;
+        let tall = now_playing(&mut b);
+        assert!(tall.poster && tall.cover.width() >= 300.0);
+    }
+
+    #[test]
+    fn display_shows_every_setting_at_once_in_half_a_screen() {
+        let files = ["/nonexistent/One.ttf", "/nonexistent/Two.ttf"];
+        for id in ["encore-classic", "classic", "blend", "handwritten"] {
+            let mut b = Bench::new([909.0, 998.0], Page::Display);
+            b.settings.fonts = fonts(&[&["Figtree"], &files[..]].concat());
+            b.settings.layout = layout(id);
+            b.frame(vec![]);
+            let drawn = b.frame(vec![]);
+            let page = b.parts().page;
+            let motion = if id == "handwritten" {
+                "Moving handwriting"
+            } else {
+                "Moving backdrop"
+            };
+            for label in [
+                "Layout",
+                "Handwritten",
+                motion,
+                "Artist background",
+                "Skip buttons",
+                "Album colours",
+                "Date and clock",
+                "Display font",
+                "Window theme",
+                "Follow cover",
+                "Mouse cursor",
             ] {
-                let mut b = Bench::new(screen, Page::NowPlaying);
-                b.player.next = Some(song());
-                let current = b.player.current.as_mut().expect("song");
-                current.title = title.to_owned();
-                current.artist = title.to_owned();
-                assert_page_fits(&mut b, "Repeat");
+                let text = drawn.find(label).expect(label);
+                assert!(page.contains_rect(text.rect), "{id} {label}");
+            }
+            // Down to the edges of its cards.
+            let cards = drawn.solid.iter().filter(|(_, clip)| *clip == page);
+            for (card, _) in cards {
+                assert!(card.bottom() <= page.bottom(), "{id} {card:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn display_has_two_columns_in_less_width_than_other_pages() {
+        // Of the width, 48 are beside the window and 64 are its sidebar.
+        for (width, page, two) in [
+            (892.0, Page::Display, true),
+            (891.0, Page::Display, false),
+            (979.0, Page::About, true),
+            (971.0, Page::About, false),
+        ] {
+            let mut b = Bench::new([width, 998.0], page);
+            let drawn = b.frame(vec![]);
+            let [first, second] = match page {
+                Page::Display => ["Layout", "Display font"],
+                _ => ["Window", "Now playing"],
+            };
+            let left = |text| drawn.find(text).expect(text).rect.left();
+            assert_eq!(left(second) > left(first) + 100.0, two, "{width} {page:?}");
+        }
+    }
+
+    #[test]
+    fn the_window_is_right_of_handwritten_lyrics() {
+        for align in [LyricsAlign::Left, LyricsAlign::Right] {
+            for screen in [[1280.0, 720.0], [1920.0, 1080.0]] {
+                for (id, right) in [("handwritten", true), ("classic", false)] {
+                    let mut b = Bench::new(screen, Page::About);
+                    b.settings.layout = layout(id);
+                    b.settings.lyrics_align.insert(layout(id), align);
+                    b.frame(vec![]);
+                    b.window.open(Page::Display);
+                    for _ in 0..10 {
+                        b.frame(vec![]);
+                    }
+                    let left = b.parts().sidebar.left();
+                    assert_eq!(left > screen[0] / 3.0, right, "{id} {screen:?}");
+                }
             }
         }
     }
@@ -1427,7 +1637,7 @@ mod tests {
                 let drawn = b.frame(vec![]);
                 let at = |text| drawn.find(text).expect("toast").rect;
                 let t = theme(b.screen);
-                let middle = b.screen.x / 2.0;
+                let middle = at("Saved").left() + t.px(320.0 / 2.0 - GAP_L);
 
                 // On its text, and beside that.
                 let text = at("Saved");
@@ -1476,6 +1686,27 @@ mod tests {
                     assert!(!text.text.contains("hunter2"), "{host} {:?}", text.text);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn about_begins_with_the_name_and_shows_the_art_file_when_it_is_another() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::About);
+        let own = song().file;
+        for (file, shown) in [
+            (Some("Marlow Fern/Cover.flac"), true),
+            (Some(own.as_str()), false),
+            (None, false),
+        ] {
+            b.art_file = file.map(str::to_owned);
+            let drawn = b.frame(vec![]);
+            assert_eq!(drawn.has("Art file"), shown, "{file:?}");
+            assert!(drawn.has("Song file"));
+            let [name, card] = ["Encore", "Window"].map(|text| drawn.find(text).expect(text));
+            assert!(name.rect.height() > 1.5 * card.rect.height());
+            assert!(name.rect.bottom() < card.rect.top());
+            let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+            assert!(drawn.has(version) && drawn.has("Size"));
         }
     }
 

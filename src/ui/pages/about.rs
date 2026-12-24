@@ -1,20 +1,18 @@
 //! The About page: the version, and the facts that explain what Encore shows and where it gets it
 //! from.
 
-use egui::{Ui, Vec2};
+use egui::{Label, RichText, Ui, Vec2};
 use encore::lyrics::{Lyrics, LyricsState};
 
 use super::Env;
 use crate::config::{Config, Source};
 use crate::player::PlayState;
-use crate::ui::kit::{body_font, card, fact, heading, muted, GAP_L, GAP_M, GAP_S};
+use crate::ui::kit::{card, fact, heading, lead_font, lead_line_font, GAP_L, GAP_M, GAP_S, GAP_XL};
 use crate::ui::panel_theme::PanelTheme;
 
 /// A heading and the facts below it, each a label and its value.
 struct Group {
     title: &'static str,
-    /// Quiet text beside the title.
-    note: Option<&'static str>,
     facts: Vec<(&'static str, String)>,
 }
 
@@ -56,8 +54,8 @@ fn source_fact(config: &Config) -> String {
 
 /// Everything on the page, for a window of the size `window` that is drawn `fps` times a second.
 fn groups(env: &Env<'_>, window: Vec2, fps: f32) -> [Group; 3] {
-    let app = vec![
-        ("Window", format!("{:.0} × {:.0}", window.x, window.y)),
+    let shown = vec![
+        ("Size", format!("{:.0} × {:.0}", window.x, window.y)),
         ("Fullscreen", on_off(env.fullscreen)),
         ("Frame rate", format!("{fps:.0} fps")),
         ("Layout", env.layout.name.to_owned()),
@@ -88,7 +86,9 @@ fn groups(env: &Env<'_>, window: Vec2, fps: f32) -> [Group; 3] {
         }
         playing.push(("Song file", song.file.clone()));
     }
-    if let Some(file) = env.art_file {
+    // A cover inside the song's own file needs no path of its own.
+    let song_file = player.current.as_ref().map(|song| song.file.as_str());
+    if let Some(file) = env.art_file.filter(|file| Some(*file) != song_file) {
         playing.push(("Art file", file.to_owned()));
     }
 
@@ -103,13 +103,23 @@ fn groups(env: &Env<'_>, window: Vec2, fps: f32) -> [Group; 3] {
     }
     setup.push(("Online lyrics", on_off(config.lyrics_online)));
 
-    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
     [
-        ("Encore", Some(version), app),
-        ("Now playing", None, playing),
-        ("Setup", None, setup),
+        ("Window", shown),
+        ("Now playing", playing),
+        ("Setup", setup),
     ]
-    .map(|(title, note, facts)| Group { title, note, facts })
+    .map(|(title, facts)| Group { title, facts })
+}
+
+/// What the page is about, as large as a song and its artist on the Now playing page.
+fn name(ui: &mut Ui, t: &PanelTheme) {
+    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+    let name = RichText::new("Encore").font(lead_font(t)).color(t.heading);
+    ui.add(Label::new(name).selectable(false));
+    ui.add_space(t.px(GAP_S));
+    let version = RichText::new(version).font(lead_line_font(t));
+    ui.label(version.color(t.body));
+    ui.add_space(t.px(GAP_XL));
 }
 
 /// Draws the page in the width that `ui` has, in `columns` one or two.
@@ -123,31 +133,27 @@ pub fn show(ui: &mut Ui, t: &PanelTheme, env: &Env<'_>, columns: usize) {
             0.0
         }
     });
-    let [app, playing, setup] = groups(env, window, fps);
+    let [shown, playing, setup] = groups(env, window, fps);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    name(ui, t);
     ui.spacing_mut().item_spacing.y = t.px(GAP_M);
     let draw = |ui: &mut Ui, group: &Group, bottom| {
         card(ui, t, bottom, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = t.px(GAP_S);
-                heading(ui, t, group.title);
-                if let Some(note) = group.note {
-                    ui.label(muted(t, note, body_font(t)));
-                }
-            });
+            heading(ui, t, group.title);
             for (label, value) in &group.facts {
                 fact(ui, t, label, value);
             }
         });
     };
     if columns == 1 {
-        for group in [&app, &playing, &setup] {
+        for group in [&shown, &playing, &setup] {
             draw(ui, group, None);
         }
         return;
     }
     ui.spacing_mut().item_spacing.x = t.px(GAP_L);
     ui.columns_const(|[left, right]| {
-        draw(left, &app, None);
+        draw(left, &shown, None);
         draw(left, &setup, None);
         draw(right, &playing, Some(left.min_rect().bottom()));
     });

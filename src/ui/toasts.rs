@@ -1,5 +1,5 @@
-//! Small notification cards, stacked in the bottom-right corner, or at the top centre while the app
-//! window is open.
+//! Small notification cards, stacked in the bottom-right corner, or at the top while the app window
+//! is open.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -195,40 +195,63 @@ impl Toasts {
 }
 
 /// Where notifications of these `heights` are on `screen`, the one nearest to the edge first: up
-/// from the bottom-right corner, or down from the top centre while the app window over `window` is
-/// open. They lie above it where there is room, else over its header, and never on its playback
-/// strip. Those that find no room are left out, but never the first.
+/// from the bottom-right corner, or down from the top while the app window over `window` is open.
+/// They lie beside a window that is docked at a side, where that leaves them room. Else they lie
+/// above it, or over its header up to the button that closes it, and never on its playback strip.
+/// Those that find no room are left out, but never the first.
 fn stack(heights: &[f32], screen: Rect, window: Option<Rect>, t: &PanelTheme) -> Vec<Rect> {
     let gap = t.px(GAP_M);
     let width = t.px(WIDTH);
-    // Room between the edge and the first, and the height that all have.
-    let (margin, room) = match window {
-        None => (GAP_XL, screen.height() - 2.0 * t.px(GAP_XL)),
-        Some(window) => {
-            let above = window.top() - screen.top() >= t.px(ROOM_ABOVE);
-            let margin = if above { GAP_XL } else { GAP_S };
-            let end = window.bottom() - t.px(STRIP_HEIGHT + GAP_S);
-            (margin, end - screen.top() - t.px(margin))
-        }
+    let far = t.px(GAP_XL);
+    let whole = screen.height() - 2.0 * far;
+    let middle = |part: Rect| part.center().x - width / 2.0;
+    // Their left edge, the room between the edge and the first, and the height that all have.
+    let (left, margin, room) = match window {
+        None => (screen.right() - far - width, far, whole),
+        Some(window) => match beside(screen, window) {
+            Some(free) if free.width() >= width + 2.0 * far => (middle(free), far, whole),
+            _ => {
+                let above = window.top() - screen.top() >= t.px(ROOM_ABOVE);
+                let (left, margin) = if above {
+                    (middle(screen), far)
+                } else {
+                    let close = window.right() - t.px(GAP_L + CONTROL_HEIGHT);
+                    (close - width, t.px(GAP_S))
+                };
+                let end = window.bottom() - t.px(STRIP_HEIGHT + GAP_S);
+                (left, margin, end - screen.top() - margin)
+            }
+        },
     };
-    let margin = t.px(margin);
     let mut used = 0.0;
     let mut places = vec![];
     for &height in heights {
         if !places.is_empty() && used + height > room {
             break;
         }
-        let corner = if window.is_some() {
-            let left = screen.center().x - width / 2.0;
-            Pos2::new(left, screen.top() + margin + used)
+        let top = if window.is_some() {
+            screen.top() + margin + used
         } else {
-            let top = screen.bottom() - margin - used - height;
-            Pos2::new(screen.right() - margin - width, top)
+            screen.bottom() - margin - used - height
         };
+        let corner = Pos2::new(left, top);
         places.push(Rect::from_min_size(corner, Vec2::new(width, height)).round_ui());
         used += height + gap;
     }
     places
+}
+
+/// The larger part of `screen` beside `window`, or `None` when that is in the middle.
+fn beside(screen: Rect, window: Rect) -> Option<Rect> {
+    let left = window.left() - screen.left();
+    let right = screen.right() - window.right();
+    if (left - right).abs() <= 1.0 {
+        None
+    } else if left > right {
+        Some(screen.with_max_x(window.left()))
+    } else {
+        Some(screen.with_min_x(window.right()))
+    }
 }
 
 /// What a card is for.
@@ -385,7 +408,7 @@ pub fn open_on_desktop(target: impl AsRef<OsStr>) {
 mod tests {
     use egui::{Event, PointerButton, RawInput};
 
-    use super::super::window::{placement, Prefer};
+    use super::super::window::{placement, Dock, Prefer};
     use super::*;
 
     const SCREENS: [[f32; 2]; 6] = [
@@ -406,6 +429,12 @@ mod tests {
     fn app_window(screen: Vec2) -> Rect {
         let t = PanelTheme::new(None, false, screen);
         placement(whole(screen), t.scale, false, Prefer::default()).rect
+    }
+
+    /// The end of the header of `window`, with the button that closes it.
+    fn close_button(window: Rect, t: &PanelTheme) -> Rect {
+        let size = Vec2::new(t.px(GAP_L + CONTROL_HEIGHT), t.px(56.0));
+        egui::Align2::RIGHT_TOP.align_size_within_rect(size, window)
     }
 
     /// Toasts in an egui context without a screen.
@@ -526,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn toasts_are_at_the_top_centre_and_leave_the_foot_of_an_open_window_free() {
+    fn toasts_are_at_the_top_and_leave_the_foot_of_an_open_window_free() {
         for screen in SCREENS {
             for count in [1, 2, 3, 6, 12] {
                 let mut b = Bench::new(screen).exporting();
@@ -535,8 +564,14 @@ mod tests {
                 b.push(count - 1);
                 let cards = b.settled();
                 let foot = window.bottom() - b.t.px(STRIP_HEIGHT);
+                // In the middle above the window, or over its header, as far as its button.
+                let middle = if window.top() >= b.t.px(ROOM_ABOVE) {
+                    b.screen.x / 2.0
+                } else {
+                    window.right() - b.t.px(GAP_L + CONTROL_HEIGHT + WIDTH / 2.0)
+                };
                 for card in &cards {
-                    assert!((card.center().x - b.screen.x / 2.0).abs() < 0.6, "{card:?}");
+                    assert!((card.center().x - middle).abs() < 0.6, "{card:?}");
                     assert!(card.bottom() <= foot, "{screen:?} {count} {card:?}");
                     assert!(whole(b.screen).contains_rect(*card), "{card:?}");
                 }
@@ -548,6 +583,93 @@ mod tests {
                 let next = cards[cards.len() - 1].bottom() + b.t.px(GAP_M) + cards[0].height();
                 assert!(cards.len() == count || next + b.t.px(GAP_S) > foot - 1.0);
                 assert!(cards.len() >= count.min(2), "{screen:?} {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn toasts_are_beside_a_window_docked_at_a_side() {
+        let mut beside = 0;
+        for screen in SCREENS {
+            for right in [false, true] {
+                let mut b = Bench::new(screen).exporting();
+                let prefer = Prefer {
+                    right,
+                    bottom: false,
+                };
+                let place = placement(whole(b.screen), b.t.scale, true, prefer);
+                let window = place.rect;
+                b.window = Some(window);
+                b.push(2);
+                let cards = b.settled();
+                let free = match place.dock {
+                    Some(Dock::Left) => window.right()..=b.screen.x,
+                    Some(Dock::Right) => 0.0..=window.left(),
+                    // It takes the whole width: they are where they are with it in the middle.
+                    _ => {
+                        assert!(cards.iter().all(|card| card.intersects(window)));
+                        continue;
+                    }
+                };
+                beside += 1;
+                let middle = (free.start() + free.end()) / 2.0;
+                assert_eq!(cards.len(), 3);
+                assert_eq!(cards[0].top(), b.t.px(GAP_XL), "{screen:?}");
+                for card in &cards {
+                    assert!(
+                        (card.center().x - middle).abs() < 0.6,
+                        "{screen:?} {card:?}"
+                    );
+                    assert!(free.contains(&(card.left() - b.t.px(GAP_XL))));
+                    assert!(free.contains(&(card.right() + b.t.px(GAP_XL))));
+                }
+            }
+        }
+        // 1280x720, 1920x1080 and 3840x2160, at both sides.
+        assert_eq!(beside, 6);
+    }
+
+    #[test]
+    fn toasts_need_enough_room_beside_the_window() {
+        let t = PanelTheme::default();
+        let screen = whole(Vec2::new(1280.0, 720.0));
+        let left = |window: Rect| stack(&[60.0], screen, Some(window), &t)[0].left();
+        let width = WIDTH + 2.0 * GAP_XL;
+        let edge = |free: f32| screen.shrink(GAP_XL).with_max_x(screen.right() - free);
+        assert_eq!(left(edge(width)), screen.right() - width + GAP_XL);
+        let over = edge(width - 1.0);
+        assert_eq!(
+            left(over),
+            over.right() - GAP_L - CONTROL_HEIGHT - WIDTH,
+            "over the header"
+        );
+        // One in the middle leaves the same at both sides, however much that is.
+        for shrink in [40.0, 400.0] {
+            let window = screen.shrink2(Vec2::new(shrink, 100.0));
+            for off in [-0.5, 0.0, 0.5] {
+                let window = window.translate(Vec2::new(off, 0.0));
+                assert_eq!(left(window), screen.center().x - WIDTH / 2.0);
+            }
+        }
+    }
+
+    #[test]
+    fn toasts_never_lie_on_the_close_button_or_the_strip() {
+        for screen in SCREENS.into_iter().chain([[860.0, 998.0], [981.0, 998.0]]) {
+            for i in 0..8 {
+                let (docked, right, bottom) = (i & 1 > 0, i & 2 > 0, i & 4 > 0);
+                let t = PanelTheme::new(None, false, screen.into());
+                let screen = whole(screen.into());
+                let window = placement(screen, t.scale, docked, Prefer { right, bottom }).rect;
+                let strip = window.with_min_y(window.bottom() - t.px(STRIP_HEIGHT));
+                let heights = [t.px(60.0); 30];
+                for card in stack(&heights, screen, Some(window), &t) {
+                    for part in [close_button(window, &t), strip] {
+                        let shared = card.intersect(part);
+                        assert!(!shared.is_positive(), "{screen} {i} {card:?} {part:?}");
+                    }
+                    assert!(screen.contains_rect(card), "{screen} {i} {card:?}");
+                }
             }
         }
     }

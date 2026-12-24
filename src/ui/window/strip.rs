@@ -11,8 +11,8 @@ use egui::{Align2, Color32, FontId, Galley, Pos2, Rect, Sense, Ui, Vec2};
 use crate::art::ArtTextures;
 use crate::player::{Command, PlayState, PlayerState};
 use crate::ui::kit::{
-    control_font, icon_button, mono_font, paint_cover, play_button, seek_bar, small_font,
-    text_button, Icon, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL, ICON,
+    control_font, icon_button, paint_cover, play_button, seek_bar, small_font, text_button, Icon,
+    TimeText, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL, ICON,
 };
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::{clamp_seek, fmt_time, seek_target, SEEK_STEP, SYNC_STEP};
@@ -26,8 +26,12 @@ const STEPS_FROM: f32 = 515.0;
 /// Side of the cover, and of the play button.
 const COVER: f32 = 40.0;
 const PLAY: f32 = 40.0;
-/// Widths of the title and artist and of a button that seeks by a step.
+/// The least and the most width of the title and artist, and the share that they take of what a
+/// strip has beyond [`TITLE_FROM`]. The seek bar has the rest.
 const TITLE: f32 = 140.0;
+const WIDE_TITLE: f32 = 280.0;
+const TITLE_SHARE: f32 = 0.4;
+/// Width of a button that seeks by a step.
 const STEP: f32 = 40.0;
 /// Height of such a button.
 const STEP_HEIGHT: f32 = 26.0;
@@ -80,7 +84,11 @@ impl Places {
         };
         let (cover, play, side) = (t.px(COVER), t.px(PLAY), t.px(CONTROL_HEIGHT));
         let cover = from(COVER_FROM).then(|| take(cover, cover, GAP_M));
-        let title = from(TITLE_FROM).then(|| take(t.px(TITLE), t.px(COVER), GAP_L));
+        let title = from(TITLE_FROM).then(|| {
+            let more = TITLE_SHARE * (rect.width() - t.px(TITLE_FROM));
+            let width = (t.px(TITLE) + more).min(t.px(WIDE_TITLE)).floor();
+            take(width, t.px(COVER), GAP_L)
+        });
         let previous = take(side, side, GAP_S);
         let play = take(play, play, GAP_S);
         let next = take(side, side, GAP_M);
@@ -122,15 +130,12 @@ pub fn show(
     let length = duration.filter(|d| !d.is_zero());
     let total = length.map_or_else(|| NO_TIME.to_owned(), fmt_time);
 
-    let time = |ui: &Ui, text: String, color| {
-        let font = mono_font(t);
-        ui.painter().layout_no_wrap(text, font, color)
-    };
-    let total = time(ui, total, t.muted);
+    let time = |ui: &Ui, text: &str, color| TimeText::new(ui.painter(), t, text, color);
+    let total = time(ui, &total, t.muted);
     let now = fmt_time(playing.position);
-    let widest = [TIME, &now].map(|text| time(ui, text.to_owned(), t.muted).size().x);
-    let elapsed_width = widest[0].max(widest[1]).max(total.size().x);
-    let places = Places::of(ui.max_rect(), t, sync, [elapsed_width, total.size().x]);
+    let widest = [TIME, &now].map(|text| time(ui, text, t.muted).width());
+    let elapsed_width = widest[0].max(widest[1]).max(total.width());
+    let places = Places::of(ui.max_rect(), t, sync, [elapsed_width, total.width()]);
 
     if let Some(place) = places.cover {
         paint_cover(ui.painter(), t, place, playing.cover.filter(|_| live));
@@ -206,14 +211,8 @@ pub fn show(
             None if live => (now, t.text),
             None => (NO_TIME.to_owned(), t.muted),
         };
-        let text = time(ui, text, color);
-        for (text, place, align) in [
-            (text, elapsed, Align2::RIGHT_CENTER),
-            (total, end, Align2::RIGHT_CENTER),
-        ] {
-            let at = align.align_size_within_rect(text.size(), place);
-            ui.painter().galley(at.min, text, Color32::PLACEHOLDER);
-        }
+        time(ui, &text, color).paint(ui.painter(), elapsed);
+        total.paint(ui.painter(), end);
     }
     command
 }
@@ -354,6 +353,8 @@ mod tests {
     struct Drawn {
         command: Option<Command>,
         texts: Vec<(String, Rect)>,
+        /// The middle of the last colon of each time.
+        colons: Vec<(String, f32)>,
         pictures: Vec<TextureId>,
         cursor: CursorIcon,
     }
@@ -362,6 +363,11 @@ mod tests {
         fn find(&self, text: &str) -> Option<Rect> {
             let found = self.texts.iter().find(|(t, _)| t == text);
             found.map(|(_, rect)| *rect)
+        }
+
+        fn colon(&self, time: &str) -> f32 {
+            let found = self.colons.iter().find(|(t, _)| t == time);
+            found.expect(time).1
         }
     }
 
@@ -397,11 +403,8 @@ mod tests {
         fn places(&self) -> Places {
             let mut times = [0.0; 2];
             let mut output = self.ctx.run_ui(RawInput::default(), |ui| {
-                let width = |text: &str| {
-                    let font = mono_font(&self.t);
-                    let text = ui.painter().layout_no_wrap(text.into(), font, Color32::RED);
-                    text.size().x
-                };
+                let width =
+                    |text: &str| TimeText::new(ui.painter(), &self.t, text, Color32::RED).width();
                 times = [width(TIME), width("3:20")];
             });
             output.textures_delta.clear();
@@ -431,10 +434,16 @@ mod tests {
             drawn.cursor = output.platform_output.cursor_icon;
             for ClippedShape { shape, .. } in &output.shapes {
                 match shape {
-                    Shape::Text(text) => drawn.texts.push((
-                        text.galley.text().to_owned(),
-                        Rect::from_min_size(text.pos, text.galley.size()),
-                    )),
+                    Shape::Text(text) => {
+                        let said = text.galley.text().to_owned();
+                        let mut glyphs = text.galley.rows.iter().flat_map(|row| &row.glyphs);
+                        if let Some(colon) = glyphs.rfind(|glyph| glyph.chr == ':') {
+                            let middle = colon.pos.x + colon.advance_width / 2.0;
+                            drawn.colons.push((said.clone(), text.pos.x + middle));
+                        }
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        drawn.texts.push((said, rect));
+                    }
                     Shape::Rect(r) => drawn.pictures.push(r.fill_texture_id()),
                     _ => {}
                 }
@@ -531,7 +540,7 @@ mod tests {
         let at = |fraction: f32| Pos2::new(bar.left() + fraction * bar.width(), bar.center().y);
         b.frame(vec![Event::PointerMoved(at(0.25))]);
         assert_eq!(b.frame(vec![button(at(0.25), true)]).command, None);
-        for (fraction, target) in [(0.4, "1:20"), (0.5, "1:40"), (0.75, "2:30")] {
+        for (fraction, target) in [(0.401, "1:20"), (0.501, "1:40"), (0.7501, "2:30")] {
             let drawn = b.frame(vec![Event::PointerMoved(at(fraction))]);
             assert_eq!(drawn.command, None);
             // The target takes the place of the elapsed time.
@@ -539,7 +548,7 @@ mod tests {
             assert!(elapsed.expand(1.0).contains_rect(shown), "{shown:?}");
             assert_eq!(drawn.find("0:50"), None);
         }
-        let end = b.frame(vec![button(at(0.75), false)]);
+        let end = b.frame(vec![button(at(0.7501), false)]);
         let Some(Command::SeekTo(to)) = end.command else {
             panic!("{:?}", end.command);
         };
@@ -604,16 +613,72 @@ mod tests {
     fn times_keep_their_place_as_they_change() {
         let mut b = Bench::new(1040.0);
         b.player.current.as_mut().expect("song").duration = Some(s(6_100));
-        let mut ends = vec![];
-        for secs in [0, 9, 11, 59, 60, 599, 600, 3_599, 3_600, 6_005] {
+        let [elapsed, _, length] = b.places().seek.expect("seek bar");
+        assert!(length.right() <= b.rect().right() - GAP_XL + 0.1);
+        let mut at = vec![];
+        for secs in [0, 9, 11, 59, 60, 111, 599, 600, 3_599, 3_600, 6_005] {
             b.position = s(secs);
             let drawn = b.frame(vec![]);
-            let elapsed = drawn.find(&fmt_time(s(secs))).expect("elapsed");
-            let length = drawn.find("101:40").expect("length");
-            ends.push((elapsed.right(), length.left()));
+            // The seconds are as far from the end whatever they are.
+            at.push((drawn.colon(&fmt_time(s(secs))), drawn.colon("101:40")));
         }
-        ends.dedup();
-        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert!(at[0].0 < elapsed.right() + 20.0, "{at:?}");
+        for (elapsed, length) in &at {
+            assert!((elapsed - at[0].0).abs() < 0.1, "{at:?}");
+            assert!((length - at[0].1).abs() < 0.1, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn the_title_gets_more_room_in_a_wider_strip() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            for (width, expected) in [
+                (723.0, 140.0),
+                (797.0, 169.6),
+                (1040.0, 266.8),
+                (1073.0, 280.0),
+                (1300.0, 280.0),
+            ] {
+                let title = Places::of(strip(width, &t), &t, false, [42.0; 2]).title;
+                let title = title.expect("title").width();
+                let off = expected * scale - title;
+                assert!((-0.1..1.0).contains(&off), "{scale} {width} {title}");
+            }
+        }
+        // A title of ordinary length fits there.
+        for width in [797.0, 1040.0] {
+            let mut b = Bench::new(width);
+            let title = "Lanterns Over Water";
+            b.player.current.as_mut().expect("song").title = title.into();
+            let place = b.places().title.expect("title");
+            b.frame(vec![Event::PointerMoved(place.center())]);
+            let whole = format!("{title}\nMarlow Fern");
+            assert!((0..20).all(|_| b.frame(vec![]).find(&whole).is_none()));
+        }
+    }
+
+    #[test]
+    fn the_buttons_do_not_move_with_the_song() {
+        for width in [723.0, 797.0, 1040.0] {
+            let mut b = Bench::new(width);
+            let mut at = vec![];
+            for (title, length) in [
+                ("Io", Some(s(9))),
+                (
+                    "Lanterns Over Water, or What the Harbour Kept",
+                    Some(s(6_100)),
+                ),
+                ("", None),
+            ] {
+                let song = b.player.current.as_mut().expect("song");
+                (song.title, song.duration) = (title.into(), length);
+                let drawn = b.frame(vec![]);
+                at.push(["−5 s", "+5 s"].map(|step| drawn.find(step).expect("step")));
+            }
+            at.dedup();
+            assert_eq!(at.len(), 1, "{width} {at:?}");
+        }
     }
 
     #[test]

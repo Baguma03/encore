@@ -8,8 +8,9 @@ use crate::config::WindowTheme;
 use crate::layout::Layout as Style;
 use crate::ui::fonts::{Entry, Status};
 use crate::ui::kit::{
-    card, chip, heading, muted, segmented, segmented_width, setting_row, settings as rows,
-    small_font, switch_row, wrapping, Density, Icon, Setting, GAP_L, GAP_M,
+    card, card_with, chip, heading, muted, segmented, segmented_width, setting_row,
+    settings as rows, small_font, switch_row, wrapping, Density, Icon, RowsAt, Setting, GAP_L,
+    GAP_M,
 };
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::{blend, encore_classic};
@@ -69,7 +70,7 @@ fn toggles(settings: &Settings) -> [Toggle; 5] {
     let motion = if layout.writes_lyrics {
         ("Moving handwriting", "Lines are written out, drawings move")
     } else {
-        ("Moving backdrop", "The picture behind the song drifts")
+        ("Moving backdrop", "Moves the artist's picture too")
     };
     [
         Toggle::new(
@@ -85,7 +86,7 @@ fn toggles(settings: &Settings) -> [Toggle; 5] {
         Toggle::new(
             Icon::ArtistBackground,
             "Artist background",
-            "Shows the artist behind the song",
+            "Set for each layout on its own",
             settings.artist_bg(),
             Change::ArtistBackground,
         )
@@ -110,7 +111,7 @@ fn toggles(settings: &Settings) -> [Toggle; 5] {
         Toggle::new(
             Icon::Clock,
             "Date and clock",
-            "Shown with the song",
+            "The same in every layout",
             settings.clock,
             Change::Clock,
         ),
@@ -119,7 +120,7 @@ fn toggles(settings: &Settings) -> [Toggle; 5] {
 
 /// The layout, and what is on and off in it.
 fn look(ui: &mut Ui, t: &PanelTheme, settings: &Settings, density: Density) -> Option<Change> {
-    card(ui, t, None, |ui| {
+    card_with(ui, t, RowsAt::Bottom, None, |ui| {
         heading(ui, t, "Layout");
         let styles: Vec<Style> = Style::all().collect();
         let names: Vec<&str> = styles.iter().map(|style| style.name).collect();
@@ -183,7 +184,7 @@ fn fonts(ui: &mut Ui, t: &PanelTheme, settings: &Settings, _: Density) -> Option
 
 /// What concerns Encore's window as a whole.
 fn window(ui: &mut Ui, t: &PanelTheme, settings: &Settings, density: Density) -> Option<Change> {
-    card(ui, t, None, |ui| {
+    card_with(ui, t, RowsAt::Both, None, |ui| {
         rows(ui, |ui| {
             let names = THEMES.map(|(_, name)| name);
             let shown = THEMES

@@ -9,11 +9,13 @@ mod icons;
 mod sheet;
 mod surface;
 
+use std::sync::Arc;
+
 use egui::emath::GuiRounding;
-use egui::text::{LayoutJob, TextWrapping};
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align, Align2, Color32, FontId, Frame, Label, Layout, Margin, Painter, Pos2, Rect, Response,
-    RichText, Sense, Shape, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, FontId, Frame, Galley, Label, Layout, Margin, Painter, Pos2, Rect,
+    Response, RichText, Sense, Shape, Ui, UiBuilder, Vec2,
 };
 
 pub use controls::*;
@@ -34,6 +36,9 @@ const TITLE: f32 = 22.0;
 const CONTROL: f32 = 14.0;
 const BODY: f32 = 14.0;
 const SMALL: f32 = 12.5;
+/// Width that every digit of a [`TimeText`] has at least, as a share of the text's size: that of
+/// the widest.
+const DIGIT: f32 = 0.62;
 
 /// Corner radii.
 pub const WINDOW_RADIUS: f32 = 20.0;
@@ -92,7 +97,7 @@ pub fn small_font(t: &PanelTheme) -> FontId {
     font_light(t.px(SMALL))
 }
 
-/// The size of [`body_font`] in monospace, for LRC text and for times that change.
+/// The size of [`body_font`] in monospace, for LRC text and the times beside it.
 pub fn mono_font(t: &PanelTheme) -> FontId {
     FontId::monospace(t.px(BODY))
 }
@@ -100,6 +105,52 @@ pub fn mono_font(t: &PanelTheme) -> FontId {
 /// Quiet text in `font`: hints, notes and other text beside the point.
 pub fn muted(t: &PanelTheme, text: &str, font: FontId) -> RichText {
     RichText::new(text).font(font).color(t.muted)
+}
+
+/// A time such as `0:41` on one line. Its digits all take the same width, so that the time keeps
+/// its place as it changes.
+pub struct TimeText {
+    galley: Arc<Galley>,
+    size: Vec2,
+}
+
+impl TimeText {
+    pub fn new(painter: &Painter, t: &PanelTheme, text: &str, color: Color32) -> Self {
+        let font = body_font(t);
+        // Glyphs are drawn on whole pixels, so only whole widths keep each in its place.
+        let pixel = painter.pixels_per_point();
+        let whole = |width: f32| (width * pixel).ceil() / pixel;
+        let mut job = LayoutJob::default();
+        let mut width = 0.0;
+        // Where the text has got to, short of the room on the right of its last digit.
+        let mut end = 0.0;
+        for (i, c) in text.char_indices() {
+            let own = painter.fonts_mut(|fonts| fonts.glyph_width(&font, c));
+            let wide = whole(if c.is_ascii_digit() {
+                DIGIT * font.size
+            } else {
+                own
+            });
+            let left = width + (wide - own) / 2.0;
+            let format = TextFormat::simple(font.clone(), color);
+            job.append(&text[i..i + c.len_utf8()], left - end, format);
+            end = left + own;
+            width += wide;
+        }
+        let galley = painter.layout_job(job);
+        let size = Vec2::new(width, galley.size().y);
+        Self { galley, size }
+    }
+
+    pub fn width(&self) -> f32 {
+        self.size.x
+    }
+
+    /// Paints the time at the right end of `place`, half way down.
+    pub fn paint(self, painter: &Painter, place: Rect) {
+        let at = Align2::RIGHT_CENTER.align_size_within_rect(self.size, place);
+        painter.galley(at.min, self.galley, Color32::PLACEHOLDER);
+    }
 }
 
 /// Margins of `x` at the sides and `y` above and below.
@@ -127,13 +178,41 @@ pub fn window<R>(
     shown.inner
 }
 
-fn card_margin(t: &PanelTheme) -> Margin {
-    margin(t, GAP_L, GAP_L)
+/// Where the contents of a card end in rows of settings. Those bring room of their own, so the card
+/// adds less there, and all cards look equally roomy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowsAt {
+    /// Text or controls are at the top and at the bottom.
+    Neither,
+    Bottom,
+    /// The card has nothing but rows.
+    Both,
+}
+
+impl RowsAt {
+    /// Room between the edge of the card and its contents.
+    fn margin(self, t: &PanelTheme) -> Margin {
+        let [top, bottom] = match self {
+            Self::Neither => [GAP_L, GAP_L],
+            Self::Bottom => [GAP_L, GAP_S],
+            Self::Both => [GAP_S, GAP_S],
+        };
+        Margin {
+            top: margin(t, 0.0, top).top,
+            bottom: margin(t, 0.0, bottom).bottom,
+            ..margin(t, GAP_L, 0.0)
+        }
+    }
+
+    /// Height that a card adds to its contents.
+    pub fn room(self, t: &PanelTheme) -> f32 {
+        self.margin(t).sum().y
+    }
 }
 
 /// Room between the edge of a card and its contents.
 pub fn card_inset(t: &PanelTheme) -> f32 {
-    card_margin(t).topf()
+    RowsAt::Neither.margin(t).topf()
 }
 
 /// A raised rounded box for one group of a panel. With `bottom`, it reaches down at
@@ -144,12 +223,24 @@ pub fn card<R>(
     bottom: Option<f32>,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    card_with(ui, t, RowsAt::Neither, bottom, contents)
+}
+
+/// A [`card`] that begins or ends with rows of settings.
+pub fn card_with<R>(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    rows: RowsAt,
+    bottom: Option<f32>,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let under = ui.painter().add(Shape::Noop);
-    let shown = Frame::new().inner_margin(card_margin(t)).show(ui, |ui| {
+    let margin = rows.margin(t);
+    let shown = Frame::new().inner_margin(margin).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if let Some(bottom) = bottom {
             // Nothing to fill when the card starts below that.
-            let room = bottom - card_inset(t) - ui.max_rect().top();
+            let room = bottom - margin.bottomf() - ui.max_rect().top();
             ui.set_min_height(room.max(0.0));
         }
         ui.spacing_mut().item_spacing.y = t.px(GAP_M);
@@ -217,15 +308,41 @@ pub fn fact(ui: &mut Ui, t: &PanelTheme, label: &str, value: &str) {
     });
 }
 
-/// `text` in the width of `ui`, in at most `rows` rows; what is cut off is in a tooltip.
-pub fn clamped(ui: &mut Ui, text: &str, font: FontId, color: Color32, rows: usize) {
-    let mut job = LayoutJob::simple(text.to_owned(), font, color, ui.available_width());
-    job.wrap.max_rows = rows;
-    let galley = ui.painter().layout_job(job);
-    let cut = galley.elided;
-    let shown = ui.add(Label::new(galley).selectable(false));
-    if cut {
-        shown.on_hover_text(text);
+/// A text in a limited number of rows, whose height is known before it is drawn. What is cut off is
+/// in a tooltip.
+pub struct Clamped<'a> {
+    text: &'a str,
+    galley: Arc<Galley>,
+}
+
+impl<'a> Clamped<'a> {
+    /// `text` in at most `rows` rows in `width`, with its rows at `align`.
+    pub fn new(
+        ui: &Ui,
+        text: &'a str,
+        font: FontId,
+        color: Color32,
+        rows: usize,
+        align: Align,
+        width: f32,
+    ) -> Self {
+        let mut job = LayoutJob::simple(text.to_owned(), font, color, width);
+        job.wrap.max_rows = rows;
+        job.halign = align;
+        let galley = ui.painter().layout_job(job);
+        Self { text, galley }
+    }
+
+    pub fn height(&self) -> f32 {
+        self.galley.size().y
+    }
+
+    pub fn show(self, ui: &mut Ui) {
+        let cut = self.galley.elided;
+        let shown = ui.add(Label::new(self.galley).selectable(false));
+        if cut {
+            shown.on_hover_text(self.text);
+        }
     }
 }
 
@@ -959,6 +1076,103 @@ mod tests {
         let setting = Setting::full(Icon::Motion, "Motion", &long);
         let [rest, hovered] = texts_of(&setting, true);
         assert_eq!((rest.len(), hovered.len()), (2, 3));
+    }
+
+    #[test]
+    fn every_digit_of_a_time_has_the_same_place() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            let place = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(200.0, 40.0));
+            // How far the middle of each character is from the end of the time, and its width.
+            let measure = |time: &str| {
+                let mut width = 0.0;
+                let drawn = shapes(|ui| {
+                    let time = TimeText::new(ui.painter(), &t, time, t.text);
+                    width = time.width();
+                    time.paint(ui.painter(), place);
+                });
+                let [Shape::Text(text)] = &drawn[..] else {
+                    panic!("one text");
+                };
+                assert_eq!(text.galley.text(), time);
+                let glyphs = text.galley.rows.iter().flat_map(|row| &row.glyphs);
+                let middles = glyphs.map(|glyph| {
+                    assert!(!glyph.chr.is_ascii_digit() || glyph.advance_width <= t.px(8.7));
+                    let middle = text.pos.x + glyph.pos.x + glyph.advance_width / 2.0;
+                    place.right() - middle
+                });
+                (middles.collect::<Vec<f32>>(), width)
+            };
+            let (first, width) = measure("00:00");
+            // In the middle of its cell, as near as a whole pixel.
+            let same = |a: f32, b: f32| (a - b).abs() < 1.05;
+            assert!(same(first[4], t.px(DIGIT * BODY).ceil() / 2.0));
+            for digit in 1..10 {
+                let time = format!("{digit}{digit}:{digit}{digit}");
+                let (middles, own) = measure(&time);
+                assert!((own - width).abs() < 0.01, "{time} {own} {width}");
+                for (a, b) in middles.iter().zip(&first) {
+                    assert!(same(*a, *b), "{scale} {time} {a} {b}");
+                }
+                assert_eq!(middles[2], first[2], "the colon of {time}");
+            }
+            // A shorter time ends in the same place.
+            let (short, _) = measure("9:41");
+            assert!((short[1] - first[2]).abs() < 0.01);
+            for (a, b) in short.iter().rev().zip(first.iter().rev()) {
+                assert!(same(*a, *b), "{scale} {a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn cards_with_rows_look_as_roomy_as_others() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            // Height of a card with a row alone and with a heading above it, and how far its first
+            // text is from its top and its last from its bottom.
+            let measure = |rows: RowsAt, headed: bool| {
+                let mut card = Rect::NOTHING;
+                let drawn = shapes(|ui| {
+                    ui.set_max_width(t.px(400.0));
+                    let shown = ui.scope(|ui| {
+                        card_with(ui, &t, rows, None, |ui| {
+                            if headed {
+                                heading(ui, &t, "Player");
+                            }
+                            if rows == RowsAt::Neither {
+                                return;
+                            }
+                            settings(ui, |ui| {
+                                let setting = Setting::compact(Icon::Audio, "Player");
+                                setting_row(ui, &t, &setting, 60.0, |_| ());
+                            });
+                        });
+                    });
+                    card = shown.response.rect;
+                });
+                let texts = drawn.iter().filter_map(|shape| match shape {
+                    Shape::Text(text) => Some(text.galley.rect.translate(text.pos.to_vec2())),
+                    _ => None,
+                });
+                let texts = texts.fold(Rect::NOTHING, Rect::union);
+                let ends = [texts.top() - card.top(), card.bottom() - texts.bottom()];
+                (card.height(), ends)
+            };
+            let (_, plain) = measure(RowsAt::Neither, true);
+            let (height, rows) = measure(RowsAt::Both, false);
+            let (_, headed) = measure(RowsAt::Bottom, true);
+            let expected = RowsAt::Both.room(&t) + t.px(COMPACT_ROW);
+            assert!((height - expected).abs() < 0.1, "{height} {expected}");
+            for (rows, plain) in [
+                (rows[0], plain[0]),
+                (rows[1], plain[1]),
+                (headed[0], plain[0]),
+                (headed[1], plain[1]),
+            ] {
+                assert!((rows - plain).abs() < t.px(5.0), "{scale} {rows} {plain}");
+            }
+        }
     }
 
     #[test]

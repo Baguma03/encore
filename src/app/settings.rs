@@ -127,11 +127,12 @@ impl Settings {
     }
 
     /// Where a window over the display leaves the lyrics in view: on the right when they are on the
-    /// left, else on the left. In a tall window they are at the top of the Encore Classic layout,
-    /// and in the lower part of the others.
+    /// left, as the Handwritten layout always has them, else on the left. In a tall window they are
+    /// at the top of the Encore Classic layout, and in the lower part of the others.
     pub fn prefer(&self) -> Prefer {
         Prefer {
-            right: self.layout.aligns_lyrics && self.lyrics_align() == LyricsAlign::Left,
+            right: self.layout.writes_lyrics
+                || (self.layout.aligns_lyrics && self.lyrics_align() == LyricsAlign::Left),
             bottom: self.layout.id == encore_classic::LAYOUT.id,
         }
     }
@@ -414,7 +415,8 @@ mod tests {
             // These do not follow the alignment.
             ("classic", LyricsAlign::Left, false, false),
             ("vibrant", LyricsAlign::Left, false, false),
-            ("handwritten", LyricsAlign::Left, false, false),
+            ("handwritten", LyricsAlign::Left, true, false),
+            ("handwritten", LyricsAlign::Right, true, false),
         ] {
             let layout = layout(id);
             s.layout = layout;

@@ -315,7 +315,7 @@ impl App {
                     "Out"
                 };
                 let toast = Toast::new(format!("{label} {}", ui::fmt_time(at)), MARK_TOAST)
-                    .detail("Press E to export");
+                    .detail("Press e to export");
                 self.toasts.replace(label, toast);
             }
             Action::MarkIn | Action::MarkOut => {}

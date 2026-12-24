@@ -12,7 +12,7 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 2384];
+const SIZE: [u32; 2] = [1480, 2416];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
@@ -275,6 +275,15 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
     line(ui, "Quiet text", body_font(t), t.muted);
     line(ui, "A hint, small", small_font(t), t.muted);
     line(ui, "0:42.50", mono_font(t), t.heading);
+    // The two are equally wide.
+    ui.horizontal(|ui| {
+        for time in ["0:41", "1:11"] {
+            let time = TimeText::new(ui.painter(), t, time, t.text);
+            let size = Vec2::new(time.width(), t.px(GAP_L));
+            let place = ui.allocate_exact_size(size, Sense::hover()).0;
+            time.paint(ui.painter(), place);
+        }
+    });
     line(ui, "A warning", small_font(t), t.warning);
     fact(
         ui,
@@ -329,9 +338,14 @@ fn song(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = t.px(GAP_S);
             let long = "Lanterns over water, or what the harbour kept until the morning";
-            clamped(ui, long, lead_font(t), t.heading, 3);
-            clamped(ui, "Marlow Fern", lead_line_font(t), t.text, 1);
-            clamped(ui, long, body_font(t), t.body, 1);
+            let width = ui.available_width();
+            for (text, font, color, rows) in [
+                (long, lead_font(t), t.heading, 3),
+                ("Marlow Fern", lead_line_font(t), t.text, 1),
+                (long, body_font(t), t.body, 1),
+            ] {
+                Clamped::new(ui, text, font, color, rows, Align::Min, width).show(ui);
+            }
         });
     });
 }
@@ -372,7 +386,12 @@ fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &
         for column in 0..3 {
             ui.vertical(|ui| {
                 ui.set_width(width);
-                card(ui, t, None, |ui| match column {
+                let rows = if column < 2 {
+                    RowsAt::Bottom
+                } else {
+                    RowsAt::Neither
+                };
+                card_with(ui, t, rows, None, |ui| match column {
                     0 => sample(ui, t, Density::Compact),
                     1 => sample(ui, t, Density::Full),
                     _ => surfaces(ui, t, cover),
