@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use egui::{
     Align2, Color32, CursorIcon, FontId, Galley, Id, Key, Order, Painter, Pos2, Rect, Sense,
-    Shadow, Stroke, StrokeKind, Vec2,
+    Stroke, StrokeKind, Vec2,
 };
 
 use super::font_light;
+use super::kit::{raised, Material};
 use super::panel_theme::PanelTheme;
 use super::widgets::ease;
 use super::with_alpha;
@@ -167,12 +168,11 @@ const BACKDROP: f32 = 200.0 / 255.0;
 
 // Sizes for a 1000 px short side; the card scales with the window.
 const PAD: f32 = 36.0;
-const CORNER: f32 = 18.0;
 /// Card top to the header pill.
 const PILL_TOP: f32 = 18.0;
 const PILL_TEXT: f32 = 16.0;
 const PILL_HEIGHT: f32 = 40.0;
-/// Gap between the pill's outer track and the tab inside it.
+/// Gap between the header pill and the tab drawn in it.
 const PILL_INSET: f32 = 4.0;
 const PILL_PAD: f32 = 14.0;
 const ICON: f32 = 17.0;
@@ -205,8 +205,8 @@ const MAX_SHARE: f32 = 0.92;
 
 /// Draws the overlay, fading in and out as `open` changes. While shown it takes every click so
 /// none reach the layout beneath; returns true when a click outside the card or on its close
-/// button should close it. Colours come from `theme`.
-pub fn draw(ctx: &egui::Context, open: bool, theme: &PanelTheme) -> bool {
+/// button should close it. Colours come from `theme`, the card's base from `material`.
+pub fn draw(ctx: &egui::Context, open: bool, theme: &PanelTheme, material: &Material) -> bool {
     let id = Id::unique("shortcuts-overlay");
     let t = ease(ctx.animate_bool_with_time(id, open, FADE));
     if t <= 0.0 {
@@ -230,7 +230,9 @@ pub fn draw(ctx: &egui::Context, open: bool, theme: &PanelTheme) -> bool {
                 .interact(card.close_rect(rect), id.with("close"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let hover = ctx.animate_bool_with_time(id.with("close-hover"), close.hovered(), 0.1);
-            card.paint(&painter, theme, screen, rect, hover);
+            painter.rect_filled(screen, 0.0, with_alpha(theme.scrim, BACKDROP));
+            painter.add(material.base(ctx, theme, rect));
+            card.paint(&painter, theme, rect, hover);
             backdrop.clicked() || close.clicked()
         })
         .inner
@@ -330,34 +332,9 @@ impl Card {
         Rect::from_center_size(center, Vec2::splat(CLOSE * s))
     }
 
-    fn paint(
-        &self,
-        painter: &Painter,
-        theme: &PanelTheme,
-        screen: Rect,
-        rect: Rect,
-        close_hover: f32,
-    ) {
+    fn paint(&self, painter: &Painter, theme: &PanelTheme, rect: Rect, close_hover: f32) {
         let s = self.s;
-        painter.rect_filled(screen, 0.0, with_alpha(theme.scrim, BACKDROP));
-
-        let corner = CORNER * s;
-        let shadow = Shadow {
-            offset: [0, (10.0 * s) as i8],
-            blur: (40.0 * s).min(255.0) as u8,
-            spread: 0,
-            color: Color32::from_black_alpha(120),
-        };
-        painter.add(shadow.as_shape(rect, corner));
-        painter.rect(
-            rect,
-            corner,
-            theme.surface,
-            Stroke::new(1.0, theme.border),
-            StrokeKind::Inside,
-        );
-
-        // Header: a tab track with one selected tab, as in a tabbed cheatsheet.
+        // Header: a tab, as in a tabbed cheatsheet.
         let pill = Rect::from_center_size(
             Pos2::new(
                 rect.center().x,
@@ -365,9 +342,8 @@ impl Card {
             ),
             Vec2::new(pill_width(&self.title, s), PILL_HEIGHT * s),
         );
-        painter.rect_filled(pill, pill.height() / 2.0, theme.layer(7));
         let tab = pill.shrink(PILL_INSET * s);
-        painter.rect_filled(tab, tab.height() / 2.0, theme.wash(16));
+        painter.extend(raised(theme, tab, tab.height() / 2.0, theme.control));
         let icon = Rect::from_min_size(
             Pos2::new(tab.left() + PILL_PAD * s, tab.center().y - ICON * s / 2.0),
             Vec2::splat(ICON * s),

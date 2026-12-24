@@ -5,25 +5,21 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use egui::{Align2, CursorIcon, Frame, Id, Order, Rect, RichText, Sense, Ui, Vec2};
+use egui::{Align2, CursorIcon, Frame, Id, Order, Rect, RichText, Sense, Shape, Ui, Vec2};
 
 use super::kit::{
-    self, control_font, muted, small_font, CARD_RADIUS, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL,
+    self, control_font, muted, raised, shadow, small_font, CARD_RADIUS, CONTROL_HEIGHT, GAP_L,
+    GAP_M, GAP_S, GAP_XL,
 };
 use super::panel_theme::PanelTheme;
-use super::scheme::mix;
-use super::with_alpha;
 
-/// Width of a notification without its outline.
+/// Width of a notification.
 const WIDTH: f32 = 320.0;
 const FADE: f64 = 0.25;
 /// Thickness of the progress bar.
 const BAR: f32 = 3.0;
 /// Id of the export's cancel button.
 const CANCEL: &str = "export-cancel";
-/// Weight of the heading colour in the outline, the rest being the card: enough to set a
-/// notification off from a dialog under it.
-const OUTLINE_WEIGHT: f32 = 0.16;
 
 pub struct Toast {
     title: String,
@@ -170,21 +166,23 @@ impl Toasts {
     }
 }
 
-/// Draws one notification, opaque because it lies over the layout and dialogs; returns its rect.
+/// Draws one notification, opaque and with a shadow because it lies over the layout and dialogs;
+/// returns its rect.
 fn card(ui: &mut Ui, t: &PanelTheme, contents: impl FnOnce(&mut Ui)) -> Rect {
-    let outline = mix(t.heading, t.card(), OUTLINE_WEIGHT);
-    Frame::new()
-        .fill(t.card())
-        .stroke(kit::hairline(t, outline))
-        .corner_radius(t.px(CARD_RADIUS))
-        .inner_margin(kit::margin(t, GAP_L, GAP_M))
-        .show(ui, |ui| {
-            ui.set_width(t.px(WIDTH - 2.0 * GAP_L));
-            ui.spacing_mut().item_spacing.y = t.px(GAP_S);
-            contents(ui);
-        })
-        .response
-        .rect
+    let under = ui.painter().add(Shape::Noop);
+    let margin = kit::margin(t, GAP_L, GAP_M);
+    let shown = Frame::new().inner_margin(margin).show(ui, |ui| {
+        ui.set_width(t.px(WIDTH - 2.0 * GAP_L));
+        ui.spacing_mut().item_spacing.y = t.px(GAP_S);
+        contents(ui);
+    });
+    let rect = shown.response.rect;
+    let radius = t.px(CARD_RADIUS);
+    let [edge, face] = raised(t, rect, radius, t.card);
+    let shadow = shadow(t, 6.0, 24.0, 110).as_shape(rect, radius);
+    ui.painter()
+        .set(under, Shape::Vec(vec![shadow.into(), edge, face]));
+    rect
 }
 
 fn title(t: &PanelTheme, text: &str) -> RichText {
@@ -212,7 +210,7 @@ fn progress_card(ui: &mut Ui, t: &PanelTheme, p: &Progress) -> bool {
         painter.rect_filled(bar, bar.height() / 2.0, t.layer(30));
         let mut done = bar;
         done.set_width(bar.width() * p.fraction.clamp(0.0, 1.0));
-        painter.rect_filled(done, bar.height() / 2.0, with_alpha(t.accent, 0.9));
+        painter.rect_filled(done, bar.height() / 2.0, t.accent);
 
         // Level with the title's first line, its cross on the right edge of the text.
         let side = t.px(CONTROL_HEIGHT);
@@ -263,7 +261,7 @@ mod tests {
     fn cancels(window: Vec2, offset: Vec2) -> bool {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
-        let theme = PanelTheme::new(&Default::default(), true, window);
+        let theme = PanelTheme::new(None, false, window);
         let mut toasts = Toasts::default();
         toasts.push(Toast::new("Saved: a clip", Duration::from_secs(60)));
         let progress = Progress {

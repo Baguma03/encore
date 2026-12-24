@@ -28,7 +28,7 @@ use encore::portal::{FilePicker, PickResult};
 
 use super::kit::{
     self, body_font, button, card, card_inset, chip, control_font, heading, hit, hit_at, mono_font,
-    muted, small_font, switch_cell, title_font, Emphasis, ACTION_HEIGHT, CARD_RADIUS,
+    muted, small_font, switch_cell, title_font, Emphasis, Material, ACTION_HEIGHT, CARD_RADIUS,
     CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, WINDOW_RADIUS,
 };
 use super::panel_theme::PanelTheme;
@@ -788,7 +788,7 @@ impl LyricsPanel {
             picker: None,
             online,
             repaint,
-            theme: PanelTheme::PLAIN,
+            theme: PanelTheme::default(),
             preview: None,
             seek: None,
         }
@@ -816,8 +816,14 @@ impl LyricsPanel {
         }
     }
 
-    /// Draws the panel in the colours of `theme`.
-    pub fn show(&mut self, ctx: &egui::Context, theme: &PanelTheme, env: &Env<'_>) -> Output {
+    /// Draws the panel in the colours of `theme`, on a base made of `material`.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        theme: &PanelTheme,
+        material: &Material<'_>,
+        env: &Env<'_>,
+    ) -> Output {
         self.theme = *theme;
         let mut out = Output::default();
         self.poll(ctx);
@@ -845,7 +851,9 @@ impl LyricsPanel {
             ..*env
         };
         let sent = out.commands.len();
-        theme.scope(ctx, || self.show_modal(ctx, &live, &shown, &mut out));
+        theme.scope(ctx, || {
+            self.show_modal(ctx, material, &live, &shown, &mut out);
+        });
         self.note_seeks(&out.commands[sent..]);
         self.update_preview(&shown);
         // A request that nothing answers ends without any input to draw a frame for.
@@ -1088,7 +1096,14 @@ impl LyricsPanel {
         }
     }
 
-    fn show_modal(&mut self, ctx: &egui::Context, env: &Env<'_>, shown: &Shown, out: &mut Output) {
+    fn show_modal(
+        &mut self,
+        ctx: &egui::Context,
+        material: &Material<'_>,
+        env: &Env<'_>,
+        shown: &Shown,
+        out: &mut Output,
+    ) {
         let t = self.theme;
         let id = Id::unique("lyrics-panel");
         let screen = ctx.content_rect();
@@ -1108,27 +1123,29 @@ impl LyricsPanel {
             .round_ui();
         let dock = ease(ctx.animate_bool_with_time(id.with("dock"), docked, DOCK_TIME));
         let side = if env.dock_right { 1.0 } else { -1.0 };
-        let frame = kit::window_frame(&t);
-        let outer = width + frame.inner_margin.sum().x;
+        let outer = width + kit::window_margin(&t).sum().x;
         let shift = ((screen.width() - outer) / 2.0 - t.px(DOCK_EDGE)).max(0.0) * dock * side;
         let area = Modal::default_area(id).anchor(Align2::CENTER_CENTER, Vec2::new(shift, 0.0));
         let modal = Modal::new(id)
             .area(area)
-            .frame(frame)
+            .frame(Frame::NONE)
             .backdrop_color(with_alpha(t.scrim, lerp(BACKDROP, TIMING_BACKDROP, dock)))
             .show(ctx, |ui| {
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = Vec2::new(t.px(GAP_S), 0.0);
-                if syncing {
-                    let list = (screen.height() - t.px(SYNC_CHROME))
-                        .clamp(t.px(MIN_SYNC_LIST), t.px(MAX_SYNC_LIST));
-                    self.sync_view(ui, env, shown, list, out);
-                } else if self.draft.timing {
-                    self.timing_view(ui, env, shown, out);
-                } else {
-                    let body = (screen.height() * BODY_SHARE).clamp(t.px(MIN_BODY), t.px(MAX_BODY));
-                    self.search_view(ui, env, shown, body, out);
-                }
+                kit::window(ui, &t, material, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = Vec2::new(t.px(GAP_S), 0.0);
+                    if syncing {
+                        let list = (screen.height() - t.px(SYNC_CHROME))
+                            .clamp(t.px(MIN_SYNC_LIST), t.px(MAX_SYNC_LIST));
+                        self.sync_view(ui, env, shown, list, out);
+                    } else if self.draft.timing {
+                        self.timing_view(ui, env, shown, out);
+                    } else {
+                        let body = screen.height() * BODY_SHARE;
+                        let body = body.clamp(t.px(MIN_BODY), t.px(MAX_BODY));
+                        self.search_view(ui, env, shown, body, out);
+                    }
+                });
             });
         if file_drop::files_hovered(ctx, &EXTENSIONS) {
             drop_hint(ctx, &t, modal.response.rect);
@@ -1303,7 +1320,7 @@ impl LyricsPanel {
         let selectable = text.is_some();
         let (rect, response) = hit(ui, Vec2::new(width, height), selectable);
         let selected = self.draft.is_selected(Entry::Current);
-        paint_entry(ui, &t, rect, &response, selected);
+        paint_entry(ui, &t, rect, &response, t.card, selected);
 
         let top = rect.top() + pad;
         let left = rect.left() + pad;
@@ -1520,7 +1537,7 @@ impl LyricsPanel {
             let spinner = Rect::from_center_size(above, Vec2::splat(size));
             egui::Spinner::new()
                 .size(size)
-                .color(with_alpha(t.accent, 0.9))
+                .color(t.accent)
                 .paint_at(ui, spinner);
             (String::new(), "Searching LRCLIB and KuGou…".to_owned())
         } else if !self.online {
@@ -1568,7 +1585,7 @@ impl LyricsPanel {
         }
         let detail_color = match outcome {
             Some(o) if !searching && !o.failures.is_empty() && o.candidates.is_empty() => t.warning,
-            _ => with_alpha(t.heading, 0.55),
+            _ => t.muted,
         };
         job.append(
             &detail,
@@ -1640,7 +1657,7 @@ impl LyricsPanel {
                                 egui::RichText::new(
                                     "[00:12.30] Paste or type LRC here, or plain lines",
                                 )
-                                .color(with_alpha(t.heading, 0.35)),
+                                .color(t.muted),
                             )
                             .desired_width(size.x)
                             .min_size(size)
@@ -1814,7 +1831,7 @@ impl LyricsPanel {
             let s = if open == 1 { "" } else { "s" };
             Some((
                 format!("{open} line{s} without a time stay unsynced"),
-                with_alpha(t.heading, 0.55),
+                t.muted,
             ))
         } else {
             None
@@ -2118,7 +2135,7 @@ fn live_lines(ui: &mut Ui, t: &PanelTheme, state: &LyricsState, elapsed: Option<
             Align2::CENTER_CENTER,
             message,
             body_font(t),
-            with_alpha(t.heading, 0.5),
+            t.muted,
         );
         return;
     }
@@ -2143,7 +2160,7 @@ fn live_lines(ui: &mut Ui, t: &PanelTheme, state: &LyricsState, elapsed: Option<
                     Align2::LEFT_CENTER,
                     "• • •",
                     control_font(t),
-                    with_alpha(t.heading, 0.6),
+                    t.muted,
                 );
             }
             continue;
@@ -2155,18 +2172,14 @@ fn live_lines(ui: &mut Ui, t: &PanelTheme, state: &LyricsState, elapsed: Option<
         let (font, color) = if active {
             (control_font(t), t.heading)
         } else {
-            (body_font(t), with_alpha(t.heading, 0.45))
+            (body_font(t), t.muted)
         };
         painter.text(
             Pos2::new(rect.left() + pad, y),
             Align2::LEFT_CENTER,
             fmt_time(line.time),
             small_font(t),
-            if active {
-                t.accent
-            } else {
-                with_alpha(t.heading, 0.35)
-            },
+            if active { t.accent } else { t.muted },
         );
         let galley = one_line(painter, text, font, color, text_width);
         painter.galley(
@@ -2279,7 +2292,7 @@ fn transport(
         let painter = ui.painter();
         let (text, color) = match shown {
             Some(e) => (fmt_clock(e), color),
-            None => ("-:--.--".to_owned(), with_alpha(t.heading, 0.35)),
+            None => ("-:--.--".to_owned(), t.muted),
         };
         painter.text(
             elapsed_rect.right_center(),
@@ -2293,7 +2306,7 @@ fn transport(
             Align2::LEFT_CENTER,
             total,
             font,
-            with_alpha(t.heading, 0.55),
+            t.muted,
         );
     });
 }
@@ -2310,13 +2323,15 @@ fn paint_play_button(
     let painter = ui.painter();
     let pressed = enabled && response.is_pointer_button_down_on();
     let r = rect.width() / 2.0 * if pressed { 0.92 } else { 1.0 };
-    let (fill, color) = if enabled {
-        let alpha = if response.hovered() { 1.0 } else { 0.9 };
-        (with_alpha(t.accent, alpha), t.on_accent)
+    let color = if enabled {
+        let disc = Rect::from_center_size(rect.center(), Vec2::splat(2.0 * r));
+        let lit = if response.hovered() { 1.0 } else { 0.0 };
+        kit::fill_accent(painter, t, disc, r, lit);
+        t.on_accent
     } else {
-        (t.disabled_fill(true), t.disabled_text())
+        painter.circle_filled(rect.center(), r, t.disabled_fill(true));
+        t.disabled_text()
     };
-    painter.circle_filled(rect.center(), r, fill);
     let icon = if playing { Icon::Pause } else { Icon::Play };
     // The play triangle sits a little right of centre to look centred.
     let nudge = if playing { 0.0 } else { t.px(1.0) };
@@ -2333,7 +2348,7 @@ fn paint_play_button(
 fn position_readout(ui: &mut Ui, t: &PanelTheme, elapsed: Option<Duration>, font: FontId) {
     let (text, color) = match elapsed {
         Some(e) => (fmt_position(e), t.heading),
-        None => (NO_TIME.to_owned(), with_alpha(t.heading, 0.35)),
+        None => (NO_TIME.to_owned(), t.muted),
     };
     ui.label(egui::RichText::new(text).font(font).color(color));
 }
@@ -2382,7 +2397,7 @@ fn sync_row(
             rect,
             radius,
             t.wash(22),
-            Stroke::new(t.px(1.5), with_alpha(t.accent, 0.9)),
+            Stroke::new(t.px(1.5), t.accent),
             StrokeKind::Inside,
         );
     } else if hovered {
@@ -2423,7 +2438,7 @@ fn sync_row(
     } else if row.time.is_some() {
         t.text
     } else {
-        with_alpha(t.heading, 0.35)
+        t.muted
     };
     let time_text = row.time.map_or_else(|| NO_TIME.to_owned(), fmt_position);
     painter.text(
@@ -2465,11 +2480,11 @@ fn sync_row(
     let (font, color) = if row.active {
         (control_font(t), t.accent)
     } else if gap {
-        (control_font(t), with_alpha(t.heading, 0.45))
+        (control_font(t), t.muted)
     } else if row.time.is_some() || row.next {
         (body_font(t), t.heading)
     } else {
-        (body_font(t), with_alpha(t.heading, 0.6))
+        (body_font(t), t.body)
     };
     let left = rect.left() + t.px(TIME_COLUMN + GAP_M);
     let galley = one_line(&painter, text, font, color, right - left);
@@ -2605,7 +2620,7 @@ fn result_card(
     };
     let length = fmt_length(c.duration, song);
     let length_color = if c.duration_matches() {
-        with_alpha(t.heading, 0.55)
+        t.quiet(selected)
     } else {
         t.warning
     };
@@ -2685,28 +2700,20 @@ fn entry_card(ui: &mut Ui, t: &PanelTheme, selected: bool, e: EntryText) -> Resp
     let lines: Vec<Arc<Galley>> = e
         .lines
         .iter()
-        .map(|l| {
-            one_line(
-                &painter,
-                l,
-                body_font(t),
-                with_alpha(t.heading, 0.55),
-                inner,
-            )
-        })
+        .map(|l| one_line(&painter, l, body_font(t), t.quiet(selected), inner))
         .collect();
     let row1 = t.px(BADGE_HEIGHT);
     let row2 = name.size().y;
     let lines_height: f32 = lines.iter().map(|g| g.size().y + line_gap).sum();
     let height = 2.0 * pad + row1 + gap + row2 + gap + lines_height;
     let (rect, response) = hit(ui, Vec2::new(width, height), true);
-    paint_entry(ui, t, rect, &response, selected);
+    paint_entry(ui, t, rect, &response, t.control, selected);
 
     let left = rect.left() + pad;
     let mut y = rect.top() + pad;
     let badge_size = Vec2::new(badge.size().x + 2.0 * gap, row1);
     let badge_rect = Rect::from_min_size(Pos2::new(left, y), badge_size);
-    painter.rect_filled(badge_rect, row1 / 2.0, with_alpha(t.accent, 0.85));
+    painter.rect_filled(badge_rect, row1 / 2.0, t.accent);
     painter.galley(badge_rect.center() - badge.size() / 2.0, badge, t.on_accent);
     painter.galley(
         Pos2::new(badge_rect.right() + gap, y + (row1 - kind.size().y) / 2.0),
@@ -2744,22 +2751,25 @@ fn entry_card(ui: &mut Ui, t: &PanelTheme, selected: bool, e: EntryText) -> Resp
     response
 }
 
-/// Background of a selectable card: a soft layer, lighter on hover, outlined in the accent
-/// when selected.
-fn paint_entry(ui: &Ui, t: &PanelTheme, rect: Rect, response: &Response, selected: bool) {
+/// Background of a selectable card: raised to `level`, in the colour of a selection when selected,
+/// and lit up on hover.
+fn paint_entry(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    response: &Response,
+    level: Color32,
+    selected: bool,
+) {
     let painter = ui.painter();
     let hovered = response.hovered() && response.sense.senses_click();
-    let fill = if selected {
-        t.wash(if hovered { 30 } else { 22 })
-    } else {
-        t.layer(if hovered { 14 } else { 7 })
-    };
-    let stroke = if selected {
-        Stroke::new(t.px(1.5), with_alpha(t.accent, 0.9))
-    } else {
-        kit::hairline(t, t.layer(12))
-    };
-    painter.rect(rect, t.px(CARD_RADIUS), fill, stroke, StrokeKind::Inside);
+    let fill = entry_fill(t, level, selected, hovered);
+    painter.extend(kit::raised(t, rect, t.px(CARD_RADIUS), fill));
+}
+
+fn entry_fill(t: &PanelTheme, level: Color32, selected: bool, hovered: bool) -> Color32 {
+    let fill = if selected { t.selected } else { level };
+    t.lit(fill, if hovered { 1.0 } else { 0.0 })
 }
 
 /// Text on one line, cut with an ellipsis at `width`.
@@ -2788,8 +2798,8 @@ fn drop_hint(ctx: &egui::Context, t: &PanelTheme, rect: Rect) {
     painter.rect(
         rect,
         t.px(WINDOW_RADIUS),
-        with_alpha(t.card(), 0.94),
-        Stroke::new(t.px(2.0), with_alpha(t.accent, 0.9)),
+        with_alpha(t.base, 0.94),
+        Stroke::new(t.px(2.0), t.accent),
         StrokeKind::Inside,
     );
     let below = |y: f32| rect.center() + Vec2::new(0.0, t.px(y));
@@ -2891,6 +2901,43 @@ fn paint_glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
 mod tests {
     use super::*;
     use crate::player::Origin as PlayerOrigin;
+    use crate::ui::scheme::{contrast, Scheme};
+
+    #[test]
+    fn cards_stay_readable_when_selected() {
+        let window = Vec2::new(1920.0, 1080.0);
+        let covers = [
+            Color32::BLACK,
+            Color32::WHITE,
+            Color32::from_rgb(220, 40, 60),
+            Color32::from_rgb(30, 60, 200),
+            Color32::from_rgb(250, 220, 40),
+            Color32::from_rgb(40, 200, 120),
+        ];
+        let schemes = covers.map(|c| Some(Scheme::from_art(c)));
+        for scheme in schemes.into_iter().chain([None]) {
+            for light in [false, true] {
+                let t = PanelTheme::new(scheme.as_ref(), light, window);
+                for level in [t.card, t.control] {
+                    assert_ne!(entry_fill(&t, level, true, false), level);
+                    for (selected, side) in [(false, 3.5), (true, 4.5)] {
+                        let fill = entry_fill(&t, level, selected, true);
+                        let roles = [
+                            (t.heading, 7.0),
+                            (t.body, 4.5),
+                            (t.quiet(selected), side),
+                            (t.accent, 3.5),
+                            (t.warning, 3.0),
+                        ];
+                        for (role, min) in roles {
+                            let ratio = contrast(role, fill);
+                            assert!(ratio >= min, "{light} {scheme:?}: {role:?} {ratio}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn song(title: &str) -> SongInfo {
         SongInfo {
@@ -3485,7 +3532,7 @@ mod tests {
 
         /// A frame in a window of size `window`.
         fn frame_in(&mut self, window: Vec2, time: f64, events: Vec<Event>) -> Drawn {
-            let theme = PanelTheme::new(&Default::default(), false, window);
+            let theme = PanelTheme::new(None, false, window);
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
                 time: Some(time),
@@ -3501,7 +3548,7 @@ mod tests {
                     playing: false,
                 };
                 let ctx = ui.ctx().clone();
-                let out = self.panel.show(&ctx, &theme, &env);
+                let out = self.panel.show(&ctx, &theme, &Material::default(), &env);
                 for toast in out.toasts {
                     self.toasts.push(toast);
                 }
@@ -3804,6 +3851,7 @@ mod snapshot {
     use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting};
     use crate::export::render::Renderer;
     use crate::player::{Origin as PlayerOrigin, PlayState, PlayerState};
+    use crate::ui::panel_theme::{is_light, theme_named};
     use crate::ui::toasts::Toasts;
     use crate::ui::{classic, ArtView, View};
 
@@ -3858,7 +3906,8 @@ mod snapshot {
     /// lyrics, `performers-timing` shows them in the timing view and `performers-confirm`
     /// asks to remove the saved lyrics.
     /// `ENCORE_LYRICS_PANEL_SIZE=<width>x<height>` sets the size, 1920x1080 by default.
-    /// `ENCORE_LYRICS_PANEL_SONG=<file>` loads the art of that MPD file, and
+    /// `ENCORE_LYRICS_PANEL_COVER=<image file>` or `ENCORE_LYRICS_PANEL_SONG=<MPD file>` gives the
+    /// art, `ENCORE_LYRICS_PANEL_THEME=dark|light|cover` picks the theme, and
     /// `ENCORE_LYRICS_PANEL_TITLE` / `_ARTIST` / `_SECS` describe the song.
     #[test]
     #[ignore = "needs a GPU"]
@@ -4058,9 +4107,14 @@ mod snapshot {
             (w.parse().expect("width"), h.parse().expect("height"))
         });
         let mut r = Renderer::new([w, h]).expect("renderer");
-        let art = env("SONG").map(|_| {
+        let cover = env("COVER").map(|path| {
+            let cover = image::open(path).expect("cover");
+            art::upload(r.ctx(), &song.file, art::cover_images(cover, None))
+        });
+        let art = cover.or_else(|| {
+            env("SONG")?;
             let images = art::load_art_images(&crate::config::Config::from_env(), &song);
-            art::upload(r.ctx(), &song.file, images)
+            Some(art::upload(r.ctx(), &song.file, images))
         });
         let art = ArtView {
             current: art.as_ref(),
@@ -4069,7 +4123,10 @@ mod snapshot {
             artist_colours: false,
             switch: None,
         };
-        let theme = PanelTheme::new(&art.scheme(), true, Vec2::new(w as f32, h as f32));
+        let material = Material::new(art, true);
+        let light = is_light(theme_named("ENCORE_LYRICS_PANEL_THEME"), &art);
+        let window = Vec2::new(w as f32, h as f32);
+        let theme = PanelTheme::new(material.scheme().as_ref(), light, window);
         let mut toasts = Toasts::default();
         let mut pixels = Vec::new();
         for i in 0..20 {
@@ -4104,6 +4161,7 @@ mod snapshot {
                     let out = panel.show(
                         &ctx,
                         &theme,
+                        &material,
                         &Env {
                             provider: &provider,
                             elapsed: Some(elapsed),

@@ -4,7 +4,8 @@
 use egui::emath::Rot2;
 use egui::epaint::{Mesh, Vertex};
 use egui::{
-    Color32, ColorImage, Id, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2,
+    Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Shape, TextureHandle, TextureId,
+    TextureOptions, Vec2,
 };
 
 use super::{cover_rect, with_alpha, ArtView, View, FULL_UV};
@@ -195,7 +196,12 @@ pub fn paint_export_grain(painter: &Painter, rect: Rect, view: &View) {
 
 /// Adds faint static grain over `rect`, breaking up the 8-bit steps of soft gradients.
 pub fn paint_grain(painter: &Painter, rect: Rect) {
-    let ctx = painter.ctx();
+    let (texture, uv) = grain_texture(painter.ctx(), rect);
+    painter.image(texture, rect, uv, Color32::WHITE);
+}
+
+/// The grain of [`paint_grain`] and the part of its tile, repeated, to paint over `rect`.
+pub fn grain_texture(ctx: &Context, rect: Rect) -> (TextureId, Rect) {
     let id = Id::unique("backdrop-grain");
     let texture = ctx
         .data_mut(|d| d.get_temp::<TextureHandle>(id))
@@ -218,7 +224,7 @@ pub fn paint_grain(painter: &Painter, rect: Rect) {
         (rect.min.to_vec2() * scale).to_pos2(),
         (rect.max.to_vec2() * scale).to_pos2(),
     );
-    painter.image(texture.id(), rect, uv, Color32::WHITE);
+    (texture.id(), uv)
 }
 
 fn paint_layers(painter: &Painter, rect: Rect, art: &ArtTextures, t: f32, alpha: f32) {
@@ -308,6 +314,28 @@ mod tests {
         // Neighbours are uncorrelated, so no pattern shows.
         let same = tile.windows(2).filter(|w| w[0] == w[1]).count() as f32;
         assert!((same / tile.len() as f32 - 0.375).abs() < 0.03);
+    }
+
+    #[test]
+    fn grain_covers_every_pixel_with_one_of_the_tile() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(Pos2::new(64.0, 32.0), Vec2::new(320.0, 200.0));
+        let mut painted = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let layer = Painter::new(
+                ui.ctx().clone(),
+                egui::LayerId::background(),
+                Rect::EVERYTHING,
+            );
+            paint_grain(&layer, rect);
+            painted = Some(grain_texture(ui.ctx(), rect));
+        });
+        output.textures_delta.clear();
+        let (texture, uv) = painted.expect("a frame ran");
+        assert_eq!(uv.min, Pos2::new(0.5, 0.25));
+        assert_eq!(uv.size() * GRAIN_TILE as f32, rect.size());
+        let image = Shape::image(texture, rect, uv, Color32::WHITE);
+        assert!(output.shapes.iter().any(|s| s.shape == image));
     }
 
     /// Each layer's square must cover the window at any drift: its inscribed circle has to

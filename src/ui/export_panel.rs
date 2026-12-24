@@ -8,8 +8,8 @@ use egui::emath::GuiRounding;
 use egui::epaint::CornerRadius;
 use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, CursorIcon, Id, Modal, Pos2, Rect, Response, RichText, ScrollArea,
-    Sense, Ui, Vec2,
+    Align, Align2, Color32, CursorIcon, Frame, Id, Modal, Pos2, Rect, Response, RichText,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use encore::genius::Page;
 use encore::lyrics::{LyricLine, Lyrics, LyricsState, SongKey};
@@ -17,8 +17,8 @@ use encore::lyrics::{LyricLine, Lyrics, LyricsState, SongKey};
 use super::fonts::TextLook;
 use super::kit::{
     self, body_font, button, card, chip, control_font, heading, hit, muted, row, row_label,
-    small_font, switch_cell, title_font, Emphasis, ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS,
-    GAP_L, GAP_M, GAP_S,
+    small_font, switch_cell, title_font, Emphasis, Material, ACTION_HEIGHT, CONTROL_HEIGHT,
+    CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
 };
 use super::panel_theme::PanelTheme;
 use super::{with_alpha, SongLyrics};
@@ -77,7 +77,7 @@ const SLIDER_TICKS: [f32; 2] = [8.0, 13.0];
 const HANDLE_RADIUS: f32 = 8.0;
 const HANDLE_REACH: f32 = 14.0;
 /// Opacity of the scrim over the layout.
-const BACKDROP: f32 = 130.0 / 255.0;
+const BACKDROP: f32 = 160.0 / 255.0;
 
 /// Clip range for lyric lines `first..=last`: from just before the first line to the start of
 /// the line after the last one, the song end, or a few seconds past the last line.
@@ -413,7 +413,7 @@ impl ExportPanel {
             notes_on: true,
             scroll_to: None,
             list_extra: 0.0,
-            theme: PanelTheme::PLAIN,
+            theme: PanelTheme::default(),
         };
         if let Some((start, end)) = marks.range(panel.song.duration) {
             panel.start = start;
@@ -582,38 +582,42 @@ impl ExportPanel {
             .sum()
     }
 
-    /// Draws the dialog over everything else in the colours of `theme`; `formats` and `quality`
-    /// are the session's choices.
+    /// Draws the dialog over everything else in the colours of `theme`, on a base made of
+    /// `material`; `formats` and `quality` are the session's choices.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         theme: &PanelTheme,
+        material: &Material<'_>,
         formats: &mut Vec<Aspect>,
         quality: &mut Quality,
     ) -> PanelResult {
         self.theme = *theme;
-        theme.scope(ctx, || self.show_modal(ctx, formats, quality))
+        theme.scope(ctx, || self.show_modal(ctx, material, formats, quality))
     }
 
     fn show_modal(
         &mut self,
         ctx: &egui::Context,
+        material: &Material<'_>,
         formats: &mut Vec<Aspect>,
         quality: &mut Quality,
     ) -> PanelResult {
         let t = self.theme;
         let modal = Modal::new(Id::unique("export-panel"))
-            .frame(kit::window_frame(&t))
+            .frame(Frame::NONE)
             .backdrop_color(with_alpha(t.scrim, BACKDROP))
             .show(ctx, |ui| {
-                let width = t
-                    .px(PANEL_WIDTH)
-                    .min(ctx.content_rect().width() - t.px(WINDOW_ROOM))
-                    .max(t.px(MIN_WIDTH))
-                    .round_ui();
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = Vec2::new(t.px(GAP_S), 0.0);
-                self.contents(ui, formats, quality)
+                kit::window(ui, &t, material, |ui| {
+                    let width = t
+                        .px(PANEL_WIDTH)
+                        .min(ctx.content_rect().width() - t.px(WINDOW_ROOM))
+                        .max(t.px(MIN_WIDTH))
+                        .round_ui();
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = Vec2::new(t.px(GAP_S), 0.0);
+                    self.contents(ui, formats, quality)
+                })
             });
         if modal.should_close() {
             return PanelResult::Close;
@@ -891,11 +895,7 @@ impl ExportPanel {
                 ui.label(muted(&t, &note, small_font(&t)));
             }
             if let Some(msg) = verdict.message() {
-                ui.label(
-                    RichText::new(msg)
-                        .font(small_font(&t))
-                        .color(with_alpha(t.warning, 0.9)),
-                );
+                ui.label(RichText::new(msg).font(small_font(&t)).color(t.warning));
             }
         });
     }
@@ -926,7 +926,7 @@ impl ExportPanel {
             let mut job = LayoutJob::simple(
                 text.to_owned(),
                 body_font(&t),
-                with_alpha(t.heading, 0.5),
+                t.muted,
                 rect.width() - t.px(MESSAGE_ROOM),
             );
             job.halign = Align::Center;
@@ -1048,21 +1048,20 @@ impl ExportPanel {
         }
 
         let painter = ui.painter();
-        let label_color = with_alpha(t.heading, 0.45);
         let [first, last] = labels;
         painter.text(
             Pos2::new(rect.left(), cy),
             Align2::LEFT_CENTER,
             first,
             label_font.clone(),
-            label_color,
+            t.muted,
         );
         painter.text(
             Pos2::new(rect.right(), cy),
             Align2::RIGHT_CENTER,
             last,
             label_font,
-            label_color,
+            t.muted,
         );
         painter.rect_filled(bar, half, t.layer(28));
         for line in self.synced().unwrap_or_default() {
@@ -1074,7 +1073,7 @@ impl ExportPanel {
             let color = if inside { t.wash(150) } else { t.layer(60) };
             painter.line_segment(
                 SLIDER_TICKS.map(|y| Pos2::new(x, cy + t.px(y))),
-                kit::hairline(&t, color),
+                Stroke::new(t.px(1.0), color),
             );
         }
         let middle = active == Some(Grab::Middle);
@@ -1171,7 +1170,7 @@ fn line_row(
     let color = if selected.is_some() {
         t.heading
     } else {
-        with_alpha(t.heading, 0.55)
+        t.muted
     };
     let galley = ui.painter().layout(
         text.to_owned(),
@@ -1191,8 +1190,8 @@ fn line_row(
             sw: if bottom { radius.sw } else { 0 },
             se: if bottom { radius.se } else { 0 },
         };
-        let fill = if response.hovered() { 34 } else { 26 };
-        painter.rect_filled(rect, radius, t.wash(fill));
+        let lit = if response.hovered() { 1.0 } else { 0.0 };
+        painter.rect_filled(rect, radius, t.lit(t.selected, lit));
     } else if response.hovered() {
         painter.rect_filled(rect, radius, t.layer(10));
     }
@@ -1201,7 +1200,7 @@ fn line_row(
         Align2::LEFT_TOP,
         super::fmt_time(line.time),
         small_font(t),
-        with_alpha(t.heading, 0.4),
+        t.quiet(selected.is_some()),
     );
     painter.galley(
         Pos2::new(rect.left() + text_left, rect.top() + pad.y),
@@ -1540,9 +1539,10 @@ mod tests {
                     ..Default::default()
                 };
                 let mut output = self.ctx.run_ui(input, |ui| {
-                    let theme = PanelTheme::new(&Default::default(), false, self.window);
+                    let theme = PanelTheme::new(None, false, self.window);
                     let (mut formats, mut quality) = (formats.to_vec(), Quality::default());
-                    panel.show(ui.ctx(), &theme, &mut formats, &mut quality);
+                    let material = Material::default();
+                    panel.show(ui.ctx(), &theme, &material, &mut formats, &mut quality);
                 });
                 output.textures_delta.clear();
                 shapes = output.shapes.into_iter().map(|s| s.shape).collect();
@@ -1874,6 +1874,7 @@ mod snapshot {
     use super::*;
     use crate::export::render::Renderer;
     use crate::player::{Origin, PlayState, PlayerState};
+    use crate::ui::panel_theme::{is_light, theme_named};
     use crate::ui::toasts::{Progress, Toast, Toasts};
     use crate::ui::{classic, shortcuts, ArtView, View};
 
@@ -1881,9 +1882,10 @@ mod snapshot {
     /// `ENCORE_EXPORT_PANEL_SNAPSHOT`, or `export-panel.png` in the temp folder.
     /// `ENCORE_EXPORT_PANEL_STYLE=<layout id>` picks a style other than Vibrant, and
     /// `ENCORE_EXPORT_PANEL_LYRICS=none` shows a song without lyrics.
-    /// `ENCORE_EXPORT_PANEL_SONG=<file>` loads the art of that MPD file, which the layout and
-    /// the panel take their colours from; `ENCORE_EXPORT_PANEL_TINT=off` turns album colours
-    /// off. `ENCORE_EXPORT_PANEL_SHORTCUTS=on` draws the shortcuts overlay instead of the panel.
+    /// `ENCORE_EXPORT_PANEL_COVER=<image file>` or `ENCORE_EXPORT_PANEL_SONG=<MPD file>` gives the
+    /// art, which the layout and the panel take their colours from;
+    /// `ENCORE_EXPORT_PANEL_TINT=off` turns album colours off, and
+    /// `ENCORE_EXPORT_PANEL_THEME=dark|light|cover` picks the theme. `ENCORE_EXPORT_PANEL_SHORTCUTS=on` draws the shortcuts overlay instead of the panel.
     /// `ENCORE_EXPORT_PANEL_DISPLAY_FONT` sets the layout in another display font, given as a
     /// display font list entry. `ENCORE_EXPORT_PANEL_NOTES` adds 16:9 to the sizes and is what is
     /// known about the Genius notes: `on` or `off` for a page with the switch on or off,
@@ -2007,9 +2009,14 @@ mod snapshot {
             let font = crate::ui::fonts::resolve(&spec).expect("display font");
             crate::ui::fonts::install(r.ctx(), &font, None);
         }
-        let art = art_song.map(|s| {
-            let images = art::load_art_images(&crate::config::Config::from_env(), &s);
-            art::upload(r.ctx(), &s.file, images)
+        let cover = std::env::var_os("ENCORE_EXPORT_PANEL_COVER").map(|path| {
+            let cover = image::open(path).expect("cover");
+            art::upload(r.ctx(), "x.flac", art::cover_images(cover, None))
+        });
+        let art = cover.or_else(|| {
+            let song = art_song?;
+            let images = art::load_art_images(&crate::config::Config::from_env(), &song);
+            Some(art::upload(r.ctx(), &song.file, images))
         });
         let art = ArtView {
             current: art.as_ref(),
@@ -2018,7 +2025,10 @@ mod snapshot {
             artist_colours: false,
             switch: None,
         };
-        let theme = PanelTheme::new(&art.scheme(), tint, Vec2::new(w as f32, h as f32));
+        let material = Material::new(art, tint);
+        let light = is_light(theme_named("ENCORE_EXPORT_PANEL_THEME"), &art);
+        let window = Vec2::new(w as f32, h as f32);
+        let theme = PanelTheme::new(material.scheme().as_ref(), light, window);
         let mut pixels = Vec::new();
         for i in 0..15 {
             let px = r
@@ -2048,9 +2058,9 @@ mod snapshot {
                     classic::draw(ui, &view);
                     let ctx = ui.ctx().clone();
                     if shortcuts {
-                        shortcuts::draw(&ctx, true, &theme);
+                        shortcuts::draw(&ctx, true, &theme, &material);
                     } else {
-                        panel.show(&ctx, &theme, &mut formats, &mut quality);
+                        panel.show(&ctx, &theme, &material, &mut formats, &mut quality);
                         toasts.show(&ctx, &theme, Some(&progress));
                     }
                 })

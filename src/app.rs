@@ -14,8 +14,9 @@ use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
 use crate::ui::export_panel::{ExportPanel, LiveLook, Marks, PanelResult, SongNotes};
 use crate::ui::fonts::{self, DisplayFonts, TextLook};
 use crate::ui::handwritten::is_wide;
+use crate::ui::kit::Material;
 use crate::ui::lyrics_panel::{self, LyricsPanel};
-use crate::ui::panel_theme::PanelTheme;
+use crate::ui::panel_theme::{is_light, PanelTheme, ThemeSwitch};
 use crate::ui::toasts::{Progress, Toast, Toasts};
 use crate::ui::{self, ArtView, ColourSource, SongLyrics, View};
 
@@ -308,6 +309,17 @@ fn song_notes(genius: &Genius, song: &SongInfo, lyrics: &LyricsState) -> SongNot
     }
 }
 
+/// The art to draw, with its cross-fade and the source of its colours.
+fn art_view<'a>(art: &'a ArtLoader, source: &ColourSource) -> ArtView<'a> {
+    ArtView {
+        current: art.current(),
+        previous: art.previous(),
+        fade: art.fade(),
+        artist_colours: source.artist(),
+        switch: source.switch(Instant::now()),
+    }
+}
+
 pub struct App {
     config: Config,
     player: Player,
@@ -346,6 +358,8 @@ pub struct App {
     export_job: Option<ExportJob>,
     export_queue: VecDeque<ExportRequest>,
     toasts: Toasts,
+    /// Whether the panels are light or dark, with the blend after that changes.
+    theme_switch: ThemeSwitch,
     show_shortcuts: bool,
     lyrics_panel: Option<LyricsPanel>,
     pending_seek: Option<PendingSeek>,
@@ -397,6 +411,7 @@ impl App {
         );
 
         let toasts = Toasts::default();
+        let light = is_light(config.window_theme, &ArtView::default());
 
         Self {
             colour_source: ColourSource::new(config.artist_bg(config.layout)),
@@ -428,6 +443,7 @@ impl App {
             export_job: None,
             export_queue: VecDeque::new(),
             toasts,
+            theme_switch: ThemeSwitch::new(light),
             show_shortcuts: false,
             lyrics_panel: None,
             pending_seek: None,
@@ -645,9 +661,11 @@ impl App {
         let lyrics = self.song_lyrics(panel.song());
         panel.refresh_lyrics(&lyrics, elapsed);
         panel.refresh_notes(song_notes(&self.genius, panel.song(), panel.lyrics()));
+        let material = Material::new(art_view(&self.art, &self.colour_source), self.tint);
         match panel.show(
             ctx,
             theme,
+            &material,
             &mut self.export_formats,
             &mut self.export_quality,
         ) {
@@ -681,7 +699,7 @@ impl App {
             lyrics_visible: self.lyrics_enabled,
             playing: state.state == PlayState::Playing,
         };
-        let out = panel.show(ctx, theme, &env);
+        let out = panel.show(ctx, theme, &self.material(), &env);
         for toast in out.toasts {
             self.toasts.push(toast);
         }
@@ -799,20 +817,23 @@ impl App {
     }
 
     fn art_view(&self) -> ArtView<'_> {
-        ArtView {
-            current: self.art.current(),
-            previous: self.art.previous(),
-            fade: self.art.fade(),
-            artist_colours: self.colour_source.artist(),
-            switch: self.colour_source.switch(Instant::now()),
-        }
+        art_view(&self.art, &self.colour_source)
     }
 
-    /// Colours and scale of the panels, following the album colours with their cross-fade and
-    /// the size of the window.
-    fn panel_theme(&self, ctx: &egui::Context) -> PanelTheme {
+    /// What the panels' surfaces are made of.
+    fn material(&self) -> Material<'_> {
+        Material::new(self.art_view(), self.tint)
+    }
+
+    /// Colours and scale of the panels, following the cover's colours with their cross-fade, the
+    /// theme setting and the size of the window.
+    fn panel_theme(&mut self, ctx: &egui::Context) -> PanelTheme {
         let window = ctx.content_rect().size();
-        PanelTheme::new(&self.art_view().scheme(), self.tint, window)
+        let scheme = self.material().scheme();
+        let light = is_light(self.config.window_theme, &self.art_view());
+        self.theme_switch.theme(light, Instant::now(), |light| {
+            PanelTheme::new(scheme.as_ref(), light, window)
+        })
     }
 
     /// Everything the layout draws but the notes, which depend on the rest.
@@ -987,7 +1008,7 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame().show(ui, |ui| self.draw_layout(ui, &state, &lyrics));
         // Clicking the overlay closes it.
         let theme = self.panel_theme(&ctx);
-        if ui::shortcuts::draw(&ctx, self.show_shortcuts, &theme) {
+        if ui::shortcuts::draw(&ctx, self.show_shortcuts, &theme, &self.material()) {
             self.show_shortcuts = false;
         }
 
@@ -1005,7 +1026,10 @@ impl eframe::App for App {
             }
         }
 
-        let fading = self.art.fade() < 1.0 || self.colour_source.switch(Instant::now()).is_some();
+        let now = Instant::now();
+        let fading = self.art.fade() < 1.0
+            || self.colour_source.switch(now).is_some()
+            || self.theme_switch.blend(now).is_some();
         let overlays = self.export_panel.is_some()
             || self.lyrics_panel.is_some()
             || self.show_shortcuts

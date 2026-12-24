@@ -14,6 +14,7 @@ lyrics_writing = "live"     # ahead | highlight | live
 motion = true
 artist_bg = true            # unset: on for Encore Classic, off for the others
 tint = true
+window_theme = "cover"      # dark | light | cover
 skip_buttons = true
 clock = true                # date and clock overlay at startup
 export_dir = "~/Videos/encore"
@@ -50,6 +51,7 @@ Environment variables override the [configuration file](#configuration-file). Th
 | `ENCORE_MOTION` | `on` or `off`: the moving backdrop, and in the Handwritten layout the writing of the lyrics and the drawings before the first line and in place of missing Genius notes. Defaults to `on`. |
 | `ENCORE_ARTIST_BG` | `on` or `off`: the artist background in every layout that can show it (Blend and Handwritten always use the cover). Defaults to on for the Encore Classic layout and off for the others. |
 | `ENCORE_TINT` | `on` or `off`: [album colours](layouts.md#album-colours) for text, icons and bars. Defaults to `on`. |
+| `ENCORE_WINDOW_THEME` | `dark`, `light` or `cover` (light while the song's cover is bright, otherwise dark): the look of the panels and notifications. The layouts and exported clips do not follow it. Defaults to `dark`. |
 | `ENCORE_SKIP_BUTTONS` | `on` or `off`: previous/next buttons beside the Encore Classic layout's progress bar. Defaults to `on`. |
 | `ENCORE_LYRICS_ALIGN` | `left`, `center`, `right` or `right-left` (the right-hand column with left-aligned lines): alignment of the lyrics in the Encore Classic and Blend layouts. Defaults to `right` in both. |
 | `ENCORE_LYRICS_FLOW` | `classic`, `stacked` or `scrolling`: how synced lyrics move in the Encore Classic and Blend layouts. Defaults to `stacked`. |

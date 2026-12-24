@@ -73,6 +73,10 @@ const STARTER: &str = r#"# Encore configuration.
 # Text, icons and bars take their colours from the album art.
 # tint = true
 
+# Look of the panels and notifications: "dark", "light" or "cover" (light while the song's cover is
+# bright, otherwise dark).
+# window_theme = "dark"
+
 # Previous and next buttons beside the Encore Classic layout's progress bar.
 # skip_buttons = true
 
@@ -198,6 +202,11 @@ const TOP_KEYS: &[(&str, &str, Kind)] = &[
     ("motion", "ENCORE_MOTION", Kind::Bool),
     ("artist_bg", "ENCORE_ARTIST_BG", Kind::Bool),
     ("tint", "ENCORE_TINT", Kind::Bool),
+    (
+        "window_theme",
+        "ENCORE_WINDOW_THEME",
+        Kind::Choice(&["dark", "light", "cover"]),
+    ),
     ("skip_buttons", "ENCORE_SKIP_BUTTONS", Kind::Bool),
     ("clock", "ENCORE_CLOCK", Kind::Bool),
     ("export_dir", "ENCORE_EXPORT_DIR", Kind::Text),
@@ -378,6 +387,7 @@ mod tests {
             motion = false
             artist_bg = true
             tint = false
+            window_theme = "Cover"
             skip_buttons = false
             clock = false
             export_dir = "~/clips"
@@ -406,6 +416,7 @@ mod tests {
             ("ENCORE_MOTION", "off"),
             ("ENCORE_ARTIST_BG", "on"),
             ("ENCORE_TINT", "off"),
+            ("ENCORE_WINDOW_THEME", "cover"),
             ("ENCORE_SKIP_BUTTONS", "off"),
             ("ENCORE_CLOCK", "off"),
             ("ENCORE_EXPORT_DIR", "~/clips"),

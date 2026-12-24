@@ -4,15 +4,15 @@
 use egui::emath::GuiRounding;
 use egui::{
     Align2, Color32, CursorIcon, Frame, Id, Painter, Pos2, Rect, Response, RichText, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2,
+    TextEdit, Ui, Vec2,
 };
 
 use super::super::panel_theme::PanelTheme;
 use super::super::widgets::lerp;
 use super::super::with_alpha;
 use super::{
-    body_font, control_font, hairline, margin, ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS,
-    GAP_L, GAP_M, GAP_S,
+    body_font, control_font, fill_accent, margin, raised, ACTION_HEIGHT, CONTROL_HEIGHT,
+    CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
 };
 
 /// How long a control takes to show that it is hovered, pressed or selected, in seconds.
@@ -98,12 +98,10 @@ pub fn chip(ui: &mut Ui, t: &PanelTheme, text: &str, on: bool, enabled: bool) ->
     let painter = ui.painter();
     let radius = t.px(CONTROL_RADIUS);
     let color = if enabled {
-        let off = t.layer(glow(10, 22, lit));
-        let fill = off.lerp_to_gamma(with_alpha(t.accent, lerp(0.92, 1.0, lit)), on_t);
-        painter.rect_filled(rect, radius, fill);
-        let outline = hairline(t, with_alpha(t.layer(30), 1.0 - on_t));
-        painter.rect_stroke(rect, radius, outline, StrokeKind::Inside);
-        with_alpha(t.heading, 0.8).lerp_to_gamma(t.on_accent, on_t)
+        painter.extend(raised(t, rect, radius, t.lit(t.control, lit)));
+        let on = with_alpha(t.lit_accent(t.accent, lit), on_t);
+        painter.rect_filled(rect, radius, on);
+        t.text.lerp_to_gamma(t.on_accent, on_t)
     } else {
         painter.rect_filled(rect, radius, t.disabled_fill(on));
         t.disabled_text()
@@ -131,17 +129,26 @@ pub fn switch_cell(
     let (rect, response) = hit(ui, Vec2::new(width, t.px(CONTROL_HEIGHT)), enabled);
     let lit = lit(ui, &response, enabled);
     let on_t = ui.ctx().animate_bool_with_time(response.id, on, EASE);
-    let (text, track, knob) = if enabled {
-        let off = t.layer(glow(40, 56, lit));
-        (
-            with_alpha(t.heading, lerp(0.9, 1.0, lit)),
-            off.lerp_to_gamma(with_alpha(t.accent, 0.9), on_t),
-            if on_t > 0.5 { t.on_accent } else { t.heading },
-        )
-    } else {
-        (t.disabled_text(), t.disabled_fill(on), t.disabled_text())
-    };
     let painter = ui.painter();
+    let size = SWITCH * t.scale;
+    let place = Align2::RIGHT_CENTER.align_size_within_rect(size, rect);
+    let radius = size.y / 2.0;
+    let (text, knob) = if enabled {
+        let track = t.switch_track(lit);
+        painter.rect_filled(place, radius, track);
+        if on_t > 0.0 {
+            let mut painter = painter.clone();
+            painter.multiply_opacity(on_t);
+            fill_accent(&painter, t, place, radius, lit);
+        }
+        let knob = t.switch_knob().lerp_to_gamma(t.on_accent, on_t);
+        (t.text.lerp_to_gamma(t.heading, lit), knob)
+    } else {
+        let track = t.disabled_fill(on);
+        painter.rect_filled(place, radius, track);
+        let text = t.disabled_text();
+        (text, text.lerp_to_gamma(track, 0.4))
+    };
     painter.text(
         rect.left_center(),
         Align2::LEFT_CENTER,
@@ -149,9 +156,6 @@ pub fn switch_cell(
         body_font(t),
         text,
     );
-    let size = SWITCH * t.scale;
-    let place = Align2::RIGHT_CENTER.align_size_within_rect(size, rect);
-    painter.rect_filled(place, size.y / 2.0, track);
     let x = place.left() + size.y / 2.0 + on_t * (size.x - size.y);
     painter.circle_filled(Pos2::new(x, place.center().y), t.px(KNOB_RADIUS), knob);
     response
@@ -184,18 +188,28 @@ pub fn button(
     let size = Vec2::new(2.0 * pad + lead + galley.size().x, t.px(ACTION_HEIGHT));
     let (rect, response) = hit(ui, size, enabled);
     let lit = lit(ui, &response, enabled);
-    let (fill, color) = match (emphasis, enabled) {
-        (Emphasis::Quiet, true) => (t.layer(glow(0, 14, lit)), t.heading),
-        (Emphasis::Quiet, false) => (Color32::TRANSPARENT, t.disabled_text()),
-        (_, false) => (
-            t.disabled_fill(emphasis == Emphasis::Primary),
-            t.disabled_text(),
-        ),
-        (Emphasis::Primary, true) => (with_alpha(t.accent, lerp(0.9, 1.0, lit)), t.on_accent),
-        (Emphasis::Secondary, true) => (t.wash(glow(16, 30, lit)), t.heading),
-    };
     let painter = ui.painter();
-    painter.rect_filled(rect, t.px(CONTROL_RADIUS), fill);
+    let radius = t.px(CONTROL_RADIUS);
+    let color = match (emphasis, enabled) {
+        (Emphasis::Quiet, true) => {
+            painter.rect_filled(rect, radius, t.layer(glow(0, 14, lit)));
+            t.heading
+        }
+        (Emphasis::Quiet, false) => t.disabled_text(),
+        (_, false) => {
+            let fill = t.disabled_fill(emphasis == Emphasis::Primary);
+            painter.rect_filled(rect, radius, fill);
+            t.disabled_text()
+        }
+        (Emphasis::Primary, true) => {
+            fill_accent(painter, t, rect, radius, lit);
+            t.on_accent
+        }
+        (Emphasis::Secondary, true) => {
+            painter.extend(raised(t, rect, radius, t.lit(t.control, lit)));
+            t.heading
+        }
+    };
     let left = rect.left_center() + Vec2::new(pad, 0.0);
     if let Some(icon) = icon {
         let side = Vec2::splat(t.px(LEAD_ICON));
@@ -244,13 +258,15 @@ pub fn nudge(
 ) -> Response {
     let response = hit_at(ui, rect, id, enabled);
     let lit = lit(ui, &response, enabled);
-    let (fill, color) = if enabled {
-        (t.wash(glow(20, 36, lit)), t.heading)
-    } else {
-        (t.disabled_fill(false), t.disabled_text())
-    };
     let painter = ui.painter();
-    painter.rect_filled(rect, t.px(CONTROL_RADIUS), fill);
+    let radius = t.px(CONTROL_RADIUS);
+    let color = if enabled {
+        painter.extend(raised(t, rect, radius, t.lit(t.control, lit)));
+        t.heading
+    } else {
+        painter.rect_filled(rect, radius, t.disabled_fill(false));
+        t.disabled_text()
+    };
     let side = Vec2::splat(t.px(ICON));
     icon(painter, Rect::from_center_size(rect.center(), side), color);
     response
@@ -266,18 +282,14 @@ pub fn field(
     width: f32,
 ) -> Response {
     let stroke = if ui.memory(|m| m.has_focus(id)) {
-        Stroke::new(t.px(1.5), with_alpha(t.accent, 0.9))
+        Stroke::new(t.px(1.5), t.accent)
     } else {
-        hairline(t, t.layer(48))
+        Stroke::NONE
     };
     let font = body_font(t);
     TextEdit::singleline(text)
         .id(id)
-        .hint_text(
-            RichText::new(hint)
-                .font(font.clone())
-                .color(with_alpha(t.heading, 0.4)),
-        )
+        .hint_text(RichText::new(hint).font(font.clone()).color(t.muted))
         .font(font)
         .text_color(t.heading)
         .desired_width(width)
@@ -285,7 +297,7 @@ pub fn field(
         .align(Align2::LEFT_CENTER)
         .frame(
             Frame::new()
-                .fill(t.layer(5))
+                .fill(t.control)
                 .stroke(stroke)
                 .corner_radius(t.px(CONTROL_RADIUS))
                 .inner_margin(margin(t, GAP_L, 0.0)),

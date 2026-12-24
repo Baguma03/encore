@@ -1,66 +1,161 @@
 //! Colours and scale of the panels drawn over the layouts (the shortcuts overlay, the clip export
-//! panel, the lyrics manager, the notifications): a dark card subtly tinted towards the cover's
-//! hue, with the layout's pastel for headings and the scheme's primary colour as the accent. With
-//! album colours off it is the neutral grey look.
+//! panel, the lyrics manager, the notifications): opaque surfaces in a few steps of lightness,
+//! tinted with the cover's hue, dark or light, with the cover's colour as the accent. Without a
+//! cover, or with album colours off, they are neutral grey.
+
+use std::time::Instant;
 
 use egui::emath::GuiRounding;
-use egui::{Color32, Context, CornerRadius, Stroke, Style, Vec2, Visuals};
+use egui::{Color32, Context, CornerRadius, Shadow, Stroke, Style, Vec2, Visuals};
 
-use super::scheme::{ensure_contrast, from_hsl, mix, to_hsl, Scheme};
-use super::with_alpha;
+use super::scheme::{ensure_contrast, from_hsl, luminance, mix, to_hsl, Scheme};
+use super::widgets::lerp;
+use super::{with_alpha, ArtView};
+use crate::art::ART_FADE;
+use crate::config::WindowTheme;
 
-/// Opacity of the card's fill over the dimmed layout.
-const SURFACE_ALPHA: u8 = 242;
-/// HSL lightness of the tinted card, as dark as the neutral one.
-const SURFACE_LIGHTNESS: f32 = 0.115;
-/// Share of the primary colour's saturation the card keeps, and its ceiling: enough to
-/// recognise the hue, never a coloured slab.
-const SURFACE_SATURATION: f32 = 0.45;
-const SURFACE_MAX_SATURATION: f32 = 0.3;
+/// Opacity of the gradient to the foot's colour at the bottom of the base.
+pub const FOOT: f32 = 0.5;
 
-/// Weight of the heading colour in each text role, the rest being the card.
-const TEXT_WEIGHT: f32 = 0.9;
-const BODY_WEIGHT: f32 = 0.79;
-const OUTLINE_WEIGHT: f32 = 0.74;
-const MUTED_WEIGHT: f32 = 0.47;
+/// The brightest grey that a cover's texture reads as under the tint of dark panels.
+pub const BRIGHTEST_TEXEL: u8 = 100;
 
-/// WCAG contrast ratios each role keeps against the card.
+/// What sets dark and light panels apart. Lightness and saturation are those of HSL.
+struct Mode {
+    /// Lightness of the levels: the base at its top and at its foot, the lists and text boxes let
+    /// into a card, the cards, and the controls on them.
+    base: f32,
+    foot: f32,
+    recess: f32,
+    card: f32,
+    control: f32,
+    /// Saturation of the base at its top, of its foot and of the other levels, for a cover full of
+    /// colour.
+    base_saturation: f32,
+    foot_saturation: f32,
+    saturation: f32,
+    /// Opacity of the base's colour over the cover, and the darkest and the lightest grey that the
+    /// cover's texture can have under it.
+    tint: f32,
+    texels: [u8; 2],
+    /// Weight of the heading colour in each text role, the rest being the card.
+    text: f32,
+    body: f32,
+    muted: f32,
+    outline: f32,
+    /// Lightness of the accent for a grey cover and for one full of colour, and its saturation for
+    /// the latter.
+    accent: [f32; 2],
+    accent_saturation: f32,
+    /// Contrast of the accent, a fill under text and a colour of its own.
+    accent_contrast: f32,
+    /// How much lighter the other end of the accent's gradient is, or darker.
+    accent_step: f32,
+    warning: Color32,
+}
+
+const DARK: Mode = Mode {
+    base: 0.085,
+    foot: 0.1,
+    recess: 0.115,
+    card: 0.14,
+    control: 0.175,
+    base_saturation: 0.55,
+    foot_saturation: 0.85,
+    saturation: 0.48,
+    tint: 0.62,
+    texels: [0, BRIGHTEST_TEXEL],
+    text: 0.9,
+    body: 0.79,
+    muted: 0.55,
+    outline: 0.74,
+    accent: [0.92, 0.68],
+    accent_saturation: 0.85,
+    accent_contrast: 6.0,
+    accent_step: 0.07,
+    warning: Color32::from_rgb(240, 190, 100),
+};
+
+const LIGHT: Mode = Mode {
+    base: 0.91,
+    foot: 0.89,
+    recess: 0.93,
+    card: 0.955,
+    control: 0.985,
+    base_saturation: 0.35,
+    foot_saturation: 0.75,
+    saturation: 0.6,
+    tint: 0.84,
+    texels: [0, 255],
+    text: 0.92,
+    body: 0.82,
+    muted: 0.66,
+    outline: 0.7,
+    accent: [0.2, 0.42],
+    accent_saturation: 0.85,
+    accent_contrast: 4.5,
+    accent_step: -0.07,
+    warning: Color32::from_rgb(170, 84, 0),
+};
+
+/// Saturation of a cover's primary colour from which on the panels show its hue clearly. Much less
+/// is the tinge of a grey cover, which stays grey.
+const VIVID_KNEE: f32 = 0.11;
+/// Saturation of a cover's primary colour from which on it counts as full of colour.
+const VIVID_FULL: f32 = 0.5;
+/// How far the hues of the accent's two tones are apart, in degrees.
+const ACCENT_TURN: f32 = 14.0;
+
+/// WCAG contrast ratios each role keeps against every surface it can be on.
 const HEADING_CONTRAST: f32 = 9.0;
 const TEXT_CONTRAST: f32 = 7.0;
 const BODY_CONTRAST: f32 = 4.5;
-/// Hints and separators: about the neutral grey's contrast.
+/// Hints and separators.
 const MUTED_CONTRAST: f32 = 3.5;
 const OUTLINE_CONTRAST: f32 = 3.0;
-/// The accent is a fill under text and a colour of its own, so it stays clearly visible.
-const ACCENT_CONTRAST: f32 = 6.0;
 const ON_ACCENT_CONTRAST: f32 = 4.5;
 /// Text of a control that cannot be used, against the control's fill.
 const DISABLED_CONTRAST: f32 = 3.0;
 
-/// Weight of the heading colour in the fill of a disabled control, the rest being the card: at
-/// rest, and when it is selected or a primary button.
+/// How far the fill of a disabled control is from the card to the controls that can be used, in dark
+/// panels, and the weight of the heading colour in it in light ones, the rest being the card.
+const DISABLED_STEP: f32 = 0.5;
 const DISABLED_WEIGHT: f32 = 0.08;
-const DISABLED_ON_WEIGHT: f32 = 0.18;
+/// Weight of the heading colour when the control is selected or a primary button, in dark and in
+/// light panels.
+const DISABLED_ON_WEIGHT: [f32; 2] = [0.07, 0.18];
+/// Weight of the accent in a selection in dark panels, the rest being the controls' level.
+const SELECTED_WEIGHT: f32 = 0.09;
+/// Lightness of a selection in light panels, and its saturation for a cover full of colour: level
+/// with the base, and more of the cover's hue than any other level has.
+const SELECTED_LIGHTNESS: f32 = 0.9;
+const SELECTED_SATURATION: f32 = 0.8;
+/// Weight of [`glare`] in a control under the pointer: filled with a level, and with the accent.
+const LIT_WEIGHT: f32 = 0.05;
+const LIT_ACCENT_WEIGHT: f32 = 0.12;
+/// Weight of white in the top edge of a surface, in dark and in light panels.
+const EDGE_WEIGHT: [f32; 2] = [0.08, 0.7];
 
 /// The window size that the panels' sizes are given for, and the most they grow by.
 const REFERENCE: Vec2 = Vec2::new(1920.0, 1080.0);
 const MAX_SCALE: f32 = 2.0;
 
-const AMBER: Color32 = Color32::from_rgb(240, 190, 100);
-
-/// Colour roles shared by every panel. Opaque unless noted; translucent layers come from
+/// Colour roles shared by every panel, all opaque; translucent layers come from
 /// [`PanelTheme::layer`] and [`PanelTheme::wash`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelTheme {
     /// Dims the layout behind a panel; each panel applies its own opacity.
     pub scrim: Color32,
-    /// Card fill, slightly translucent.
-    pub surface: Color32,
-    /// Card outline, translucent.
-    pub border: Color32,
-    /// Light colour behind [`PanelTheme::layer`]: raised fills, hover states and tracks.
-    pub glow: Color32,
-    /// Titles, headings and values: the layout's pastel.
+    /// The levels from the lowest up: the tint of a window's base at its top and at its foot, the
+    /// lists and text boxes let into a card, the cards and notifications, and the controls.
+    pub base: Color32,
+    pub foot: Color32,
+    pub recess: Color32,
+    pub card: Color32,
+    pub control: Color32,
+    /// Fill of what is selected in a list: a search result, the current lyrics, a clip's lines.
+    pub selected: Color32,
+    /// Titles, headings and values.
     pub heading: Color32,
     /// Key caps, icons and other text that is not a heading.
     pub text: Color32,
@@ -68,49 +163,137 @@ pub struct PanelTheme {
     pub body: Color32,
     /// Hints, separators and other quiet text.
     pub muted: Color32,
-    /// Key cap and input borders.
+    /// Key cap borders.
     pub outline: Color32,
-    /// Primary buttons, selected chips, switches that are on, slider fills and handles.
+    /// Selected chips, slider fills and handles, and text of the current item.
     pub accent: Color32,
-    /// Text and icons on `accent`.
+    /// The accent's gradient from top to bottom; one of the two is `accent`.
+    pub accent_tones: [Color32; 2],
+    /// Text and icons on `accent` and its gradient.
     pub on_accent: Color32,
     /// Warnings, such as a range that cannot be exported.
     pub warning: Color32,
+    /// 0 for dark panels, 1 for light ones, and between them during a blend.
+    pub light: f32,
     /// Factor from the sizes of a 1920×1080 window to those of the current one; applied by
     /// [`PanelTheme::px`].
     pub scale: f32,
 }
 
-impl PanelTheme {
-    /// The neutral grey look, for album colours turned off.
-    pub const PLAIN: Self = Self {
-        scrim: Color32::BLACK,
-        surface: Color32::from_rgba_premultiplied(27, 27, 29, SURFACE_ALPHA),
-        border: Color32::from_rgba_premultiplied(16, 16, 16, 16),
-        glow: Color32::WHITE,
-        heading: Color32::WHITE,
-        text: Color32::from_gray(228),
-        body: Color32::from_gray(200),
-        muted: Color32::from_gray(120),
-        outline: Color32::from_gray(190),
-        accent: Color32::WHITE,
-        on_accent: Color32::from_rgb(20, 20, 24),
-        warning: AMBER,
-        scale: 1.0,
-    };
+impl Default for PanelTheme {
+    /// The dark neutral look at the scale of a 1920×1080 window.
+    fn default() -> Self {
+        Self::new(None, false, REFERENCE)
+    }
+}
 
-    /// The theme for the current, already cross-faded `scheme`, or the plain look when album
-    /// colours are off, in a window of size `window`. Called every frame, so panels follow the
-    /// song-change cross-fade and the window.
-    pub fn new(scheme: &Scheme, tint: bool, window: Vec2) -> Self {
-        let look = if tint {
-            Self::from_scheme(scheme)
+impl PanelTheme {
+    /// The `light` or dark theme for the cover's current, already cross-faded `scheme`, or the
+    /// neutral one without a cover, in a window of size `window`. Called every frame, so panels
+    /// follow the song-change cross-fade and the window.
+    pub fn new(scheme: Option<&Scheme>, light: bool, window: Vec2) -> Self {
+        let (mode, mode_light) = if light { (&LIGHT, 1.0) } else { (&DARK, 0.0) };
+        let [h, s, _] = scheme.map_or([0.0; 3], |s| to_hsl(s.primary));
+        let vivid = vividness(s);
+        let level = |lightness, saturation: f32| from_hsl([h, vivid * saturation, lightness]);
+        let base = level(mode.base, mode.base_saturation);
+        let foot = level(mode.foot, mode.foot_saturation);
+        let [recess, card, control] =
+            [mode.recess, mode.card, mode.control].map(|l| level(l, mode.saturation));
+
+        let on_dark = scheme.map_or(Color32::WHITE, |s| s.text);
+        let heading = if light { level(0.13, 0.5) } else { on_dark };
+        // Text is lighter than every surface of dark panels and darker than every one of light
+        // ones, so what reads on the nearest surface reads on all.
+        let lit = mix(glare(mode_light), control, LIT_WEIGHT);
+        let mut surfaces = base_range(base, foot, mode).to_vec();
+        surfaces.extend([recess, card, control, lit]);
+        let by_luminance = |a: &Color32, b: &Color32| luminance(*a).total_cmp(&luminance(*b));
+        let nearest = if light {
+            surfaces.into_iter().min_by(by_luminance)
         } else {
-            Self::PLAIN
+            surfaces.into_iter().max_by(by_luminance)
         };
+        let nearest = nearest.unwrap_or(card);
+        let heading = ensure_contrast(heading, nearest, HEADING_CONTRAST);
+        let role = |weight, min| ensure_contrast(mix(heading, card, weight), nearest, min);
+
+        // The accent and selections keep more colour than the levels for a muted cover.
+        let rich = vivid.powf(0.7);
+        let [grey, colourful] = mode.accent;
+        let accent = [
+            h,
+            rich * mode.accent_saturation,
+            lerp(grey, colourful, vivid),
+        ];
+        let accent = from_hsl(accent);
+        let accent = ensure_contrast(accent, nearest, mode.accent_contrast);
+        let selected = if light {
+            from_hsl([h, rich * SELECTED_SATURATION, SELECTED_LIGHTNESS])
+        } else {
+            mix(accent, control, SELECTED_WEIGHT)
+        };
+        let [ah, asat, al] = to_hsl(accent);
+        let turn = ACCENT_TURN * mode.accent_step.signum();
+        let step = from_hsl([ah + turn, asat, (al + mode.accent_step).clamp(0.0, 1.0)]);
+        // The lighter tone is at the top.
+        let accent_tones = if light {
+            [accent, step]
+        } else {
+            [step, accent]
+        };
+        let ink = if light {
+            Color32::WHITE
+        } else {
+            level(0.1, 0.6)
+        };
+        let on_accent = ensure_contrast(ink, accent, ON_ACCENT_CONTRAST);
         Self {
+            scrim: mix(level(DARK.card, DARK.saturation), Color32::BLACK, 0.3),
+            base,
+            foot,
+            recess,
+            card,
+            control,
+            selected,
+            heading,
+            text: role(mode.text, TEXT_CONTRAST),
+            body: role(mode.body, BODY_CONTRAST),
+            muted: role(mode.muted, MUTED_CONTRAST),
+            outline: role(mode.outline, OUTLINE_CONTRAST),
+            accent,
+            accent_tones,
+            on_accent,
+            warning: ensure_contrast(mode.warning, nearest, BODY_CONTRAST),
+            light: mode_light,
             scale: scale_for(window),
-            ..look
+        }
+    }
+
+    /// Blend from `self` to `other` by `t`, at the scale of `other`.
+    fn lerp(&self, other: &Self, t: f32) -> Self {
+        let f = |a: Color32, b: Color32| mix(b, a, t.clamp(0.0, 1.0));
+        let [top, bottom] = self.accent_tones;
+        let [other_top, other_bottom] = other.accent_tones;
+        Self {
+            scrim: f(self.scrim, other.scrim),
+            base: f(self.base, other.base),
+            foot: f(self.foot, other.foot),
+            recess: f(self.recess, other.recess),
+            card: f(self.card, other.card),
+            control: f(self.control, other.control),
+            selected: f(self.selected, other.selected),
+            heading: f(self.heading, other.heading),
+            text: f(self.text, other.text),
+            body: f(self.body, other.body),
+            muted: f(self.muted, other.muted),
+            outline: f(self.outline, other.outline),
+            accent: f(self.accent, other.accent),
+            accent_tones: [f(top, other_top), f(bottom, other_bottom)],
+            on_accent: f(self.on_accent, other.on_accent),
+            warning: f(self.warning, other.warning),
+            light: lerp(self.light, other.light, t.clamp(0.0, 1.0)),
+            scale: other.scale,
         }
     }
 
@@ -120,58 +303,69 @@ impl PanelTheme {
         (v * self.scale).round_ui()
     }
 
-    /// The tinted theme for `scheme`.
-    fn from_scheme(scheme: &Scheme) -> Self {
-        let [h, s, _] = to_hsl(scheme.primary);
-        let card = from_hsl([
-            h,
-            (s * SURFACE_SATURATION).min(SURFACE_MAX_SATURATION),
-            SURFACE_LIGHTNESS,
-        ]);
-        let heading = ensure_contrast(scheme.text, card, HEADING_CONTRAST);
-        let role = |weight: f32, min: f32| ensure_contrast(mix(heading, card, weight), card, min);
-        let accent = ensure_contrast(scheme.primary, card, ACCENT_CONTRAST);
-        Self {
-            scrim: mix(card, Color32::BLACK, 0.3),
-            surface: with_alpha(card, f32::from(SURFACE_ALPHA) / 255.0),
-            border: with_alpha(heading, 16.0 / 255.0),
-            glow: heading,
-            heading,
-            text: role(TEXT_WEIGHT, TEXT_CONTRAST),
-            body: role(BODY_WEIGHT, BODY_CONTRAST),
-            muted: role(MUTED_WEIGHT, MUTED_CONTRAST),
-            outline: role(OUTLINE_WEIGHT, OUTLINE_CONTRAST),
-            accent,
-            on_accent: ensure_contrast(scheme.on_primary, accent, ON_ACCENT_CONTRAST),
-            warning: ensure_contrast(AMBER, card, BODY_CONTRAST),
-            scale: 1.0,
-        }
-    }
-
-    /// The card's fill without its translucency, which the foreground roles are measured on.
-    pub fn card(&self) -> Color32 {
-        self.surface.to_opaque()
-    }
-
-    /// A translucent layer of `glow` at `alpha` of 255: white at that alpha in the plain look.
+    /// A translucent layer of the heading colour at `alpha` of 255: hover states and tracks.
     pub fn layer(&self, alpha: u8) -> Color32 {
-        with_alpha(self.glow, f32::from(alpha) / 255.0)
+        with_alpha(self.heading, f32::from(alpha) / 255.0)
     }
 
-    /// A translucent layer of `accent` at `alpha` of 255, for secondary buttons and selections.
+    /// A translucent layer of `accent` at `alpha` of 255, for selections.
     pub fn wash(&self, alpha: u8) -> Color32 {
         with_alpha(self.accent, f32::from(alpha) / 255.0)
     }
 
-    /// Opaque, neutral fill of a control that cannot be used; `on` when it is selected or a
-    /// primary button.
-    pub fn disabled_fill(&self, on: bool) -> Color32 {
-        let weight = if on {
-            DISABLED_ON_WEIGHT
+    /// Opacity of the base's colour over the cover.
+    pub fn tint(&self) -> f32 {
+        lerp(DARK.tint, LIGHT.tint, self.light)
+    }
+
+    /// The lighter top edge of a surface filled with `fill`.
+    pub fn edge(&self, fill: Color32) -> Color32 {
+        let [dark, light] = EDGE_WEIGHT;
+        mix(Color32::WHITE, fill, lerp(dark, light, self.light))
+    }
+
+    /// `fill`, one of the levels, `lit` up by a pointer over it.
+    pub fn lit(&self, fill: Color32, lit: f32) -> Color32 {
+        mix(glare(self.light), fill, LIT_WEIGHT * lit)
+    }
+
+    /// `tone`, the accent or an end of its gradient, `lit` up by a pointer over it: away from the
+    /// colour of the text on it.
+    pub fn lit_accent(&self, tone: Color32, lit: f32) -> Color32 {
+        mix(glare(self.light), tone, LIT_ACCENT_WEIGHT * lit)
+    }
+
+    /// Track of a switch that is off, `lit` up by a pointer over it.
+    pub fn switch_track(&self, lit: f32) -> Color32 {
+        let weight = lerp(0.18, 0.4, self.light) + 0.08 * lit;
+        mix(self.heading, self.card, weight)
+    }
+
+    /// Knob of a switch that is off, light on its track.
+    pub fn switch_knob(&self) -> Color32 {
+        self.heading.lerp_to_gamma(self.control, self.light)
+    }
+
+    /// Colour of hints and other quiet text on a level, or on a selection, which needs more.
+    pub fn quiet(&self, selected: bool) -> Color32 {
+        if selected {
+            self.body
         } else {
-            DISABLED_WEIGHT
+            self.muted
+        }
+    }
+
+    /// Opaque, neutral fill of a control that cannot be used, closer to the card than those that
+    /// can; `on` when it is selected or a primary button.
+    pub fn disabled_fill(&self, on: bool) -> Color32 {
+        let towards = |color, weight| mix(color, self.card, weight);
+        let [dark, light] = if on {
+            DISABLED_ON_WEIGHT.map(|weight| towards(self.heading, weight))
+        } else {
+            let dark = towards(self.control, DISABLED_STEP);
+            [dark, towards(self.heading, DISABLED_WEIGHT)]
         };
-        mix(self.heading, self.card(), weight)
+        dark.lerp_to_gamma(light, self.light)
     }
 
     /// Text and icons of a control that cannot be used, readable on both of its fills.
@@ -179,17 +373,22 @@ impl PanelTheme {
         ensure_contrast(self.muted, self.disabled_fill(true), DISABLED_CONTRAST)
     }
 
-    /// Sets egui's widget colours, text selection and window colours from the theme, for
+    /// Sets egui's widget colours, text selection and tooltip colours from the theme, for
     /// panels built from egui widgets.
     pub fn apply(&self, visuals: &mut Visuals) {
-        let card = self.card();
         visuals.override_text_color = None;
-        visuals.window_fill = card;
-        visuals.panel_fill = card;
-        visuals.window_stroke = Stroke::new(1.0, self.border);
+        visuals.window_fill = self.control;
+        visuals.panel_fill = self.card;
+        visuals.window_stroke = Stroke::NONE;
+        visuals.popup_shadow = Shadow {
+            offset: [0, self.px(4.0).round() as i8],
+            blur: self.px(16.0).round() as u8,
+            spread: 0,
+            color: Color32::from_black_alpha(90),
+        };
         visuals.faint_bg_color = self.layer(7);
-        visuals.extreme_bg_color = mix(card, Color32::BLACK, 0.6);
-        visuals.text_edit_bg_color = Some(visuals.extreme_bg_color);
+        visuals.extreme_bg_color = self.recess;
+        visuals.text_edit_bg_color = Some(self.recess);
         visuals.code_bg_color = self.layer(16);
         visuals.hyperlink_color = self.accent;
         visuals.warn_fg_color = self.warning;
@@ -199,9 +398,9 @@ impl PanelTheme {
         visuals.text_cursor.stroke = Stroke::new(2.0, self.accent);
 
         let w = &mut visuals.widgets;
-        w.noninteractive.bg_fill = card;
-        w.noninteractive.weak_bg_fill = card;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
+        w.noninteractive.bg_fill = self.card;
+        w.noninteractive.weak_bg_fill = self.card;
+        w.noninteractive.bg_stroke = Stroke::new(1.0, self.layer(16));
         w.noninteractive.fg_stroke = Stroke::new(1.0, self.body);
         w.inactive.bg_fill = self.layer(28);
         w.inactive.weak_bg_fill = self.layer(16);
@@ -261,6 +460,92 @@ impl PanelTheme {
     }
 }
 
+/// What a pointer over a control brings its fill closer to, in panels as `light` as this: white in
+/// dark ones and black in light ones.
+fn glare(light: f32) -> Color32 {
+    Color32::WHITE.lerp_to_gamma(Color32::BLACK, light)
+}
+
+/// How saturated the panels are for a cover whose primary colour has the saturation `s`: from 0
+/// for a grey one to 1 for one full of colour, rising steeply around [`VIVID_KNEE`].
+fn vividness(s: f32) -> f32 {
+    let curve = |s: f32| s * s / (s * s + VIVID_KNEE * VIVID_KNEE);
+    (curve(s) / curve(VIVID_FULL)).min(1.0)
+}
+
+/// The colours that a base tinted with `base` and `foot` ranges between, over any cover.
+fn base_range(base: Color32, foot: Color32, mode: &Mode) -> [Color32; 4] {
+    let tinted = |texel| mix(base, Color32::from_gray(texel), mode.tint);
+    let [dark, light] = mode.texels.map(tinted);
+    [dark, light, mix(foot, dark, FOOT), mix(foot, light, FOOT)]
+}
+
+/// Whether panels are light under the setting `theme` while the display shows `art`: with
+/// [`WindowTheme::Cover`], when the current cover is bright enough for dark text.
+pub fn is_light(theme: WindowTheme, art: &ArtView) -> bool {
+    match theme {
+        WindowTheme::Dark => false,
+        WindowTheme::Light => true,
+        WindowTheme::Cover => art.current.is_some_and(|art| art.field_tone.light),
+    }
+}
+
+/// The setting that the environment variable `name` holds, for snapshots.
+#[cfg(test)]
+pub fn theme_named(name: &str) -> WindowTheme {
+    let get = |key: &str| (key == "ENCORE_WINDOW_THEME").then(|| std::env::var(name).ok())?;
+    crate::config::Config::from_lookup(get).window_theme
+}
+
+/// Whether the panels are light or dark, and the blend between the two after that changes.
+#[derive(Clone, Copy, Debug)]
+pub struct ThemeSwitch {
+    light: bool,
+    /// The theme shown when `light` last changed, and when it did.
+    switched: Option<(PanelTheme, Instant)>,
+}
+
+impl ThemeSwitch {
+    pub fn new(light: bool) -> Self {
+        Self {
+            light,
+            switched: None,
+        }
+    }
+
+    /// The theme to show `now` for panels that are to be `light`, where `of` gives the light or
+    /// the dark theme. When `light` changes, every colour blends from the one shown until then
+    /// over [`ART_FADE`], the time in which a new cover fades in.
+    pub fn theme(
+        &mut self,
+        light: bool,
+        now: Instant,
+        of: impl Fn(bool) -> PanelTheme,
+    ) -> PanelTheme {
+        if light != self.light {
+            let shown = self.blended(of(self.light), now);
+            self.light = light;
+            self.switched = Some((shown, now));
+        }
+        self.blended(of(light), now)
+    }
+
+    /// The theme shown before the last switch and how far the blend from it has got, in
+    /// `0.0..1.0`; `None` once it is over.
+    pub fn blend(&self, now: Instant) -> Option<(PanelTheme, f32)> {
+        let (from, at) = self.switched?;
+        let t = now.saturating_duration_since(at).as_secs_f32() / ART_FADE.as_secs_f32();
+        (t < 1.0).then_some((from, t))
+    }
+
+    fn blended(&self, theme: PanelTheme, now: Instant) -> PanelTheme {
+        match self.blend(now) {
+            Some((from, t)) => from.lerp(&theme, t),
+            None => theme,
+        }
+    }
+}
+
 /// How much larger than in a 1920×1080 window the panels are in one of size `window`. They never
 /// shrink: a smaller window gives them less room instead.
 fn scale_for(window: Vec2) -> f32 {
@@ -269,8 +554,11 @@ fn scale_for(window: Vec2) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::super::scheme::contrast;
     use super::*;
+    use crate::art::ArtTextures;
 
     const COVERS: [Color32; 8] = [
         Color32::from_rgb(0, 0, 0),
@@ -283,53 +571,172 @@ mod tests {
         Color32::from_rgb(40, 200, 120),
     ];
 
-    #[test]
-    fn plain_without_album_colours() {
-        let scheme = Scheme::from_art(Color32::from_rgb(220, 40, 60));
-        assert_eq!(
-            PanelTheme::new(&scheme, false, REFERENCE),
-            PanelTheme::PLAIN
-        );
-        let plain = PanelTheme::PLAIN;
-        assert_eq!(plain.layer(16), Color32::from_white_alpha(16));
-        assert_eq!(plain.wash(26), Color32::from_white_alpha(26));
+    /// The dark and the light theme for every cover, for covers of every hue, and the neutral ones.
+    fn themes() -> Vec<(String, PanelTheme)> {
+        let hues = (0..24).flat_map(|h| {
+            let hue = 15.0 * h as f32;
+            [(0.25, 0.3), (0.6, 0.5), (1.0, 0.5), (1.0, 0.8)].map(|(s, l)| from_hsl([hue, s, l]))
+        });
+        let schemes = COVERS.into_iter().chain(hues);
+        let schemes = schemes.map(|c| Some(Scheme::from_art(c)));
+        schemes
+            .chain([None])
+            .flat_map(|scheme| {
+                [false, true].map(|light| {
+                    let name = format!("light {light} {:?}", scheme.map(|s| s.primary));
+                    (name, PanelTheme::new(scheme.as_ref(), light, REFERENCE))
+                })
+            })
+            .collect()
+    }
+
+    /// Every surface that text can be on, the base with the lightest and the darkest texel that
+    /// the cover can have under its tint included.
+    fn surfaces(t: &PanelTheme) -> Vec<Color32> {
+        let texels = if t.light > 0.0 {
+            [0, 255]
+        } else {
+            [0, BRIGHTEST_TEXEL]
+        };
+        let levels = [t.recess, t.card, t.control, t.lit(t.control, 1.0)];
+        let mut surfaces = levels.to_vec();
+        for texel in texels {
+            let top = mix(t.base, Color32::from_gray(texel), t.tint());
+            surfaces.extend([top, mix(t.foot, top, FOOT)]);
+        }
+        surfaces
     }
 
     #[test]
-    fn roles_stay_readable_for_any_cover() {
-        for cover in COVERS {
-            let t = PanelTheme::new(&Scheme::from_art(cover), true, REFERENCE);
-            let card = t.card();
-            assert!(contrast(Color32::WHITE, card) >= 12.0, "{cover:?} {card:?}");
-            for (role, min) in [
-                (t.heading, HEADING_CONTRAST),
-                (t.text, TEXT_CONTRAST),
-                (t.body, BODY_CONTRAST),
-                (t.muted, MUTED_CONTRAST),
-                (t.outline, OUTLINE_CONTRAST),
-                (t.accent, ACCENT_CONTRAST),
-                (t.warning, BODY_CONTRAST),
-            ] {
-                assert!(contrast(role, card) >= min, "{cover:?} {role:?}");
+    fn roles_stay_readable_on_every_surface_for_any_cover() {
+        for (name, t) in themes() {
+            let accent = if t.light > 0.0 { 4.5 } else { 6.0 };
+            for surface in surfaces(&t) {
+                for (role, min) in [
+                    (t.heading, 9.0),
+                    (t.text, 7.0),
+                    (t.body, 4.5),
+                    (t.muted, 3.5),
+                    (t.outline, 3.0),
+                    (t.accent, accent),
+                    (t.warning, 4.5),
+                ] {
+                    let ratio = contrast(role, surface);
+                    assert!(ratio >= min, "{name}: {role:?} on {surface:?} {ratio}");
+                }
             }
-            assert!(
-                contrast(t.on_accent, t.accent) >= ON_ACCENT_CONTRAST,
-                "{cover:?}"
-            );
+            assert!(t.accent_tones.contains(&t.accent), "{name}");
+            for tone in t.accent_tones {
+                for lit in [0.0, 1.0] {
+                    let ratio = contrast(t.on_accent, t.lit_accent(tone, lit));
+                    assert!(ratio >= 4.5, "{name}: {tone:?} {ratio}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_is_tinted_and_readable_for_any_cover() {
+        for (name, t) in themes() {
+            for lit in [0.0, 1.0] {
+                let fill = t.lit(t.selected, lit);
+                for (role, min) in [
+                    (t.heading, 7.0),
+                    (t.body, 4.5),
+                    (t.quiet(true), 4.5),
+                    (t.accent, 3.5),
+                    (t.warning, 3.0),
+                ] {
+                    let ratio = contrast(role, fill);
+                    assert!(ratio >= min, "{name}: {role:?} on {fill:?} {ratio}");
+                }
+            }
+            let [hue, saturation, lightness] = to_hsl(t.selected);
+            let [base, recess, card, control] =
+                [t.base, t.recess, t.card, t.control].map(|c| to_hsl(c)[2]);
+            if t.light == 0.0 {
+                assert!(lightness > control + 0.03, "{name} {lightness}");
+                continue;
+            }
+            // Level with the base, which is a little darker at its foot than at its top.
+            let foot = to_hsl(mix(t.foot, t.base, FOOT))[2];
+            assert!(lightness > foot - 0.005, "{name} {lightness} {foot} {base}");
+            assert!(lightness < recess - 0.01 && recess < card, "{name}");
+            let [card_hue, card_saturation, _] = to_hsl(t.card);
+            // Rounding to 8 bits moves the hue of what is nearly grey.
+            if card_saturation > 0.1 {
+                assert!(saturation > card_saturation, "{name} {saturation}");
+                let turn = (hue - card_hue).abs();
+                assert!(turn.min(360.0 - turn) < 12.0, "{name} {hue} {card_hue}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_levels_are_a_step_apart() {
+        for (name, t) in themes() {
+            let levels = [t.base, t.recess, t.card, t.control].map(|c| to_hsl(c)[2]);
+            for pair in levels.windows(2) {
+                assert!(pair[1] - pair[0] > 0.01, "{name} {levels:?}");
+            }
+            let light = t.light > 0.0;
+            assert!(levels.iter().all(|&l| (l > 0.5) == light), "{name}");
+        }
+    }
+
+    #[test]
+    fn neutral_without_a_cover() {
+        for light in [false, true] {
+            let t = PanelTheme::new(None, light, REFERENCE);
+            for c in [
+                t.base, t.foot, t.recess, t.card, t.control, t.selected, t.accent, t.muted,
+            ] {
+                assert!(c.r() == c.g() && c.g() == c.b(), "{c:?}");
+            }
         }
     }
 
     #[test]
     fn disabled_controls_stay_readable_for_any_cover() {
-        let tinted = COVERS.map(|c| PanelTheme::new(&Scheme::from_art(c), true, REFERENCE));
-        for t in tinted.into_iter().chain([PanelTheme::PLAIN]) {
+        for (name, t) in themes() {
             let text = t.disabled_text();
-            for fill in [t.disabled_fill(false), t.disabled_fill(true), t.card()] {
-                assert!(contrast(text, fill) >= 3.0, "{text:?} on {fill:?}");
+            for fill in [t.disabled_fill(false), t.disabled_fill(true), t.card] {
+                assert!(contrast(text, fill) >= 3.0, "{name}: {text:?} on {fill:?}");
             }
-            // Quieter than what can be used, and a choice still shows.
-            assert!(contrast(text, t.card()) < contrast(t.body, t.card()));
-            assert_ne!(t.disabled_fill(false), t.disabled_fill(true));
+            // Quieter than what can be used.
+            assert!(contrast(text, t.card) < contrast(t.body, t.card), "{name}");
+        }
+    }
+
+    /// Disabled controls stand out less from the card than the ones that can be used, and a choice
+    /// still shows.
+    #[test]
+    fn disabled_fills_keep_their_order_for_any_cover() {
+        for (name, t) in themes() {
+            let lightness = |c: Color32| to_hsl(c)[2];
+            let [off, on] = [false, true].map(|on| lightness(t.disabled_fill(on)));
+            let (card, control) = (lightness(t.card), lightness(t.control));
+            let order = if t.light > 0.0 {
+                [on, off, card, control]
+            } else {
+                [card, off, control, on]
+            };
+            for pair in order.windows(2) {
+                assert!(pair[1] - pair[0] > 0.01, "{name} {order:?}");
+            }
+            assert!((on - off).abs() > 0.03, "{name} {on} {off}");
+            assert!(
+                t.light > 0.0 || on - control < 0.035,
+                "{name} {on} {control}"
+            );
+            // The track of a switch that is off.
+            let from_card = |c| contrast(c, t.card);
+            let usable = from_card(t.switch_track(0.0));
+            assert!(from_card(t.disabled_fill(false)) < usable, "{name}");
+            assert!(
+                from_card(t.disabled_fill(true)) < from_card(t.accent),
+                "{name}"
+            );
         }
     }
 
@@ -344,8 +751,8 @@ mod tests {
             ([3840.0, 1080.0], 1.0),
             ([1920.0, 2160.0], 1.0),
         ] {
-            for tint in [true, false] {
-                let t = PanelTheme::new(&Scheme::default(), tint, window.into());
+            for scheme in [Some(&Scheme::default()), None] {
+                let t = PanelTheme::new(scheme, false, window.into());
                 assert!((t.scale - scale).abs() < 1e-4, "{window:?} {}", t.scale);
                 assert!((t.px(30.0) - 30.0 * scale).abs() < 1e-3, "{window:?}");
             }
@@ -361,50 +768,124 @@ mod tests {
             (body.size, style.spacing.tooltip_width)
         };
         let before = size();
-        let theme = PanelTheme::new(&Scheme::default(), true, 2.0 * REFERENCE);
+        let theme = PanelTheme::new(Some(&Scheme::default()), false, 2.0 * REFERENCE);
         let twice = (2.0 * before.0, 2.0 * before.1);
         assert_eq!(theme.scope(&ctx, size), twice);
         assert_eq!(theme.scope(&ctx, size), twice);
         assert_eq!(size(), before);
-        assert_eq!(PanelTheme::PLAIN.scope(&ctx, size), before);
+        assert_eq!(PanelTheme::default().scope(&ctx, size), before);
     }
 
     #[test]
-    fn card_takes_a_hint_of_the_cover_hue() {
-        let red = PanelTheme::new(
-            &Scheme::from_art(Color32::from_rgb(220, 40, 60)),
-            true,
-            REFERENCE,
-        );
-        let blue = PanelTheme::new(
-            &Scheme::from_art(Color32::from_rgb(30, 60, 200)),
-            true,
-            REFERENCE,
-        );
-        assert!(red.card().r() > red.card().b(), "{:?}", red.card());
-        assert!(blue.card().b() > blue.card().r(), "{:?}", blue.card());
-        assert!(red.accent.r() > red.accent.b(), "{:?}", red.accent);
+    fn surfaces_and_accent_take_the_cover_hue() {
+        let of = |cover, light| PanelTheme::new(Some(&Scheme::from_art(cover)), light, REFERENCE);
+        for light in [false, true] {
+            let red = of(Color32::from_rgb(220, 40, 60), light);
+            let blue = of(Color32::from_rgb(30, 60, 200), light);
+            for (a, b) in [
+                (red.base, blue.base),
+                (red.foot, blue.foot),
+                (red.card, blue.card),
+                (red.control, blue.control),
+                (red.accent, blue.accent),
+            ] {
+                assert!(a.r() > a.b(), "{a:?}");
+                assert!(b.b() > b.r(), "{b:?}");
+            }
+        }
     }
 
     #[test]
     fn follows_the_cross_fade() {
         let a = Scheme::from_art(Color32::RED);
         let b = Scheme::from_art(Color32::BLUE);
-        assert_eq!(
-            PanelTheme::new(&a.lerp(&b, 0.0), true, REFERENCE),
-            PanelTheme::new(&a, true, REFERENCE)
-        );
-        assert_eq!(
-            PanelTheme::new(&a.lerp(&b, 1.0), true, REFERENCE),
-            PanelTheme::new(&b, true, REFERENCE)
-        );
+        let of = |scheme: &Scheme| PanelTheme::new(Some(scheme), false, REFERENCE);
+        assert_eq!(of(&a.lerp(&b, 0.0)), of(&a));
+        assert_eq!(of(&a.lerp(&b, 1.0)), of(&b));
+    }
+
+    #[test]
+    fn a_change_of_theme_blends_once() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let of = |light| PanelTheme::new(None, light, REFERENCE);
+        let mut switch = ThemeSwitch::new(false);
+        // Songs that keep the theme start no blend.
+        for ms in [0, 100, 200] {
+            assert_eq!(switch.theme(false, at(ms), of), of(false));
+            assert!(switch.blend(at(ms)).is_none());
+        }
+        assert_eq!(switch.theme(true, at(1000), of), of(false));
+        let half = switch.theme(true, at(1200), of);
+        assert_eq!(half, of(false).lerp(&of(true), 0.5));
+        assert!((half.light - 0.5).abs() < 1e-3);
+        // The same theme in the frames after it neither prolongs nor repeats the blend.
+        for ms in [1400, 1500, 9000] {
+            assert_eq!(switch.theme(true, at(ms), of), of(true));
+            assert!(switch.blend(at(ms)).is_none());
+        }
+        // A change during a blend goes on from the colours shown.
+        switch.theme(false, at(10_000), of);
+        let shown = switch.theme(false, at(10_200), of);
+        assert_eq!(switch.theme(true, at(10_200), of), shown);
+        assert_eq!(switch.theme(true, at(10_600), of), of(true));
+    }
+
+    fn cover(gray: u8) -> ArtTextures {
+        let cover = image::RgbImage::from_pixel(16, 16, image::Rgb([gray; 3]));
+        let images = crate::art::cover_images(cover.into(), None);
+        crate::art::upload(&Context::default(), "song", images)
+    }
+
+    fn view(current: &ArtTextures) -> ArtView<'_> {
+        ArtView {
+            current: Some(current),
+            fade: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_cover_setting_is_light_for_bright_covers_only() {
+        let (bright, dark) = (cover(235), cover(30));
+        let none = ArtView::default();
+        for (art, by_cover) in [(view(&bright), true), (view(&dark), false), (none, false)] {
+            assert_eq!(is_light(WindowTheme::Cover, &art), by_cover);
+            assert!(is_light(WindowTheme::Light, &art));
+            assert!(!is_light(WindowTheme::Dark, &art));
+        }
+    }
+
+    #[test]
+    fn songs_start_a_blend_only_when_they_change_the_theme() {
+        let (dark, darker, bright) = (cover(60), cover(20), cover(235));
+        let start = Instant::now();
+        // Every song plays for five seconds, a frame every 100 ms.
+        let blends = |setting, songs: &[&ArtTextures]| {
+            let mut switch = ThemeSwitch::new(false);
+            let mut starts = 0;
+            for frame in 0..50 * songs.len() {
+                let now = start + Duration::from_millis(100 * frame as u64);
+                let light = is_light(setting, &view(songs[frame / 50]));
+                let ran = switch.blend(now).is_some();
+                switch.theme(light, now, |light| PanelTheme::new(None, light, REFERENCE));
+                starts += usize::from(!ran && switch.blend(now).is_some());
+            }
+            starts
+        };
+        let by_cover = WindowTheme::Cover;
+        assert_eq!(blends(by_cover, &[&dark, &darker, &dark]), 0);
+        assert_eq!(blends(by_cover, &[&dark, &bright, &bright]), 1);
+        assert_eq!(blends(by_cover, &[&dark, &bright, &darker]), 2);
+        assert_eq!(blends(WindowTheme::Dark, &[&dark, &bright, &dark]), 0);
     }
 
     #[test]
     fn scope_restores_the_global_style() {
         let ctx = Context::default();
         let before = ctx.global_style();
-        let theme = PanelTheme::new(&Scheme::from_art(Color32::RED), true, REFERENCE);
+        let scheme = Scheme::from_art(Color32::RED);
+        let theme = PanelTheme::new(Some(&scheme), false, REFERENCE);
         let inside = theme.scope(&ctx, || ctx.global_style().visuals.hyperlink_color);
         assert_eq!(inside, theme.accent);
         assert_eq!(*ctx.global_style(), *before);

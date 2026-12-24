@@ -1,18 +1,17 @@
 //! What the panels are built from: sizes, text, cards and rows here, buttons and other controls
-//! in `controls.rs`. The sizes are those of a 1920×1080 window; whatever draws with one passes it
-//! through [`PanelTheme::px`] once.
+//! in `controls.rs`, and what their surfaces are made of in `surface.rs`. The sizes are those of a
+//! 1920×1080 window; whatever draws with one passes it through [`PanelTheme::px`] once.
 
 mod controls;
+mod surface;
 
-use egui::epaint::Shadow;
-use egui::{
-    Align2, Color32, FontId, Frame, Label, Margin, Painter, Rect, RichText, Sense, Stroke, Ui, Vec2,
-};
+use egui::{Align2, FontId, Frame, Label, Margin, Painter, Rect, RichText, Sense, Shape, Ui, Vec2};
 
 pub use controls::*;
+pub use surface::*;
 
 use super::panel_theme::PanelTheme;
-use super::{font_bold, font_light, with_alpha};
+use super::{font_bold, font_light};
 
 /// Text sizes: a panel's title, bold; the labels of controls and the headings of cards, bold;
 /// everything else; and hints and other side notes.
@@ -65,9 +64,7 @@ pub fn mono_font(t: &PanelTheme) -> FontId {
 
 /// Quiet text in `font`: hints, notes and other text beside the point.
 pub fn muted(t: &PanelTheme, text: &str, font: FontId) -> RichText {
-    RichText::new(text)
-        .font(font)
-        .color(with_alpha(t.heading, 0.55))
+    RichText::new(text).font(font).color(t.muted)
 }
 
 /// Margins of `x` at the sides and `y` above and below.
@@ -75,40 +72,36 @@ pub fn margin(t: &PanelTheme, x: f32, y: f32) -> Margin {
     Margin::from(Vec2::new(t.px(x), t.px(y)))
 }
 
-/// Outline one point wide in a 1920×1080 window.
-pub fn hairline(t: &PanelTheme, color: Color32) -> Stroke {
-    Stroke::new(t.px(1.0), color)
+/// Room between the edge of a dialog and its contents.
+pub fn window_margin(t: &PanelTheme) -> Margin {
+    margin(t, GAP_XL, GAP_XL)
 }
 
-/// The frame of a dialog: its fill, outline and shadow.
-pub fn window_frame(t: &PanelTheme) -> Frame {
-    Frame::new()
-        .fill(t.surface)
-        .stroke(hairline(t, t.border))
-        .corner_radius(t.px(WINDOW_RADIUS))
-        .inner_margin(margin(t, GAP_XL, GAP_XL))
-        .shadow(Shadow {
-            offset: [0, t.px(12.0).round() as i8],
-            blur: t.px(48.0).round() as u8,
-            spread: 0,
-            color: Color32::from_black_alpha(140),
-        })
+/// A dialog's `contents` on its base, made of `material`.
+pub fn window<R>(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    material: &Material<'_>,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let under = ui.painter().add(Shape::Noop);
+    let frame = Frame::new().inner_margin(window_margin(t));
+    let shown = frame.show(ui, contents);
+    let base = material.base(ui.ctx(), t, shown.response.rect);
+    ui.painter().set(under, base);
+    shown.inner
 }
 
-fn card_frame(t: &PanelTheme) -> Frame {
-    Frame::new()
-        .fill(t.layer(7))
-        .stroke(hairline(t, t.layer(12)))
-        .corner_radius(t.px(CARD_RADIUS))
-        .inner_margin(margin(t, GAP_L, GAP_L))
+fn card_margin(t: &PanelTheme) -> Margin {
+    margin(t, GAP_L, GAP_L)
 }
 
 /// Room between the edge of a card and its contents.
 pub fn card_inset(t: &PanelTheme) -> f32 {
-    card_frame(t).total_margin().top
+    card_margin(t).topf()
 }
 
-/// A softly lighter rounded box for one group of a panel. With `bottom`, it reaches down at
+/// A raised rounded box for one group of a panel. With `bottom`, it reaches down at
 /// least that far.
 pub fn card<R>(
     ui: &mut Ui,
@@ -116,16 +109,18 @@ pub fn card<R>(
     bottom: Option<f32>,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    card_frame(t)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(bottom) = bottom {
-                ui.set_min_height(bottom - card_inset(t) - ui.max_rect().top());
-            }
-            ui.spacing_mut().item_spacing.y = t.px(GAP_M);
-            contents(ui)
-        })
-        .inner
+    let under = ui.painter().add(Shape::Noop);
+    let shown = Frame::new().inner_margin(card_margin(t)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if let Some(bottom) = bottom {
+            ui.set_min_height(bottom - card_inset(t) - ui.max_rect().top());
+        }
+        ui.spacing_mut().item_spacing.y = t.px(GAP_M);
+        contents(ui)
+    });
+    let fill = raised(t, shown.response.rect, t.px(CARD_RADIUS), t.card);
+    ui.painter().set(under, Shape::Vec(fill.into()));
+    shown.inner
 }
 
 /// Heading of a card, in sentence case.
@@ -134,10 +129,10 @@ pub fn heading(ui: &mut Ui, t: &PanelTheme, text: &str) {
     ui.add(Label::new(text).selectable(false));
 }
 
-/// The frame of a list or a text box in a card.
+/// The frame of a list or a text box let into a card.
 pub fn well(t: &PanelTheme) -> Frame {
     Frame::new()
-        .fill(t.layer(5))
+        .fill(t.recess)
         .corner_radius(t.px(CONTROL_RADIUS))
         .inner_margin(margin(t, WELL_PAD, WELL_PAD))
 }
@@ -158,7 +153,7 @@ pub fn wrapping<R>(ui: &mut Ui, t: &PanelTheme, controls: impl FnOnce(&mut Ui) -
     .inner
 }
 
-/// Muted label of fixed width in front of a row of controls.
+/// Label of fixed width in front of a row of controls.
 pub fn row_label(ui: &mut Ui, t: &PanelTheme, text: &str) {
     let size = Vec2::new(t.px(ROW_LABEL), t.px(CONTROL_HEIGHT));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -167,7 +162,7 @@ pub fn row_label(ui: &mut Ui, t: &PanelTheme, text: &str) {
         Align2::LEFT_CENTER,
         text,
         body_font(t),
-        with_alpha(t.heading, 0.55),
+        t.body,
     );
 }
 
@@ -225,8 +220,11 @@ mod tests {
             Color32::from_rgb(250, 220, 40),
             Color32::from_rgb(120, 110, 100),
         ];
-        let tinted = covers.map(|c| PanelTheme::new(&Scheme::from_art(c), true, window));
-        tinted.into_iter().chain([PanelTheme::PLAIN]).collect()
+        let schemes = covers.map(|c| Some(Scheme::from_art(c)));
+        let looks = schemes.into_iter().chain([None]).flat_map(|scheme| {
+            [false, true].map(|light| PanelTheme::new(scheme.as_ref(), light, window))
+        });
+        looks.collect()
     }
 
     #[test]
@@ -253,7 +251,7 @@ mod tests {
                     _ => None,
                 });
                 // Without a fill of its own, a control shows the card under it.
-                let (fill, text) = (fill.unwrap_or(t.card()), text.expect("text"));
+                let (fill, text) = (fill.unwrap_or(t.card), text.expect("text"));
                 assert!(
                     fill.is_opaque() && text.is_opaque(),
                     "{i} {fill:?} {text:?}"
@@ -291,7 +289,7 @@ mod tests {
 
     #[test]
     fn only_enabled_controls_take_clicks() {
-        let t = PanelTheme::PLAIN;
+        let t = PanelTheme::default();
         let place = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0));
         for enabled in [true, false] {
             let id = Id::unique("control");
@@ -310,7 +308,7 @@ mod tests {
     fn row_in(width: f32, scale: f32) -> (Rect, Vec<Rect>) {
         let t = PanelTheme {
             scale,
-            ..PanelTheme::PLAIN
+            ..PanelTheme::default()
         };
         let (mut chips, mut place) = (vec![], Rect::NOTHING);
         shapes(|ui| {

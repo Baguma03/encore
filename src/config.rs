@@ -140,6 +140,16 @@ impl LyricsWriting {
     }
 }
 
+/// Whether the panels and notifications are dark or light.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WindowTheme {
+    #[default]
+    Dark,
+    Light,
+    /// Light while the song's cover is bright, otherwise dark.
+    Cover,
+}
+
 /// Where playback state comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Source {
@@ -239,6 +249,7 @@ pub struct Config {
     pub artist_bg: Option<bool>,
     /// Text, icons and bars take their colours from the album art.
     pub tint: bool,
+    pub window_theme: WindowTheme,
     /// Previous and next buttons at the ends of the Encore Classic layout's progress bar.
     pub skip_buttons: bool,
     /// `ENCORE_LYRICS_ALIGN` or `lyrics_align` for every layout; see [`Config::lyrics_align`].
@@ -404,6 +415,19 @@ impl Config {
             }
         };
 
+        let window_theme = match get("ENCORE_WINDOW_THEME")
+            .map(|v| v.to_lowercase())
+            .as_deref()
+        {
+            Some("dark") | None => WindowTheme::Dark,
+            Some("light") => WindowTheme::Light,
+            Some("cover") => WindowTheme::Cover,
+            Some(other) => {
+                warn!("unknown ENCORE_WINDOW_THEME {other:?}, using dark");
+                WindowTheme::Dark
+            }
+        };
+
         let home = get("HOME").map(PathBuf::from);
         let music_dir = match get("MPD_MUSIC_DIR") {
             Some(dir) => Some(expand_tilde(&dir, home.as_deref())),
@@ -449,6 +473,7 @@ impl Config {
             motion: get("ENCORE_MOTION").is_none_or(|v| !is_off(&v)),
             artist_bg: get("ENCORE_ARTIST_BG").map(|v| !is_off(&v)),
             tint: get("ENCORE_TINT").is_none_or(|v| !is_off(&v)),
+            window_theme,
             skip_buttons: get("ENCORE_SKIP_BUTTONS").is_none_or(|v| !is_off(&v)),
             lyrics_align,
             lyrics_flow,
@@ -687,6 +712,7 @@ mod tests {
         assert!(cfg.artists_online);
         assert!(cfg.motion);
         assert!(cfg.tint);
+        assert_eq!(cfg.window_theme, WindowTheme::Dark);
         assert!(cfg.skip_buttons);
         assert_eq!(cfg.lyrics_align, None);
         assert!(Layout::all().all(|l| cfg.lyrics_align(l) == l.lyrics_align));
@@ -1075,6 +1101,24 @@ mod tests {
         assert!(cfg.tint);
         assert!(cfg.skip_buttons);
         assert!(!parse(&[("ENCORE_TINT", "0")]).tint);
+    }
+
+    #[test]
+    fn window_theme() {
+        let of = |value: &str| parse(&[("ENCORE_WINDOW_THEME", value)]).window_theme;
+        assert_eq!(parse(&[]).window_theme, WindowTheme::Dark);
+        assert_eq!(of("dark"), WindowTheme::Dark);
+        assert_eq!(of("light"), WindowTheme::Light);
+        assert_eq!(of("Cover"), WindowTheme::Cover);
+        assert_eq!(of("auto"), WindowTheme::Dark);
+
+        let file = "window_theme = \"light\"";
+        assert_eq!(from_file(file, &[]).window_theme, WindowTheme::Light);
+        let cover = [("ENCORE_WINDOW_THEME", "cover")];
+        assert_eq!(from_file(file, &cover).window_theme, WindowTheme::Cover);
+        for bad in ["window_theme = \"auto\"", "window_theme = true"] {
+            assert!(file::parse(bad).values.is_empty(), "{bad}");
+        }
     }
 
     #[test]
