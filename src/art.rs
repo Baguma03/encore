@@ -25,7 +25,10 @@ const COVER_MAX: u32 = 1024;
 const ART_DOWNLOAD_MAX: u64 = 20 * 1024 * 1024;
 /// Longer side of the next song's cover thumbnail.
 const THUMB_MAX: u32 = 192;
-const ARTIST_BG_MAX: u32 = 2560;
+/// Longer side of the artist image, and the largest side of any picture loaded as a texture.
+/// The narrow glyph atlas is kept at least this large (`src/atlas.rs`), as egui panics on a
+/// picture larger than its texture limit.
+pub(crate) const ARTIST_BG_MAX: u32 = 2560;
 const BACKDROP_SMALL: u32 = 64;
 const BACKDROP_LARGE: u32 = 256;
 const BACKDROP_BLUR_SIGMA: f32 = 7.0;

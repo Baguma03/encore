@@ -7,6 +7,7 @@
 
 use egui::{RawInput, ViewportId};
 
+use crate::art::ARTIST_BG_MAX;
 use crate::config::TextSizes;
 
 /// Side of the atlas for frames with text of ordinary size, and for larger ones.
@@ -14,9 +15,8 @@ const SIDE: usize = 4096;
 const LARGE_SIDE: usize = 8192;
 /// Shorter side of a frame, in physical pixels at a text size of 1, up to which [`SIDE`] does.
 const ORDINARY: f32 = 1440.0;
-/// Largest side of a picture the app loads, `ARTIST_BG_MAX` in `src/art.rs`. egui holds pictures
-/// to the same limit as the atlas.
-const LARGEST_PICTURE: usize = 2560;
+/// Largest side of a picture the app loads. egui holds pictures to the same limit as the atlas.
+const LARGEST_PICTURE: usize = ARTIST_BG_MAX as usize;
 /// Texels by which the narrow variant of the atlas is narrower. A row of 64 texels takes 256
 /// bytes, the alignment of wgpu's copies, so rows of either variant are copied as they are.
 const NARROWER: usize = 64;
