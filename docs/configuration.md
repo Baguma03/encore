@@ -62,6 +62,14 @@ Environment variables override the [configuration file](#configuration-file). Th
 | `ENCORE_DISPLAY_FONTS` | Comma-separated [display fonts](#display-fonts) that `u` and `Shift`+`u` cycle through, for example `Figtree,Inter,~/fonts/Poppins-Regular.ttf`. Defaults to `Figtree` and the startup font. Names only: it replaces the file's `display_fonts`, and with them their [text sizes](#text-sizes). |
 | `ENCORE_UP_NEXT_FONT` | The [Up next card's font](#up-next-card), in the forms of a display font entry. Defaults to following the display font. |
 | `ENCORE_UP_NEXT_SIZE` | Multiplier of the [Up next card's](#up-next-card) title and artist text, above `0` and at most `4`. Defaults to `1`. |
+| `WGPU_BACKEND` | `vulkan` or `gl`: the [graphics backend](#graphics-backend) to draw with. Defaults to Vulkan when the graphics chip offers it, OpenGL otherwise. |
+
+## Graphics backend
+Encore draws with Vulkan when the graphics chip offers it, and with OpenGL otherwise. `WGPU_BACKEND` chooses the backend instead, for the window and for [exported clips](export.md), for example `WGPU_BACKEND=gl encore`. It has no setting in the configuration file.
+
+The values are `vulkan` (or `vk`) and `gl` (or `opengl`, `gles`), in upper or lower case; `vulkan,gl` allows both. Only the named backends are tried. A value that names no backend the system can use, including an empty or misspelled one, ends Encore with an error at startup. In a list, an unknown name is skipped with a warning as long as another name is known.
+
+Without `WGPU_BACKEND`, the log can show `Exiting because of error: ...` when Vulkan cannot be used; if the window then opens, the line is harmless.
 
 ## Display fonts
 The [display font](layouts.md#display-font) sets the now playing display and exported clips; panels, overlays and notifications always use the bundled Lexend Deca. `display_font` picks the font at startup and `display_fonts` lists the fonts `u` cycles through (`Shift`+`u` goes backwards). Each entry is one of:
