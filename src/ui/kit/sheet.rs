@@ -12,14 +12,16 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 2114];
+const SIZE: [u32; 2] = [1480, 2384];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
 const CELL_HEIGHT: f32 = 48.0;
 /// Width of an icon's column, and the icons side by side.
-const ICON_CELL: f32 = 86.0;
-const ICON_COLUMNS: usize = 16;
+const ICON_CELL: f32 = 69.0;
+const ICON_COLUMNS: usize = 20;
+/// Side of a large cover.
+const SONG: f32 = 240.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -311,6 +313,56 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
     });
 }
 
+/// A song as large as a page shows it, beside one without a cover.
+fn song(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
+    ui.spacing_mut().item_spacing.x = t.px(GAP_XL);
+    ui.horizontal_top(|ui| {
+        for current in [cover, None] {
+            let art = ArtView {
+                current,
+                fade: 1.0,
+                ..Default::default()
+            };
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(t.px(SONG)), Sense::hover());
+            paint_large_cover(ui.painter(), t, rect, &art);
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = t.px(GAP_S);
+            let long = "Lanterns over water, or what the harbour kept until the morning";
+            clamped(ui, long, lead_font(t), t.heading, 3);
+            clamped(ui, "Marlow Fern", lead_line_font(t), t.text, 1);
+            clamped(ui, long, body_font(t), t.body, 1);
+        });
+    });
+}
+
+/// A page without anything to show, with what to do about it and without.
+fn nothing(ui: &mut Ui, t: &PanelTheme) {
+    let hint = "Play a song in an app that has media controls, such as a browser.";
+    ui.columns_const(|[left, right]| {
+        let height = t.px(SONG);
+        empty_state(
+            left,
+            t,
+            height,
+            Icon::Song,
+            "Nothing is playing",
+            hint,
+            None,
+        );
+        let title = "Waiting for a player";
+        empty_state(
+            right,
+            t,
+            height,
+            Icon::Song,
+            title,
+            hint,
+            Some("Open About"),
+        );
+    });
+}
+
 fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &mut Vec<Cell>) {
     ui.spacing_mut().item_spacing = Vec2::splat(t.px(GAP_M));
     card(ui, t, None, |ui| controls(ui, t, cells));
@@ -327,6 +379,10 @@ fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &
                 });
             });
         }
+    });
+    ui.columns_const(|[left, right]| {
+        card(left, t, None, |ui| song(ui, t, cover));
+        nothing(right, t);
     });
 }
 

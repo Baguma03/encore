@@ -28,7 +28,9 @@ type Point = [f32; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
-    // Pages, besides the lyrics.
+    // Pages, besides the song and the lyrics.
+    /// A screen.
+    Display,
     /// An arrow out of a tray.
     Export,
     /// A keyboard.
@@ -56,7 +58,16 @@ pub enum Icon {
     Next,
     /// A note.
     Song,
+    Shuffle,
+    Repeat,
     // Settings.
+    /// A moon.
+    Theme,
+    Clock,
+    /// An outline of the next-song button.
+    SkipButtons,
+    /// The mouse cursor.
+    Cursor,
     Style,
     Size,
     Alignment,
@@ -73,7 +84,8 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 32] = [
+    pub const ALL: [Icon; 39] = [
+        Icon::Display,
         Icon::Export,
         Icon::Shortcuts,
         Icon::About,
@@ -94,6 +106,12 @@ impl Icon {
         Icon::Previous,
         Icon::Next,
         Icon::Song,
+        Icon::Shuffle,
+        Icon::Repeat,
+        Icon::Theme,
+        Icon::Clock,
+        Icon::SkipButtons,
+        Icon::Cursor,
         Icon::Style,
         Icon::Size,
         Icon::Alignment,
@@ -122,6 +140,11 @@ impl Icon {
             blur: 1.0 / ppp,
         };
         match self {
+            Icon::Display => {
+                pen.frame([2.67, 4.0], [21.33, 16.0], 3.0);
+                pen.line(&[[12.0, 16.0], [12.0, 20.0]]);
+                pen.line(&[[8.0, 20.0], [16.0, 20.0]]);
+            }
             Icon::Export => {
                 pen.bent(
                     &[[4.0, 14.0], [4.0, 20.0], [20.0, 20.0], [20.0, 14.0]],
@@ -222,6 +245,32 @@ impl Icon {
             Icon::Song => {
                 pen.circle([8.67, 17.0], 3.0);
                 pen.line(&[[11.67, 17.0], [11.67, 4.0], [17.33, 7.0]]);
+            }
+            Icon::Shuffle => {
+                for (from, to) in [(6.67, 17.33), (17.33, 6.67)] {
+                    let way = [[3.33, from], [8.0, from], [15.0, to], [20.0, to]];
+                    pen.bent(&way, 3.0);
+                    pen.line(&[[17.33, to - 2.67], [20.0, to], [17.33, to + 2.67]]);
+                }
+            }
+            Icon::Repeat => {
+                pen.bent(&[[4.0, 11.0], [4.0, 6.67], [20.0, 6.67]], 3.5);
+                pen.line(&[[17.33, 4.0], [20.0, 6.67], [17.33, 9.33]]);
+                pen.bent(&[[20.0, 13.0], [20.0, 17.33], [4.0, 17.33]], 3.5);
+                pen.line(&[[6.67, 14.67], [4.0, 17.33], [6.67, 20.0]]);
+            }
+            Icon::Theme => pen.moon([12.0, 12.0], 8.33),
+            Icon::Clock => {
+                pen.circle([12.0, 12.0], 8.67);
+                pen.line(&[[12.0, 6.67], [12.0, 12.0], [15.5, 14.0]]);
+            }
+            Icon::SkipButtons => {
+                pen.outline(&[[5.0, 5.0], [15.33, 12.0], [5.0, 19.0]], 1.75);
+                pen.line(&[[18.67, 5.33], [18.67, 18.67]]);
+            }
+            Icon::Cursor => {
+                let arrow = [[4.67, 4.67], [10.33, 19.33], [13.0, 13.0], [19.33, 10.33]];
+                pen.outline(&arrow, 1.0);
             }
             Icon::Style => {
                 pen.frame([4.0, 5.33], [20.0, 18.67], 3.0);
@@ -463,6 +512,18 @@ impl Pen<'_> {
         });
         let points: Vec<Pos2> = points.map(|p| self.at(p)).collect();
         self.path(&points);
+    }
+
+    /// A waning moon whose dark side is on the upper right.
+    fn moon(&self, center: Point, radius: f32) {
+        // Both arcs end shortly before the inner circle, three quarters as large, cuts the outer
+        // one, which leaves the tips blunt.
+        let [x, y] = center;
+        let off = 0.54 * radius;
+        let mut around = self.arc_points(center, radius, [0.035, 0.715]);
+        let bite = self.arc_points([x + off, y - off], 0.775 * radius, [0.575, 0.175]);
+        around.extend(bite);
+        self.painter.add(Shape::closed_line(around, self.stroke));
     }
 
     /// A drop that hangs from `tip`, round about `center`.

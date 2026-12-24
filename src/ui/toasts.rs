@@ -385,7 +385,7 @@ pub fn open_on_desktop(target: impl AsRef<OsStr>) {
 mod tests {
     use egui::{Event, PointerButton, RawInput};
 
-    use super::super::window::placement;
+    use super::super::window::{placement, Prefer};
     use super::*;
 
     const SCREENS: [[f32; 2]; 6] = [
@@ -405,7 +405,7 @@ mod tests {
     /// The app window when Encore's own has the size `screen`.
     fn app_window(screen: Vec2) -> Rect {
         let t = PanelTheme::new(None, false, screen);
-        placement(whole(screen), t.scale).rect
+        placement(whole(screen), t.scale, false, Prefer::default()).rect
     }
 
     /// Toasts in an egui context without a screen.

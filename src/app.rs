@@ -1,7 +1,8 @@
 pub mod keys;
 pub mod playback;
+pub mod settings;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use encore::genius::Genius;
 use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState, SongKey};
 
 use crate::art::ArtLoader;
-use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting};
+use crate::config::Config;
 use crate::export::{self, Aspect, ExportJob, ExportRequest, ExportStatus, Quality};
 use crate::layout::Layout;
 use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
@@ -26,6 +27,7 @@ use crate::ui::window::{AppWindow, Choice, MenuButton, Playing};
 use crate::ui::{self, seek_target, ArtView, ColourSource, SongLyrics, View, SEEK_STEP};
 use keys::{Action, Keys, Open};
 use playback::Playback;
+use settings::{Change, Effect, Settings};
 
 const PLAYING_FRAME: Duration = Duration::from_millis(33);
 const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -35,7 +37,6 @@ const SAVED_TOAST: Duration = Duration::from_secs(8);
 const FAILED_TOAST: Duration = Duration::from_secs(10);
 const CANCELLED_TOAST: Duration = Duration::from_secs(3);
 const NOTICE_TOAST: Duration = Duration::from_secs(3);
-const FONT_TOAST: Duration = Duration::from_secs(3);
 
 /// How long until the next frame while nothing else asks for one, in a layout whose backdrop moves
 /// if `motion` is on; `busy` tells whether a fade or a notification is under way. The lyrics
@@ -144,29 +145,11 @@ pub struct App {
     art: ArtLoader,
     lyrics: LyricsProvider,
     genius: Genius,
-    layout: Layout,
+    settings: Settings,
     fullscreen: bool,
-    /// The mouse cursor is turned on. Turned off, it still shows when it is needed; see
-    /// [`MenuButton::show_cursor`].
-    cursor_on: bool,
-    lyrics_enabled: bool,
-    show_clock: bool,
-    motion: bool,
-    /// Whether each layout uses the artist image as its background, kept for the session.
-    artist_bg: HashMap<Layout, bool>,
-    /// Whether the album colours come from the artist image, following `artist_bg` for the
-    /// current layout, with the cross-fade after it changes.
+    /// Whether the album colours come from the artist image, following the artist background of
+    /// the current layout, with the cross-fade after it changes.
     colour_source: ColourSource,
-    tint: bool,
-    skip_buttons: bool,
-    /// Alignment of each layout's lyrics, kept for the session.
-    lyrics_align: HashMap<Layout, LyricsAlign>,
-    lyrics_flow: LyricsFlow,
-    lyrics_writing: LyricsWriting,
-    /// The display fonts `u` cycles through.
-    display_fonts: DisplayFonts,
-    /// The installed fonts with their text sizes, which exports also use.
-    text: TextLook,
     export_panel: Option<ExportPanel>,
     /// Formats ticked in the export panel, kept for the session.
     export_formats: Vec<Aspect>,
@@ -207,6 +190,7 @@ impl App {
             up_next_size: config.up_next_size,
         };
         text.install(&cc.egui_ctx);
+        let settings = Settings::new(&config, display_fonts, text);
 
         let ctx = cc.egui_ctx.clone();
         let player = Player::spawn(&config, Box::new(move || ctx.request_repaint()));
@@ -232,29 +216,17 @@ impl App {
         );
 
         let toasts = Toasts::default();
-        let light = is_light(config.window_theme, &ArtView::default());
+        let light = is_light(settings.window_theme, &ArtView::default());
 
         Self {
-            colour_source: ColourSource::new(config.artist_bg(config.layout)),
-            layout: config.layout,
-            lyrics_enabled: config.lyrics_enabled,
-            motion: config.motion,
-            artist_bg: Layout::all().map(|l| (l, config.artist_bg(l))).collect(),
-            tint: config.tint,
-            skip_buttons: config.skip_buttons,
-            lyrics_align: Layout::all().map(|l| (l, config.lyrics_align(l))).collect(),
-            lyrics_flow: config.lyrics_flow,
-            lyrics_writing: config.lyrics_writing,
-            display_fonts,
-            text,
-            show_clock: config.clock,
+            colour_source: ColourSource::new(settings.artist_bg()),
+            settings,
             config,
             player,
             art,
             lyrics,
             genius,
             fullscreen: true,
-            cursor_on: true,
             export_panel: None,
             export_formats: vec![Aspect::Portrait],
             export_quality: Quality::default(),
@@ -313,47 +285,9 @@ impl App {
         match action {
             Action::Fullscreen => self.fullscreen = !self.fullscreen,
             Action::Quit | Action::ToggleWindow | Action::OpenPage(_) | Action::CloseWindow => {}
-            Action::Cursor => {
-                self.cursor_on = !self.cursor_on;
-                if !self.cursor_on {
-                    // It goes at once, not when the button does.
-                    self.menu_button.dismiss();
-                }
-            }
+            Action::Set(change) => self.change(ctx, change),
             Action::TogglePause => self.send(Command::TogglePause, state),
             Action::Playback(command) => self.send(command, state),
-            Action::Layout => self.layout = self.layout.next(),
-            Action::LayoutBack => self.layout = self.layout.prev(),
-            Action::Lyrics => self.lyrics_enabled = !self.lyrics_enabled,
-            Action::Clock => self.show_clock = !self.show_clock,
-            Action::Motion => self.motion = !self.motion,
-            Action::ArtistBackground if !self.layout.artist_image => {
-                let text = format!("{} always uses the album cover", self.layout.name);
-                self.toasts
-                    .replace("Artist background", Toast::new(text, NOTICE_TOAST));
-            }
-            Action::ArtistBackground => {
-                let on = self.artist_bg_for(self.layout);
-                self.artist_bg.insert(self.layout, !on);
-            }
-            Action::Tint => self.tint = !self.tint,
-            Action::SkipButtons => self.skip_buttons = !self.skip_buttons,
-            Action::LyricsAlign if !self.layout.aligns_lyrics => {}
-            Action::LyricsAlign => {
-                let align = self.lyrics_align_for(self.layout).next();
-                self.lyrics_align.insert(self.layout, align);
-            }
-            Action::LyricsFlow if self.layout.writes_lyrics => {
-                self.lyrics_writing = self.lyrics_writing.next();
-                let text = self.lyrics_writing.description();
-                self.toasts
-                    .replace("Lyrics", Toast::new(text, NOTICE_TOAST));
-            }
-            Action::LyricsFlow => self.lyrics_flow = self.lyrics_flow.next(),
-            Action::DisplayFont | Action::DisplayFontBack => {
-                let change = self.display_fonts.step(action == Action::DisplayFont);
-                self.apply_font_change(ctx, change);
-            }
             Action::SeekBack | Action::SeekForward => {
                 if let Some(song) = &state.current {
                     let from = self.position(state);
@@ -400,48 +334,37 @@ impl App {
         }
     }
 
-    /// Installs a display font switched to, with its text sizes, and says what happened in a
-    /// toast.
-    fn apply_font_change(&mut self, ctx: &egui::Context, change: fonts::Change) {
-        if self.text.follow(&change) {
-            self.text.install(ctx);
+    fn change(&mut self, ctx: &egui::Context, change: Change) {
+        let effect = self.settings.apply(change);
+        self.finish(ctx, effect);
+        if change == Change::Cursor && !self.settings.cursor {
+            // It goes at once, not when the button does.
+            self.menu_button.dismiss();
         }
-        let toast = match change {
-            fonts::Change::Switched(font, _) => {
-                Toast::new(format!("Display font: {}", font.name()), FONT_TOAST)
+    }
+
+    /// Does what a change of the settings leaves to do.
+    fn finish(&mut self, ctx: &egui::Context, effect: Effect) {
+        if effect.install_fonts {
+            self.settings.text.install(ctx);
+        }
+        if let Some(notice) = effect.notice {
+            let mut toast = Toast::new(notice.title, NOTICE_TOAST);
+            if let Some(detail) = notice.detail {
+                toast = toast.detail(detail);
             }
-            fonts::Change::Loading(name) => {
-                Toast::new(format!("Display font: {name}"), FONT_TOAST).detail("Loading…")
-            }
-            fonts::Change::OnlyOne(name) => Toast::new(format!("Display font: {name}"), FONT_TOAST)
-                .detail("The only display font; list more under display_fonts in the config"),
-            fonts::Change::Failed(name) => {
-                Toast::new(format!("Display font: {name} not found"), FONT_TOAST)
-                    .detail(format!("Staying with {}", self.text.font.name()))
-            }
-        };
-        self.toasts.replace("Display font", toast);
+            self.toasts.replace(notice.replaces, toast);
+        }
     }
 
     /// Takes the album colours from the artist image while the current layout uses it as the
     /// background, cross-fading from the colours shown so far when that changes.
     fn follow_colour_source(&mut self) {
-        let artist = self.artist_bg_for(self.layout);
+        let artist = self.settings.artist_bg();
         if artist != self.colour_source.artist() {
             let shown = self.art_view().scheme();
             self.colour_source.set(artist, shown, Instant::now());
         }
-    }
-
-    fn artist_bg_for(&self, layout: Layout) -> bool {
-        self.artist_bg.get(&layout).copied().unwrap_or(false)
-    }
-
-    fn lyrics_align_for(&self, layout: Layout) -> LyricsAlign {
-        self.lyrics_align
-            .get(&layout)
-            .copied()
-            .unwrap_or(layout.lyrics_align)
     }
 
     /// The song's lyrics, looked up even when the lyrics column is turned off.
@@ -464,6 +387,7 @@ impl App {
         let audio_found = song
             .local_path(self.config.music_dir.as_deref())
             .is_some_and(|path| path.is_file());
+        let settings = &self.settings;
         self.export_panel = Some(ExportPanel::new(
             song,
             next,
@@ -472,15 +396,15 @@ impl App {
             self.marks,
             audio_found,
             LiveLook {
-                layout: self.layout,
-                motion: self.motion,
-                artist_bg: self.artist_bg.clone(),
-                tint: self.tint,
-                skip_buttons: self.skip_buttons,
-                lyrics_align: self.lyrics_align.clone(),
-                lyrics_flow: self.lyrics_flow,
-                lyrics_writing: self.lyrics_writing,
-                text: self.text.clone(),
+                layout: settings.layout,
+                motion: settings.motion,
+                artist_bg: settings.artist_bg.clone(),
+                tint: settings.tint,
+                skip_buttons: settings.skip_buttons,
+                lyrics_align: settings.lyrics_align.clone(),
+                lyrics_flow: settings.lyrics_flow,
+                lyrics_writing: settings.lyrics_writing,
+                text: settings.text.clone(),
             },
         ));
     }
@@ -492,7 +416,7 @@ impl App {
         let lyrics = self.song_lyrics(panel.song());
         panel.refresh_lyrics(&lyrics, position);
         panel.refresh_notes(song_notes(&self.genius, panel.song(), panel.lyrics()));
-        let material = Material::new(art_view(&self.art, &self.colour_source), self.tint);
+        let material = Material::new(art_view(&self.art, &self.colour_source), self.settings.tint);
         match panel.show(
             ctx,
             theme,
@@ -525,15 +449,11 @@ impl App {
             .current
             .as_ref()
             .is_some_and(|s| s.lyrics_key() == key);
-        // The timing view docks away from the lyrics: right when an aligned layout's lyrics sit
-        // on the left, else left.
-        let dock_right =
-            self.layout.aligns_lyrics && self.lyrics_align_for(self.layout) == LyricsAlign::Left;
         let env = lyrics_panel::Env {
             provider: &self.lyrics,
             elapsed: playing.then_some(position),
-            dock_right,
-            lyrics_visible: self.lyrics_enabled,
+            dock_right: self.settings.prefer().right,
+            lyrics_visible: self.settings.lyrics_enabled,
             playing: state.state == PlayState::Playing,
             typing: self.keys.typing(),
         };
@@ -632,7 +552,11 @@ impl App {
             state,
             singers: None,
         };
-        let Some(song) = state.current.as_ref().filter(|_| self.lyrics_enabled) else {
+        let Some(song) = state
+            .current
+            .as_ref()
+            .filter(|_| self.settings.lyrics_enabled)
+        else {
             return without_singers(LyricsState::NotFound);
         };
         let key = song.lyrics_key();
@@ -660,7 +584,7 @@ impl App {
 
     /// What the panels' surfaces are made of.
     fn material(&self) -> Material<'_> {
-        Material::new(self.art_view(), self.tint)
+        Material::new(self.art_view(), self.settings.tint)
     }
 
     /// Colours and scale of the panels, following the cover's colours with their cross-fade, the
@@ -668,7 +592,7 @@ impl App {
     fn panel_theme(&mut self, ctx: &egui::Context) -> PanelTheme {
         let window = ctx.content_rect().size();
         let scheme = self.material().scheme();
-        let light = is_light(self.config.window_theme, &self.art_view());
+        let light = is_light(self.settings.window_theme, &self.art_view());
         self.theme_switch.theme(light, Instant::now(), |light| {
             PanelTheme::new(scheme.as_ref(), light, window)
         })
@@ -676,27 +600,28 @@ impl App {
 
     /// Everything the layout draws but the notes, which depend on the rest.
     fn view<'a>(&'a self, state: &'a PlayerState, lyrics: &'a SongLyrics) -> View<'a> {
+        let settings = &self.settings;
         View {
             player: state,
             art: self.art_view(),
             next_cover: self.art.next_cover(),
-            show_clock: self.show_clock,
-            lyrics_enabled: self.lyrics_enabled,
+            show_clock: settings.clock,
+            lyrics_enabled: settings.lyrics_enabled,
             lyrics: lyrics.state.clone(),
             singers: lyrics.singers.as_deref(),
             notes: None,
             notes_missing: false,
             now: chrono::Local::now(),
             capture: false,
-            motion: self.motion,
-            artist_bg: self.artist_bg_for(self.layout),
-            tint: self.tint,
-            skip_buttons: self.skip_buttons,
-            lyrics_align: self.lyrics_align_for(self.layout),
-            lyrics_flow: self.lyrics_flow,
-            lyrics_writing: self.lyrics_writing,
-            sizes: self.text.sizes,
-            up_next_size: self.text.up_next_size,
+            motion: settings.motion,
+            artist_bg: settings.artist_bg(),
+            tint: settings.tint,
+            skip_buttons: settings.skip_buttons,
+            lyrics_align: settings.lyrics_align(),
+            lyrics_flow: settings.lyrics_flow,
+            lyrics_writing: settings.lyrics_writing,
+            sizes: settings.text.sizes,
+            up_next_size: settings.text.up_next_size,
         }
     }
 
@@ -715,9 +640,14 @@ impl App {
         let area = ui.max_rect().size();
         let panel = self.export_panel.as_ref();
         let for_export = panel.and_then(|panel| panel.song_to_look_up(&self.export_formats));
-        let query = notes_query(self.layout, area, &view, previewing, for_export, |key| {
-            self.genius.settled(key)
-        });
+        let query = notes_query(
+            self.settings.layout,
+            area,
+            &view,
+            previewing,
+            for_export,
+            |key| self.genius.settled(key),
+        );
         self.genius.keep_waiting(&query.songs);
         for song in &query.songs {
             self.genius.request(song);
@@ -731,7 +661,7 @@ impl App {
             .page
             .as_ref()
             .is_some_and(|(song, lyrics)| self.genius.has_nothing(song, lyrics.as_ref()));
-        let command = (self.layout.draw)(ui, &view);
+        let command = (self.settings.layout.draw)(ui, &view);
         // The backdrops of the app window and the panels block clicks; this guards against any that
         // slip through.
         command.filter(|_| !self.open(state).covers())
@@ -749,11 +679,14 @@ impl App {
         let env = pages::Env {
             config: &self.config,
             player: state,
-            lyrics: self.lyrics_enabled.then_some(lyrics),
-            layout: self.layout,
-            font: self.text.font.name(),
+            settings: &self.settings,
+            lyrics: self.settings.lyrics_enabled.then_some(lyrics),
+            layout: self.settings.layout,
+            font: self.settings.text.font.name(),
             fullscreen: self.fullscreen,
             art_file: self.art.current().map(|art| art.song_file.as_str()),
+            art: self.art_view(),
+            next_cover: self.art.next_cover(),
         };
         let playing = Playing {
             position,
@@ -777,13 +710,12 @@ impl eframe::App for App {
         }
         let state = self.player.state();
         self.track_marks(&state);
-        if let Some(change) = self.display_fonts.poll() {
-            self.apply_font_change(&ctx, change);
-        }
+        let effect = self.settings.poll_fonts();
+        self.finish(&ctx, effect);
         self.handle_keys(&ctx, &state);
         if let Some(song) = &state.current {
             self.art.request(song);
-            if self.artist_bg_for(self.layout) {
+            if self.settings.artist_bg() {
                 self.art.want_artist_image(song);
             }
         }
@@ -807,6 +739,7 @@ impl eframe::App for App {
         if self.menu_button.show(&ctx, &theme, covered) {
             self.run_action(&ctx, Action::ToggleWindow, &state);
         }
+        self.window.follow(&ctx, &theme, self.settings.prefer());
         if let Some(choice) = self.show_window(&ctx, &theme, &state, &lyrics.state, position) {
             self.run_action(&ctx, keys::chosen(choice), &state);
         }
@@ -834,8 +767,9 @@ impl eframe::App for App {
             || !self.toasts.is_empty();
         let open = self.open(&state);
         self.menu_button
-            .show_cursor(&ctx, self.cursor_on, open.covers());
-        let next = next_frame(state.state, self.layout, self.motion, busy, open);
+            .show_cursor(&ctx, self.settings.cursor, open.covers());
+        let Settings { layout, motion, .. } = self.settings;
+        let next = next_frame(state.state, layout, motion, busy, open);
         ctx.request_repaint_after(next);
         if let Some(wait) = self.playback.wait(now) {
             ctx.request_repaint_after(wait);
@@ -848,7 +782,7 @@ mod tests {
     use std::slice;
 
     use super::*;
-    use crate::config::TextSizes;
+    use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting, TextSizes};
     use crate::player::Origin;
     use crate::ui::pages::Page;
 

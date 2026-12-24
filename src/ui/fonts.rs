@@ -599,7 +599,24 @@ pub enum Change {
     Failed(String),
 }
 
-/// The display fonts `u` cycles through, looked up on a background thread.
+/// How far an entry of the list is from being shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Loading,
+    Ready,
+    Failed,
+}
+
+/// An entry of the list of display fonts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry<'a> {
+    pub name: &'a str,
+    pub status: Status,
+    /// It is the entry chosen last, though its font may still be loading.
+    pub selected: bool,
+}
+
+/// The display fonts to choose from, which `u` cycles through, looked up on a background thread.
 pub struct DisplayFonts {
     names: Vec<String>,
     slots: Vec<Slot>,
@@ -731,12 +748,37 @@ impl DisplayFonts {
         change
     }
 
+    /// The whole list, in its order.
+    pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
+        let entries = self.names.iter().zip(&self.slots).enumerate();
+        entries.map(|(i, (name, slot))| Entry {
+            name,
+            status: match slot {
+                Slot::Pending => Status::Loading,
+                Slot::Ready(_) => Status::Ready,
+                Slot::Failed => Status::Failed,
+            },
+            selected: i == self.selected,
+        })
+    }
+
+    /// Moves to the entry at `index`. `None` when it is unusable or the one chosen already.
+    pub fn select(&mut self, index: usize) -> Option<Change> {
+        let entry = self.entries().nth(index)?;
+        let usable = entry.status != Status::Failed && !entry.selected;
+        usable.then(|| self.go_to(index))
+    }
+
     /// Moves to the next usable font in the list, or the previous one unless `forward`.
     pub fn step(&mut self, forward: bool) -> Change {
         let usable = |i: usize| !matches!(self.slots[i], Slot::Failed);
         let Some(i) = step_index(self.slots.len(), self.selected, forward, usable) else {
             return Change::OnlyOne(self.names[self.shown].clone());
         };
+        self.go_to(i)
+    }
+
+    fn go_to(&mut self, i: usize) -> Change {
         self.selected = i;
         match &self.slots[i] {
             Slot::Ready(font) => {
@@ -763,10 +805,12 @@ mod tests {
 
     /// Waits for the lookup a step started to end.
     fn next_change(fonts: &mut DisplayFonts) -> Change {
+        let start = std::time::Instant::now();
         loop {
             if let Some(change) = fonts.poll() {
                 return change;
             }
+            assert!(start.elapsed().as_secs() < 10, "no lookup has ended");
             std::thread::yield_now();
         }
     }
@@ -913,6 +957,55 @@ mod tests {
         let fonts = DisplayFonts::new(&entries(&[missing]), 0, None, || {});
         assert_eq!(fonts.current().name(), "Figtree");
         assert_eq!(fonts.names, ["Figtree", "Missing"]);
+    }
+
+    /// The list as `name status`, with a star at the entry chosen last.
+    fn listed(fonts: &DisplayFonts) -> Vec<String> {
+        let line = |e: Entry<'_>| {
+            let star = if e.selected { "*" } else { "" };
+            format!("{} {:?}{star}", e.name, e.status)
+        };
+        fonts.entries().map(line).collect()
+    }
+
+    #[test]
+    fn choosing_a_font_that_is_ready_loading_or_failed() {
+        let (figtree, file) = (sized("Figtree", 0.8), sized(&font_file(), 0.6));
+        let missing = sized("/nonexistent/Missing-Regular.ttf", 0.4);
+        let list = [figtree.clone(), file.clone(), missing];
+        let mut fonts = DisplayFonts::new(&list, 0, None, || {});
+        // The lookups come in with `poll` alone.
+        let loading = ["Figtree Ready*", "LexendDeca Loading", "Missing Loading"];
+        assert_eq!(listed(&fonts), loading);
+        assert!(matches!(fonts.select(1), Some(Change::Loading(n)) if n == "LexendDeca"));
+        assert_eq!(fonts.current().name(), "Figtree");
+        let chosen = ["Figtree Ready", "LexendDeca Loading*", "Missing Loading"];
+        assert_eq!(listed(&fonts), chosen);
+        // Again, it changes nothing.
+        assert!(fonts.select(1).is_none());
+        assert!(matches!(
+            next_change(&mut fonts),
+            Change::Switched(font, sizes) if font.name() == "LexendDeca" && sizes == file.sizes
+        ));
+
+        // One that is ready is there at once.
+        assert!(matches!(
+            fonts.select(0),
+            Some(Change::Switched(font, sizes)) if font.name() == "Figtree" && sizes == figtree.sizes
+        ));
+        assert_eq!(fonts.current().name(), "Figtree");
+
+        // The unusable one goes back to what is shown, and cannot be chosen from then on.
+        if fonts.select(2).is_some() {
+            assert!(matches!(next_change(&mut fonts), Change::Failed(n) if n == "Missing"));
+        }
+        let failed = ["Figtree Ready*", "LexendDeca Ready", "Missing Failed"];
+        assert_eq!(listed(&fonts), failed);
+        for index in [2, 3, 100] {
+            assert!(fonts.select(index).is_none(), "{index}");
+        }
+        assert_eq!(listed(&fonts), failed);
+        assert_eq!(fonts.current().name(), "Figtree");
     }
 
     #[test]

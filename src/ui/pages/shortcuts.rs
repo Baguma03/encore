@@ -110,7 +110,14 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shortcut(&[K(Key::CloseBracket)], "Mark clip out-point", Export),
     shortcut(&[K(Key::Tab)], "Open / close this window", App),
     shortcut(
-        &[K(Key::Num3), K(Key::Num4), K(Key::Num5), K(Key::Num6)],
+        &[
+            K(Key::Num1),
+            K(Key::Num2),
+            K(Key::Num3),
+            K(Key::Num4),
+            K(Key::Num5),
+            K(Key::Num6),
+        ],
         "Switch pages in this window",
         App,
     ),

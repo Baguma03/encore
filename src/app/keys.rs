@@ -3,6 +3,7 @@
 
 use egui::{Context, Event, Key, Modifiers, RawInput, ViewportCommand};
 
+use super::settings::Change;
 use crate::player::Command;
 use crate::ui::pages::Page;
 use crate::ui::window::{AppWindow, Choice};
@@ -11,23 +12,12 @@ use crate::ui::window::{AppWindow, Choice};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Fullscreen,
-    Cursor,
+    /// Changes a setting of the display.
+    Set(Change),
     TogglePause,
     /// Something that the player is to do.
     Playback(Command),
     Quit,
-    Layout,
-    LayoutBack,
-    Lyrics,
-    Clock,
-    Motion,
-    ArtistBackground,
-    Tint,
-    SkipButtons,
-    LyricsAlign,
-    LyricsFlow,
-    DisplayFont,
-    DisplayFontBack,
     SeekBack,
     SeekForward,
     Previous,
@@ -142,21 +132,21 @@ pub fn key_action(press: Press, open: Open) -> Option<Action> {
         Key::Tab => Action::ToggleWindow,
         Key::Escape if open.page.is_some() => Action::CloseWindow,
         Key::F => Action::Fullscreen,
-        Key::C => Action::Cursor,
+        Key::C => Action::Set(Change::Cursor),
         Key::Space => Action::TogglePause,
         Key::Escape | Key::Q => Action::Quit,
-        Key::L => Action::Layout,
-        Key::H => Action::LayoutBack,
-        Key::Y => Action::Lyrics,
-        Key::T => Action::Clock,
-        Key::B => Action::Motion,
-        Key::A => Action::ArtistBackground,
-        Key::K => Action::Tint,
-        Key::S => Action::SkipButtons,
-        Key::J => Action::LyricsAlign,
-        Key::O => Action::LyricsFlow,
-        Key::U if shift => Action::DisplayFontBack,
-        Key::U => Action::DisplayFont,
+        Key::L => Action::Set(Change::NextLayout),
+        Key::H => Action::Set(Change::PreviousLayout),
+        Key::Y => Action::Set(Change::Lyrics),
+        Key::T => Action::Set(Change::Clock),
+        Key::B => Action::Set(Change::Motion),
+        Key::A => Action::Set(Change::ArtistBackground),
+        Key::K => Action::Set(Change::Tint),
+        Key::S => Action::Set(Change::SkipButtons),
+        Key::J => Action::Set(Change::LyricsAlign),
+        Key::O => Action::Set(Change::LyricsFlow),
+        Key::U if shift => Action::Set(Change::PreviousFont),
+        Key::U => Action::Set(Change::NextFont),
         Key::ArrowLeft => Action::SeekBack,
         Key::ArrowRight => Action::SeekForward,
         Key::Comma if shift => Action::Previous,
@@ -172,7 +162,7 @@ fn page_action(page: Page) -> Action {
     match page {
         Page::Lyrics => Action::OpenLyricsPanel,
         Page::Export => Action::OpenExport,
-        Page::Shortcuts | Page::About => Action::OpenPage(page),
+        Page::NowPlaying | Page::Display | Page::Shortcuts | Page::About => Action::OpenPage(page),
     }
 }
 
@@ -183,6 +173,7 @@ pub fn chosen(choice: Choice) -> Action {
         Choice::Fullscreen => Action::Fullscreen,
         Choice::Quit => Action::Quit,
         Choice::Playback(command) => Action::Playback(command),
+        Choice::Set(change) => Action::Set(change),
         Choice::Close => Action::CloseWindow,
     }
 }
@@ -335,6 +326,14 @@ mod tests {
         page: Some(Page::Shortcuts),
         ..NONE
     };
+    const NOW_PLAYING: Open = Open {
+        page: Some(Page::NowPlaying),
+        ..NONE
+    };
+    const DISPLAY: Open = Open {
+        page: Some(Page::Display),
+        ..NONE
+    };
     const EXPORT: Open = Open {
         export: true,
         ..NONE
@@ -343,6 +342,14 @@ mod tests {
         lyrics: true,
         ..NONE
     };
+
+    /// The pages that are not dialogs.
+    const OWN_PAGES: [Page; 4] = [
+        Page::NowPlaying,
+        Page::Display,
+        Page::Shortcuts,
+        Page::About,
+    ];
 
     fn act(key: Key, open: Open) -> Option<Action> {
         key_action(Press::key(key), open)
@@ -449,14 +456,17 @@ mod tests {
         assert_eq!(act(Key::E, NONE), Some(Action::OpenExport));
         assert_eq!(act(Key::E, EXPORT), Some(Action::CloseExport));
         assert_eq!(act(Key::F11, EXPORT), Some(Action::Fullscreen));
-        assert_eq!(act(Key::A, NONE), Some(Action::ArtistBackground));
-        assert_eq!(act(Key::K, NONE), Some(Action::Tint));
-        assert_eq!(act(Key::S, NONE), Some(Action::SkipButtons));
+        assert_eq!(
+            act(Key::A, NONE),
+            Some(Action::Set(Change::ArtistBackground))
+        );
+        assert_eq!(act(Key::K, NONE), Some(Action::Set(Change::Tint)));
+        assert_eq!(act(Key::S, NONE), Some(Action::Set(Change::SkipButtons)));
         assert_eq!(act(Key::K, EXPORT), None);
         assert_eq!(act(Key::S, EXPORT), None);
-        assert_eq!(act(Key::J, NONE), Some(Action::LyricsAlign));
+        assert_eq!(act(Key::J, NONE), Some(Action::Set(Change::LyricsAlign)));
         assert_eq!(act(Key::J, EXPORT), None);
-        assert_eq!(act(Key::O, NONE), Some(Action::LyricsFlow));
+        assert_eq!(act(Key::O, NONE), Some(Action::Set(Change::LyricsFlow)));
         assert_eq!(act(Key::O, EXPORT), None);
         assert_eq!(act(Key::Z, NONE), None);
     }
@@ -464,13 +474,16 @@ mod tests {
     #[test]
     fn u_cycles_the_display_font() {
         let shift_u = Press::shift(Key::U);
-        assert_eq!(act(Key::U, NONE), Some(Action::DisplayFont));
-        assert_eq!(key_action(shift_u, NONE), Some(Action::DisplayFontBack));
+        assert_eq!(act(Key::U, NONE), Some(Action::Set(Change::NextFont)));
+        assert_eq!(
+            key_action(shift_u, NONE),
+            Some(Action::Set(Change::PreviousFont))
+        );
         // It works on the Shortcuts page, like the other display keys.
-        assert_eq!(act(Key::U, SHORTCUTS), Some(Action::DisplayFont));
+        assert_eq!(act(Key::U, SHORTCUTS), Some(Action::Set(Change::NextFont)));
         assert_eq!(
             key_action(shift_u, SHORTCUTS),
-            Some(Action::DisplayFontBack)
+            Some(Action::Set(Change::PreviousFont))
         );
         // The panels keep it from the layout, and typing never triggers it.
         let typing = Open {
@@ -490,7 +503,7 @@ mod tests {
     #[test]
     fn shift_y_opens_the_lyrics_manager_and_y_toggles_lyrics() {
         let shift_y = Press::shift(Key::Y);
-        assert_eq!(act(Key::Y, NONE), Some(Action::Lyrics));
+        assert_eq!(act(Key::Y, NONE), Some(Action::Set(Change::Lyrics)));
         assert_eq!(key_action(shift_y, NONE), Some(Action::OpenLyricsPanel));
         assert_eq!(
             key_action(shift_y, SHORTCUTS),
@@ -500,10 +513,13 @@ mod tests {
         assert_eq!(key_action(shift_y, LYRICS), Some(Action::CloseLyricsPanel));
         assert_eq!(act(Key::Y, LYRICS), None);
         // Shift does not matter for the other letters.
-        assert_eq!(key_action(Press::shift(Key::L), NONE), Some(Action::Layout));
+        assert_eq!(
+            key_action(Press::shift(Key::L), NONE),
+            Some(Action::Set(Change::NextLayout))
+        );
         assert_eq!(
             key_action(Press::shift(Key::H), NONE),
-            Some(Action::LayoutBack)
+            Some(Action::Set(Change::PreviousLayout))
         );
     }
 
@@ -624,7 +640,8 @@ mod tests {
             steer(&mut window, act(key, open).expect("an action"));
             window.page()
         };
-        assert_eq!(press(Key::Tab), Some(Page::About));
+        // At first the first one.
+        assert_eq!(press(Key::Tab), Some(Page::NowPlaying));
         assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
         assert_eq!(press(Key::Tab), None);
         assert_eq!(press(Key::Tab), Some(Page::Shortcuts));
@@ -634,6 +651,10 @@ mod tests {
         assert_eq!(press(Key::D), Some(Page::About));
         assert_eq!(press(Key::D), None);
         assert_eq!(press(Key::Tab), Some(Page::About));
+        assert_eq!(press(Key::Num2), Some(Page::Display));
+        assert_eq!(press(Key::Tab), None);
+        assert_eq!(press(Key::Tab), Some(Page::Display));
+        assert_eq!(press(Key::Num1), Some(Page::NowPlaying));
     }
 
     #[test]
@@ -696,19 +717,19 @@ mod tests {
             (key(Key::ArrowRight), Action::SeekForward),
             (key(Key::OpenBracket), Action::MarkIn),
             (key(Key::CloseBracket), Action::MarkOut),
-            (key(Key::L), Action::Layout),
-            (key(Key::H), Action::LayoutBack),
-            (key(Key::T), Action::Clock),
-            (key(Key::B), Action::Motion),
-            (key(Key::A), Action::ArtistBackground),
-            (key(Key::K), Action::Tint),
-            (key(Key::S), Action::SkipButtons),
-            (key(Key::J), Action::LyricsAlign),
-            (key(Key::O), Action::LyricsFlow),
-            (key(Key::U), Action::DisplayFont),
-            (shift(Key::U), Action::DisplayFontBack),
-            (key(Key::Y), Action::Lyrics),
-            (key(Key::C), Action::Cursor),
+            (key(Key::L), Action::Set(Change::NextLayout)),
+            (key(Key::H), Action::Set(Change::PreviousLayout)),
+            (key(Key::T), Action::Set(Change::Clock)),
+            (key(Key::B), Action::Set(Change::Motion)),
+            (key(Key::A), Action::Set(Change::ArtistBackground)),
+            (key(Key::K), Action::Set(Change::Tint)),
+            (key(Key::S), Action::Set(Change::SkipButtons)),
+            (key(Key::J), Action::Set(Change::LyricsAlign)),
+            (key(Key::O), Action::Set(Change::LyricsFlow)),
+            (key(Key::U), Action::Set(Change::NextFont)),
+            (shift(Key::U), Action::Set(Change::PreviousFont)),
+            (key(Key::Y), Action::Set(Change::Lyrics)),
+            (key(Key::C), Action::Set(Change::Cursor)),
             (key(Key::F), Action::Fullscreen),
             (key(Key::Q), Action::Quit),
         ]
@@ -743,8 +764,13 @@ mod tests {
     }
 
     #[test]
-    fn keys_with_the_window_on_shortcuts_or_about() {
-        for (open, page) in [(SHORTCUTS, Page::Shortcuts), (ABOUT, Page::About)] {
+    fn keys_with_the_window_on_a_page_of_its_own() {
+        for (open, page) in [
+            (NOW_PLAYING, Page::NowPlaying),
+            (DISPLAY, Page::Display),
+            (SHORTCUTS, Page::Shortcuts),
+            (ABOUT, Page::About),
+        ] {
             let key = |key, of| {
                 let action = if of == page {
                     Action::CloseWindow
@@ -759,6 +785,8 @@ mod tests {
                 (Press::key(Key::E), Action::OpenExport),
                 key(Key::Questionmark, Page::Shortcuts),
                 key(Key::D, Page::About),
+                (Press::key(Key::Num1), Action::OpenPage(Page::NowPlaying)),
+                (Press::key(Key::Num2), Action::OpenPage(Page::Display)),
                 (Press::key(Key::Num3), Action::OpenLyricsPanel),
                 (Press::key(Key::Num4), Action::OpenExport),
                 (Press::key(Key::Num5), Action::OpenPage(Page::Shortcuts)),
@@ -771,7 +799,7 @@ mod tests {
 
     #[test]
     fn only_fullscreen_acts_while_typing() {
-        for open in [NONE, SHORTCUTS, EXPORT, LYRICS, ABOUT] {
+        for open in [NONE, NOW_PLAYING, DISPLAY, SHORTCUTS, EXPORT, LYRICS, ABOUT] {
             let typing = Open {
                 typing: true,
                 ..open
@@ -800,7 +828,7 @@ mod tests {
 
     #[test]
     fn pages_that_need_a_song_do_nothing_without_one() {
-        for open in [NONE, ABOUT, SHORTCUTS] {
+        for open in [NONE, NOW_PLAYING, DISPLAY, ABOUT, SHORTCUTS] {
             let open = Open {
                 song: false,
                 ..open
@@ -811,6 +839,9 @@ mod tests {
             }
             assert!(act(Key::Questionmark, open).is_some());
             assert!(act(Key::D, open).is_some());
+            for key in [Key::Num1, Key::Num2] {
+                assert_eq!(act(key, open).is_some(), open.page.is_some(), "{key:?}");
+            }
         }
     }
 
@@ -836,7 +867,7 @@ mod tests {
         ];
         for (page, action) in opens {
             assert_eq!(chosen(Choice::Page(page)), action);
-            for before in [Page::Shortcuts, Page::About] {
+            for before in OWN_PAGES {
                 let mut window = AppWindow::default();
                 window.open(before);
                 steer(&mut window, action);
@@ -850,7 +881,7 @@ mod tests {
 
     #[test]
     fn the_window_and_the_dialogs_cover_the_layout() {
-        for open in [ABOUT, SHORTCUTS, EXPORT, LYRICS] {
+        for open in [NOW_PLAYING, DISPLAY, ABOUT, SHORTCUTS, EXPORT, LYRICS] {
             assert!(open.covers(), "{open:?}");
         }
         assert!(!NONE.covers());
@@ -859,7 +890,7 @@ mod tests {
     #[test]
     fn choices_open_pages_and_steer_encores_window() {
         let mut window = AppWindow::default();
-        for page in [Page::Shortcuts, Page::About] {
+        for page in OWN_PAGES {
             for _ in 0..2 {
                 // Choosing the page that is showing leaves it open.
                 steer(&mut window, chosen(Choice::Page(page)));
@@ -867,7 +898,11 @@ mod tests {
             }
             let playback = chosen(Choice::Playback(Command::Next));
             assert_eq!(playback, Action::Playback(Command::Next));
-            for action in [Action::Fullscreen, Action::Layout, playback] {
+            for action in [
+                Action::Fullscreen,
+                Action::Set(Change::NextLayout),
+                playback,
+            ] {
                 steer(&mut window, action);
                 assert_eq!(window.page(), Some(page), "{action:?}");
             }
@@ -950,12 +985,12 @@ mod tests {
         let mut b = Bench::default();
         b.frame(vec![]);
         assert_eq!(b.frame(vec![DOWN()]), [Action::ToggleWindow]);
-        assert_eq!(b.window.page(), Some(Page::About));
+        assert_eq!(b.window.page(), Some(Page::NowPlaying));
         for _ in 0..3 {
             assert_eq!(b.frame(vec![DOWN()]), []);
         }
         assert_eq!(b.frame(vec![UP()]), []);
-        assert_eq!(b.window.page(), Some(Page::About));
+        assert_eq!(b.window.page(), Some(Page::NowPlaying));
         // The next press, with its repeats and its release in the same frame.
         let events = vec![DOWN(), DOWN(), UP()];
         assert_eq!(b.frame(events), [Action::ToggleWindow]);

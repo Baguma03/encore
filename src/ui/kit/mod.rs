@@ -12,8 +12,8 @@ mod surface;
 use egui::emath::GuiRounding;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align, Align2, FontId, Frame, Label, Layout, Margin, Painter, Pos2, Rect, Response, RichText,
-    Sense, Shape, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, FontId, Frame, Label, Layout, Margin, Painter, Pos2, Rect, Response,
+    RichText, Sense, Shape, Ui, UiBuilder, Vec2,
 };
 
 pub use controls::*;
@@ -25,8 +25,11 @@ pub use surface::*;
 use super::panel_theme::PanelTheme;
 use super::{font_bold, font_light};
 
-/// Text sizes: a panel's title, bold; the labels of controls and the headings of cards, bold;
-/// everything else; and hints and other side notes.
+/// Text sizes: the one thing that a page is about, bold, and the line below it; a panel's title,
+/// bold; the labels of controls and the headings of cards, bold; everything else; and hints and
+/// other side notes.
+const LEAD: f32 = 30.0;
+const LEAD_LINE: f32 = 18.0;
 const TITLE: f32 = 22.0;
 const CONTROL: f32 = 14.0;
 const BODY: f32 = 14.0;
@@ -60,6 +63,18 @@ const FULL_ROW: f32 = 56.0;
 const LABEL_GAP: f32 = 2.0;
 /// Opacity, of 255, of the line between two settings.
 const HAIRLINE: u8 = 18;
+/// Most width of the text of an empty state, and the sides of its disc and of the icon on it.
+const EMPTY_WIDTH: f32 = 360.0;
+const EMPTY_DISC: f32 = 72.0;
+const EMPTY_ICON: f32 = 32.0;
+
+pub fn lead_font(t: &PanelTheme) -> FontId {
+    font_bold(t.px(LEAD))
+}
+
+pub fn lead_line_font(t: &PanelTheme) -> FontId {
+    font_light(t.px(LEAD_LINE))
+}
 
 pub fn title_font(t: &PanelTheme) -> FontId {
     font_bold(t.px(TITLE))
@@ -202,6 +217,68 @@ pub fn fact(ui: &mut Ui, t: &PanelTheme, label: &str, value: &str) {
     });
 }
 
+/// `text` in the width of `ui`, in at most `rows` rows; what is cut off is in a tooltip.
+pub fn clamped(ui: &mut Ui, text: &str, font: FontId, color: Color32, rows: usize) {
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, ui.available_width());
+    job.wrap.max_rows = rows;
+    let galley = ui.painter().layout_job(job);
+    let cut = galley.elided;
+    let shown = ui.add(Label::new(galley).selectable(false));
+    if cut {
+        shown.on_hover_text(text);
+    }
+}
+
+/// What a page shows while it has nothing: what is missing, and in `hint` what to do about it, in
+/// the middle of a space `height` high. With `action` it has a button that says so; returns whether
+/// that is clicked.
+pub fn empty_state(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    height: f32,
+    icon: Icon,
+    title: &str,
+    hint: &str,
+    action: Option<&str>,
+) -> bool {
+    let width = ui.available_width();
+    let text = |text: &str, font, color| {
+        let most = width.min(t.px(EMPTY_WIDTH));
+        let mut job = LayoutJob::simple(text.to_owned(), font, color, most);
+        job.halign = Align::Center;
+        ui.painter().layout_job(job)
+    };
+    let title = text(title, title_font(t), t.heading);
+    let hint = text(hint, body_font(t), t.body);
+    let disc = Vec2::splat(t.px(EMPTY_DISC));
+    let (near, far) = (t.px(GAP_S), t.px(GAP_XL));
+    let texts = title.size().y + near + hint.size().y;
+    let button_height = action.map_or(0.0, |_| far + t.px(ACTION_HEIGHT));
+    let least = disc.y + far + texts + button_height;
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height.max(least)), Sense::hover());
+    let middle = rect.center().x;
+    let mut top = (rect.center().y - least / 2.0).round_ui();
+    let place = Align2::CENTER_TOP.anchor_size(Pos2::new(middle, top), disc);
+    ui.painter().extend(raised(t, place, disc.y / 2.0, t.card));
+    let place = Rect::from_center_size(place.center(), Vec2::splat(t.px(EMPTY_ICON)));
+    icon.paint(ui.painter(), place, t.muted);
+    top += disc.y + far;
+    for (galley, gap) in [(title, near), (hint, far)] {
+        let below = galley.size().y + gap;
+        let at = Pos2::new(middle, top);
+        ui.painter().galley(at, galley, Color32::PLACEHOLDER);
+        top += below;
+    }
+    let Some(action) = action else {
+        return false;
+    };
+    let place = Rect::from_x_y_ranges(rect.x_range(), top..=top + t.px(ACTION_HEIGHT));
+    let layout = Layout::top_down(Align::Center);
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(place).layout(layout));
+    button(&mut ui, t, Emphasis::Secondary, None, action, true).clicked()
+}
+
 /// How much room the row of a setting takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Density {
@@ -223,7 +300,7 @@ pub struct Setting<'a> {
 }
 
 impl<'a> Setting<'a> {
-    pub fn compact(icon: Icon, label: &'a str) -> Self {
+    pub const fn compact(icon: Icon, label: &'a str) -> Self {
         Self {
             icon,
             label,
@@ -245,7 +322,7 @@ impl<'a> Setting<'a> {
         Self { blocked, ..self }
     }
 
-    fn height(&self, t: &PanelTheme) -> f32 {
+    pub fn height(&self, t: &PanelTheme) -> f32 {
         t.px(match self.density {
             Density::Compact => COMPACT_ROW,
             Density::Full => FULL_ROW,
@@ -279,7 +356,7 @@ impl<'a> Setting<'a> {
         let (icon, label) = if self.blocked.is_some() {
             (t.disabled_text(), t.disabled_text())
         } else {
-            let lift = |color: egui::Color32| color.lerp_to_gamma(t.heading, lit);
+            let lift = |color: Color32| color.lerp_to_gamma(t.heading, lit);
             (lift(t.body), lift(t.text))
         };
         let side = Vec2::splat(t.px(ICON));
@@ -387,7 +464,7 @@ pub fn switch_width(ui: &Ui, t: &PanelTheme, setting: &Setting<'_>) -> f32 {
     let label = setting.label.to_owned();
     let galley = ui
         .painter()
-        .layout_no_wrap(label, font, egui::Color32::PLACEHOLDER);
+        .layout_no_wrap(label, font, Color32::PLACEHOLDER);
     let width = label_inset(t) + galley.size().x + t.px(GAP_M) + switch_size(t).x;
     width.ceil()
 }
@@ -410,7 +487,7 @@ pub fn switch_row(ui: &mut Ui, t: &PanelTheme, setting: &Setting<'_>, on: bool) 
 #[cfg(test)]
 mod tests {
     use egui::epaint::ClippedShape;
-    use egui::{Color32, Event, Id, RawInput};
+    use egui::{Event, Id, RawInput};
 
     use super::super::scheme::{contrast, luminance, Scheme};
     use super::*;
