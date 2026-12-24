@@ -1,8 +1,10 @@
-//! The app window: one window over the layout with a sidebar to go from page to page, a header and
-//! the page itself, which scrolls. It is as large as Encore's own window leaves room for, up to a
-//! size that every page shares.
+//! The app window: one window over the layout with a sidebar to go from page to page, a header, the
+//! page itself, which scrolls, and the playback strip below it. It is as large as Encore's own
+//! window leaves room for, up to a size that every page shares.
 
+mod menu_button;
 mod sidebar;
+mod strip;
 
 use egui::emath::GuiRounding;
 use egui::{
@@ -10,14 +12,18 @@ use egui::{
     UiBuilder, UiKind, Vec2,
 };
 
+pub use menu_button::MenuButton;
+pub use strip::{Playing, HEIGHT as STRIP_HEIGHT};
+
 use super::kit::{
-    icon_button, side, title_font, Icon, Material, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL,
-    NAV_HEIGHT,
+    self, icon_button, side, title_font, Icon, Material, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S,
+    GAP_XL, NAV_HEIGHT,
 };
 use super::pages::{about, shortcuts, Env, Page};
 use super::panel_theme::PanelTheme;
 use super::widgets::ease;
 use super::with_alpha;
+use crate::player::Command;
 
 /// The largest size, and the height it can grow to where there is no room for the width.
 const SIZE: Vec2 = Vec2::new(1240.0, 800.0);
@@ -45,6 +51,8 @@ pub enum Choice {
     Page(Page),
     Fullscreen,
     Quit,
+    /// Something that the player is to do.
+    Playback(Command),
     /// Close the window.
     Close,
 }
@@ -78,6 +86,7 @@ struct Parts {
     sidebar: Rect,
     header: Rect,
     page: Rect,
+    strip: Rect,
 }
 
 impl Parts {
@@ -90,11 +99,13 @@ impl Parts {
         let (sidebar, rest) = placement
             .rect
             .split_left_right_at_x(placement.rect.left() + t.px(width));
-        let (header, page) = rest.split_top_bottom_at_y(rest.top() + t.px(HEADER));
+        let (header, rest) = rest.split_top_bottom_at_y(rest.top() + t.px(HEADER));
+        let (page, strip) = rest.split_top_bottom_at_y(rest.bottom() - t.px(STRIP_HEIGHT));
         Self {
             sidebar,
             header,
             page,
+            strip,
         }
     }
 }
@@ -152,13 +163,17 @@ impl AppWindow {
         t: &PanelTheme,
         material: &Material<'_>,
         env: &Env<'_>,
+        playing: &Playing<'_>,
     ) -> Option<Choice> {
         let id = Id::unique("app-window");
         let shown = ease(ctx.animate_bool_with_time(id, self.open, FADE));
         if shown <= 0.0 {
             return None;
         }
-        let choice = t.scope(ctx, || self.show_modal(ctx, t, material, env, id, shown));
+        let choice = t.scope(ctx, || {
+            let contents = |ui: &mut Ui, place| contents(ui, t, place, self.page, env, playing);
+            self.show_modal(ctx, t, material, id, shown, contents)
+        });
         choice.filter(|_| self.open)
     }
 
@@ -167,9 +182,9 @@ impl AppWindow {
         ctx: &Context,
         t: &PanelTheme,
         material: &Material<'_>,
-        env: &Env<'_>,
         id: Id,
         shown: f32,
+        contents: impl FnOnce(&mut Ui, Placement) -> Option<Choice>,
     ) -> Option<Choice> {
         let place = placement(ctx.content_rect(), t.scale);
         let area = Area::new(id)
@@ -189,7 +204,7 @@ impl AppWindow {
                 ui.multiply_opacity(shown);
                 ui.allocate_exact_size(place.rect.size(), Sense::hover());
                 ui.painter().add(material.base(ctx, t, place.rect));
-                contents(ui, t, place, self.page, env)
+                contents(ui, place)
             });
         if modal.backdrop_response.clicked() {
             return Some(Choice::Close);
@@ -211,12 +226,16 @@ fn contents(
     place: Placement,
     page: Page,
     env: &Env<'_>,
+    playing: &Playing<'_>,
 ) -> Option<Choice> {
     let parts = Parts::of(place, t);
     ui.painter().add(side(t, parts.sidebar));
     let mut ui_side = part(ui, "sidebar", parts.sidebar);
     let choice = sidebar::show(&mut ui_side, t, page, place.sidebar_icons, env);
     let closed = header(ui, t, parts.header, page.title());
+    ui.painter().add(kit::strip(t, parts.strip));
+    let mut ui_strip = part(ui, "strip", parts.strip);
+    let command = strip::show(&mut ui_strip, t, env.player, playing, false);
 
     let mut body = part(ui, "page", parts.page);
     let columns = if parts.page.width() < t.px(TWO_COLUMNS) {
@@ -243,7 +262,9 @@ fn contents(
                     Page::Lyrics | Page::Export => {}
                 });
         });
-    choice.or(closed.then_some(Choice::Close))
+    choice
+        .or(command.map(Choice::Playback))
+        .or(closed.then_some(Choice::Close))
 }
 
 /// The title of the page, and the button that closes the window; returns whether it is clicked.
@@ -270,9 +291,10 @@ fn header(ui: &Ui, t: &PanelTheme, rect: Rect, title: &str) -> bool {
 
 #[cfg(test)]
 mod snapshot {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use egui::Event;
     use encore::lyrics::{lrc, LyricsState};
 
     use super::*;
@@ -282,6 +304,7 @@ mod snapshot {
     use crate::export::render::Renderer;
     use crate::layout::Layout;
     use crate::player::{Origin, PlayState, PlayerState, SongInfo};
+    use crate::ui::kit::Script;
     use crate::ui::panel_theme::{is_light, theme_named};
     use crate::ui::toasts::{Progress, Toast, Toasts};
     use crate::ui::{ArtView, View};
@@ -291,7 +314,9 @@ mod snapshot {
     /// default, or is `none` for a closed window. `_LAYOUT` gives the layout behind it by its id,
     /// `_FRAME=<width>x<height>` sets the size, 1920x1080 by default, `_COVER=<image file>` gives
     /// the cover and `_THEME=dark|light|cover` picks the theme. With `_SONG=off` nothing is playing.
-    /// `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress of an export.
+    /// `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress of an export. `_PLAY=paused`
+    /// pauses the song, and `_TITLE=long` gives it a long title and artist. With the window closed
+    /// `_MENU=rest` shows the menu button, and `_MENU=hovered` with the pointer on it.
     #[test]
     #[ignore = "needs a GPU"]
     fn window_snapshot() {
@@ -331,7 +356,7 @@ mod snapshot {
             (w.parse().expect("width"), h.parse().expect("height"))
         });
 
-        let song = SongInfo {
+        let mut song = SongInfo {
             id: 1,
             file: "Marlow Fern/Slow Harbour (Deluxe Edition)/07 Lanterns Over Water.flac".into(),
             title: "Lanterns Over Water".into(),
@@ -340,11 +365,19 @@ mod snapshot {
             duration: Some(Duration::from_secs(232)),
             origin: Origin::Mpd,
         };
+        if env("TITLE").is_some() {
+            song.title = "Lanterns Over Water, or What the Harbour Kept (Live in Aldermoor)".into();
+            song.artist = "Marlow Fern, the Aldermoor Tidal Choir and Friends".into();
+        }
+        let play = match env("PLAY").as_deref() {
+            Some("paused") => PlayState::Paused,
+            _ => PlayState::Playing,
+        };
         let player = if env("SONG").as_deref() == Some("off") {
             PlayerState::default()
         } else {
             let elapsed = Duration::from_secs(41);
-            let mut player = PlayerState::snapshot(song.clone(), elapsed, PlayState::Playing);
+            let mut player = PlayerState::snapshot(song.clone(), elapsed, play);
             player.queue_len = 48;
             player.source = Some("MPD".into());
             player
@@ -390,8 +423,24 @@ mod snapshot {
             fullscreen: true,
             art_file: cover.as_ref().map(|art| art.song_file.as_str()),
         };
+        let playing = Playing {
+            position: player.elapsed(),
+            cover: cover.as_ref(),
+        };
+        // The pointer moves in the first frames, over the button or beside it.
+        let events = Arc::new(Mutex::new(vec![]));
+        r.ctx().add_plugin(Script(Arc::clone(&events)));
+        let mut menu_button = MenuButton::default();
+        let to = env("MENU").map(|state| match state.as_str() {
+            "hovered" => Pos2::ZERO + Vec2::splat(theme.px(GAP_XL)),
+            _ => Pos2::new(size.x / 2.0, size.y * 0.75),
+        });
         let mut pixels = Vec::new();
         for i in 0..20 {
+            if let Some(to) = to.filter(|_| i < 2) {
+                let at = to - Vec2::splat((1 - i) as f32);
+                *events.lock().expect("events") = vec![Event::PointerMoved(at)];
+            }
             let frame = r.render_frame(f64::from(i) / 30.0, 1.0 / 30.0, |ui| {
                 let view = View {
                     player: &player,
@@ -417,7 +466,8 @@ mod snapshot {
                 };
                 (layout.draw)(ui, &view);
                 let ctx = ui.ctx().clone();
-                window.show(&ctx, &theme, &material, &shown);
+                menu_button.show(&ctx, &theme, window.page().is_some());
+                window.show(&ctx, &theme, &material, &shown, &playing);
                 toasts.show(&ctx, &theme, window.rect(&ctx, &theme), progress.as_ref());
             });
             pixels = frame.expect("frame").to_vec();
@@ -613,8 +663,13 @@ mod tests {
                     fullscreen: self.fullscreen,
                     art_file: Some("Marlow Fern/Cover.flac"),
                 };
+                let playing = Playing {
+                    position: self.player.elapsed(),
+                    cover: None,
+                };
                 let ctx = ui.ctx().clone();
-                let choice = self.window.show(&ctx, &t, &Material::default(), &env);
+                let material = Material::default();
+                let choice = self.window.show(&ctx, &t, &material, &env, &playing);
                 drawn.choice = drawn.choice.or(choice);
                 let window = self.window.rect(&ctx, &t);
                 let clicked = self.toasts.show(&ctx, &t, window, self.progress.as_ref());
@@ -705,10 +760,10 @@ mod tests {
                 let mut why = false;
                 for _ in 0..30 {
                     let drawn = b.frame(vec![]);
-                    why |= drawn
-                        .texts
-                        .iter()
-                        .any(|t| t.text.contains("Nothing is playing"));
+                    // The strip says so too, but not why the page is blocked.
+                    why |= drawn.texts.iter().any(|t| {
+                        t.text.contains("Nothing is playing") && t.clip != b.parts().strip
+                    });
                 }
                 assert_eq!(why, !open, "{page:?}");
                 assert_eq!(b.click(at), open.then_some(Choice::Page(page)), "{page:?}");
@@ -739,7 +794,7 @@ mod tests {
         for (screen, ..) in SCREENS {
             let mut b = Bench::new(screen, Page::About);
             let parts = b.parts();
-            let window = parts.sidebar.union(parts.page);
+            let window = parts.sidebar.union(parts.strip);
             for outside in [
                 Pos2::new(5.0, 5.0),
                 window.left_center() - Vec2::new(4.0, 0.0),
@@ -757,6 +812,8 @@ mod tests {
                 parts.page.center(),
                 parts.page.left_bottom() + Vec2::new(8.0, -8.0),
                 parts.sidebar.center(),
+                parts.strip.left_center() + Vec2::new(8.0, 0.0),
+                parts.strip.right_bottom() - Vec2::splat(8.0),
             ] {
                 assert_eq!(b.click(inside), None, "{screen:?} {inside}");
             }
@@ -766,6 +823,33 @@ mod tests {
             let button = parts.header.right_top() + Vec2::new(-off, t.px(HEADER_MIDDLE));
             assert_eq!(b.click(button), Some(Choice::Close), "{screen:?}");
             assert_eq!(b.through, 0, "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn the_strip_works_on_every_page() {
+        let toggle = Some(Choice::Playback(Command::TogglePause));
+        for (screen, ..) in SCREENS {
+            for page in PAGES {
+                let mut b = Bench::new(screen, page);
+                let parts = b.parts();
+                assert_eq!(parts.page.bottom(), parts.strip.top());
+                let height = theme(b.screen).px(STRIP_HEIGHT);
+                assert_eq!(parts.strip.height(), height, "{screen:?}");
+                // Its largest button, wherever the parts beside it leave it.
+                b.frame(vec![]);
+                let side = theme(b.screen).px(40.0);
+                let drawn = b.frame(vec![]);
+                let play = drawn.boxes.iter().find(|(rect, clip)| {
+                    *clip == parts.strip
+                        && rect.size() == Vec2::splat(side)
+                        && rect.center().x > parts.strip.left() + theme(b.screen).px(70.0)
+                });
+                let (play, _) = play.expect("play button");
+                assert_eq!(b.click(play.center()), toggle, "{screen:?} {page:?}");
+                assert_eq!(b.window.page(), Some(page));
+                assert_eq!(b.through, 0);
+            }
         }
     }
 

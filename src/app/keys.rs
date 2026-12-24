@@ -3,6 +3,7 @@
 
 use egui::{Context, Event, Key, Modifiers, RawInput, ViewportCommand};
 
+use crate::player::Command;
 use crate::ui::pages::Page;
 use crate::ui::window::{AppWindow, Choice};
 
@@ -12,6 +13,8 @@ pub enum Action {
     Fullscreen,
     Cursor,
     TogglePause,
+    /// Something that the player is to do.
+    Playback(Command),
     Quit,
     Layout,
     LayoutBack,
@@ -73,6 +76,13 @@ pub struct Open {
     pub typing: bool,
     /// The player has a song, which some pages need.
     pub song: bool,
+}
+
+impl Open {
+    /// The app window or a dialog lies over the layout, which then gets no clicks.
+    pub fn covers(&self) -> bool {
+        self.page.is_some() || self.export || self.lyrics
+    }
 }
 
 /// Maps a key press to its action.
@@ -172,6 +182,7 @@ pub fn chosen(choice: Choice) -> Action {
         Choice::Page(page) => page_action(page),
         Choice::Fullscreen => Action::Fullscreen,
         Choice::Quit => Action::Quit,
+        Choice::Playback(command) => Action::Playback(command),
         Choice::Close => Action::CloseWindow,
     }
 }
@@ -838,6 +849,14 @@ mod tests {
     }
 
     #[test]
+    fn the_window_and_the_dialogs_cover_the_layout() {
+        for open in [ABOUT, SHORTCUTS, EXPORT, LYRICS] {
+            assert!(open.covers(), "{open:?}");
+        }
+        assert!(!NONE.covers());
+    }
+
+    #[test]
     fn choices_open_pages_and_steer_encores_window() {
         let mut window = AppWindow::default();
         for page in [Page::Shortcuts, Page::About] {
@@ -846,7 +865,9 @@ mod tests {
                 steer(&mut window, chosen(Choice::Page(page)));
                 assert_eq!(window.page(), Some(page));
             }
-            for action in [Action::Fullscreen, Action::Layout, Action::TogglePause] {
+            let playback = chosen(Choice::Playback(Command::Next));
+            assert_eq!(playback, Action::Playback(Command::Next));
+            for action in [Action::Fullscreen, Action::Layout, playback] {
                 steer(&mut window, action);
                 assert_eq!(window.page(), Some(page), "{action:?}");
             }

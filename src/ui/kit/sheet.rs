@@ -12,13 +12,14 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 1696];
+const SIZE: [u32; 2] = [1480, 2114];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
 const CELL_HEIGHT: f32 = 48.0;
-/// Width of an icon's column.
-const ICON_CELL: f32 = 50.0;
+/// Width of an icon's column, and the icons side by side.
+const ICON_CELL: f32 = 86.0;
+const ICON_COLUMNS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -60,7 +61,7 @@ fn nav(ui: &mut Ui, t: &PanelTheme, emphasis: Emphasis, on: bool) -> Response {
     nav_item(ui, t, &item)
 }
 
-const CONTROLS: [(&str, Draw); 19] = [
+const CONTROLS: [(&str, Draw); 23] = [
     ("Chip", |ui, t, _, on| chip(ui, t, "Classic", false, on)),
     ("Chip, selected", |ui, t, _, on| {
         chip(ui, t, "Classic", true, on)
@@ -91,6 +92,24 @@ const CONTROLS: [(&str, Draw); 19] = [
     ("Nudge", |ui, t, id, on| {
         let place = square(ui, t);
         nudge(ui, t, place, id, Icon::Plus, on)
+    }),
+    ("Text button", |ui, t, id, on| {
+        let place = ui.allocate_space(Vec2::new(40.0, 26.0) * t.scale).1;
+        text_button(ui, t, place, id, "−5 s", on)
+    }),
+    ("Play", |ui, t, id, on| {
+        let place = square(ui, t);
+        play_button(ui, t, place, id, false, on)
+    }),
+    ("Seek bar", |ui, t, id, on| {
+        let size = Vec2::new(200.0, CONTROL_HEIGHT) * t.scale;
+        let place = ui.allocate_space(size).1;
+        seek_bar(ui, t, place, id, 0.4, on);
+        ui.ctx().read_response(id).expect("seek bar")
+    }),
+    ("Floating button", |ui, t, id, _| {
+        let place = square(ui, t);
+        floating_button(ui, t, place, id, Icon::Menu)
     }),
     ("Field, empty", |ui, t, id, _| {
         field(ui, t, id, &mut String::new(), "Artist and title", 200.0)
@@ -158,8 +177,12 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
             for state in STATES {
                 let size = Vec2::new(t.px(CELL), t.px(height));
                 let (place, _) = ui.allocate_exact_size(size, Sense::hover());
-                // A field has no disabled state.
-                if kind.starts_with("Field") && state == State::Disabled {
+                let missing = match state {
+                    State::Disabled => kind.starts_with("Field") || kind.starts_with("Floating"),
+                    State::Focused => kind.starts_with("Floating") || kind == "Seek bar",
+                    _ => false,
+                };
+                if missing {
                     continue;
                 }
                 // Room for the ring and the shadow at both sides.
@@ -182,16 +205,18 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
 /// Every icon in the sizes it is used in and larger.
 fn icons(ui: &mut Ui, t: &PanelTheme) {
     ui.spacing_mut().item_spacing = Vec2::ZERO;
-    for (side, height) in [(16.0, 28.0), (ICON, 30.0), (24.0, 36.0), (48.0, 60.0)] {
-        ui.horizontal(|ui| {
-            for icon in Icon::ALL {
-                let size = Vec2::new(t.px(ICON_CELL), t.px(height));
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let side = Vec2::splat(t.px(side));
-                let place = Align2::LEFT_CENTER.align_size_within_rect(side, rect);
-                icon.paint(ui.painter(), place, t.text);
-            }
-        });
+    for icons in Icon::ALL.chunks(ICON_COLUMNS) {
+        for (side, height) in [(16.0, 28.0), (ICON, 30.0), (24.0, 36.0), (48.0, 60.0)] {
+            ui.horizontal(|ui| {
+                for icon in icons {
+                    let size = Vec2::new(t.px(ICON_CELL), t.px(height));
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let side = Vec2::splat(t.px(side));
+                    let place = Align2::LEFT_CENTER.align_size_within_rect(side, rect);
+                    icon.paint(ui.painter(), place, t.text);
+                }
+            });
+        }
     }
 }
 
@@ -236,8 +261,8 @@ fn sample(ui: &mut Ui, t: &PanelTheme, density: Density) {
     });
 }
 
-/// The text sizes and colours, and the levels.
-fn surfaces(ui: &mut Ui, t: &PanelTheme) {
+/// The text sizes and colours, the levels, and `cover` beside the place of a missing one.
+fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
     let line = |ui: &mut Ui, text: &str, font, color| {
         ui.label(RichText::new(text).font(font).color(color));
     };
@@ -255,6 +280,12 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme) {
         "A fact",
         "Its value, which goes on below when it is long",
     );
+    ui.horizontal(|ui| {
+        for cover in [cover, None] {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(t.px(COMPACT_ROW)), Sense::hover());
+            paint_cover(ui.painter(), t, rect, cover);
+        }
+    });
     let (keys, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), t.px(CONTROL_HEIGHT)),
         Sense::hover(),
@@ -280,7 +311,7 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme) {
     });
 }
 
-fn sheet(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
+fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &mut Vec<Cell>) {
     ui.spacing_mut().item_spacing = Vec2::splat(t.px(GAP_M));
     card(ui, t, None, |ui| controls(ui, t, cells));
     card(ui, t, None, |ui| icons(ui, t));
@@ -292,7 +323,7 @@ fn sheet(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
                 card(ui, t, None, |ui| match column {
                     0 => sample(ui, t, Density::Compact),
                     1 => sample(ui, t, Density::Full),
-                    _ => surfaces(ui, t),
+                    _ => surfaces(ui, t, cover),
                 });
             });
         }
@@ -300,7 +331,7 @@ fn sheet(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
 }
 
 /// Hands the queued events to egui, which the renderer has no way to.
-struct Script(Arc<Mutex<Vec<Event>>>);
+pub struct Script(pub Arc<Mutex<Vec<Event>>>);
 
 impl egui::Plugin for Script {
     fn debug_name(&self) -> &'static str {
@@ -367,7 +398,7 @@ fn kit_sheet() {
                         window(ui, &t, &material, |ui| {
                             ui.set_min_size(size);
                             ui.set_max_size(size);
-                            sheet(ui, &t, cells);
+                            sheet(ui, &t, cover.as_ref(), cells);
                         });
                     });
                 });

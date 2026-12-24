@@ -3,19 +3,22 @@
 //! with muted text, selected or not.
 
 use egui::emath::GuiRounding;
+use egui::epaint::RectShape;
 use egui::{
     Align2, Color32, CursorIcon, FontId, Frame, Id, Painter, Pos2, Rect, Response, RichText, Sense,
     Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 
 use super::super::panel_theme::PanelTheme;
-use super::super::scheme::mix;
-use super::super::widgets::lerp;
-use super::super::{font_light, with_alpha};
+use super::super::scheme::{mix, Ink};
+use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
+use super::super::{font_bold, font_light, with_alpha};
+use super::surface::crop;
 use super::{
-    body_font, control_font, fill_accent, margin, raised, wrapping, Icon, ACTION_HEIGHT,
-    CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
+    body_font, control_font, fill_accent, margin, raised, shadow, wrapping, Icon, ACTION_HEIGHT,
+    CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, SMALL,
 };
+use crate::art::ArtTextures;
 
 /// How long a control takes to show that it is hovered, pressed or selected, in seconds.
 pub const EASE: f32 = 0.12;
@@ -51,6 +54,16 @@ const CAP_RADIUS: f32 = 4.0;
 const CAP_GAP: f32 = 4.0;
 /// Opacity of a key cap's outline.
 const CAP_OUTLINE: f32 = 0.45;
+/// Side of the icon on a play button, relative to the button's, and the size of the button while
+/// it is pressed.
+const PLAY_ICON: f32 = 0.525;
+const PLAY_PRESSED: f32 = 0.92;
+/// Thickness of a seek bar, which thickens under the pointer, and the room around it that takes
+/// clicks.
+const SEEK_TRACK: f32 = 4.0;
+const SEEK_REACH: Vec2 = Vec2::new(6.0, 16.0);
+/// Corner radius of a small cover.
+const COVER_RADIUS: f32 = 8.0;
 
 fn sense(enabled: bool) -> Sense {
     if enabled {
@@ -493,6 +506,112 @@ pub fn icon_button(
     painter.circle_filled(rect.center(), radius, fill);
     icon.paint(painter, icon_place(t, rect), color);
     ring_focus(ui, t, &response, rect, radius);
+    response
+}
+
+/// A small button with only a short text on a faint fill, laid over `rect`.
+pub fn text_button(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    id: Id,
+    text: &str,
+    enabled: bool,
+) -> Response {
+    let response = hit_at(ui, rect, id, enabled);
+    let touch = touch(ui, &response, enabled);
+    let (rest, color) = if enabled {
+        (14, t.text.lerp_to_gamma(t.heading, touch.hover))
+    } else {
+        (8, t.disabled_text())
+    };
+    let painter = ui.painter();
+    let radius = rect.height() / 2.0;
+    painter.rect_filled(rect, radius, t.layer(glow(rest, 32, touch.light(t))));
+    let font = font_bold(t.px(SMALL));
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    ring_focus(ui, t, &response, rect, radius);
+    response
+}
+
+/// The round button that plays or, while `playing`, pauses, laid over `rect` and filled with the
+/// accent.
+pub fn play_button(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    id: Id,
+    playing: bool,
+    enabled: bool,
+) -> Response {
+    let response = hit_at(ui, rect, id, enabled);
+    let touch = touch(ui, &response, enabled);
+    let side = rect.height() * lerp(1.0, PLAY_PRESSED, touch.press);
+    let disc = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    let painter = ui.painter();
+    let color = if enabled {
+        fill_accent(painter, t, disc, side / 2.0, touch.light(t));
+        t.on_accent
+    } else {
+        painter.circle_filled(disc.center(), side / 2.0, t.disabled_fill(true));
+        t.disabled_text()
+    };
+    let icon = if playing { Icon::Pause } else { Icon::Play };
+    let place = Rect::from_center_size(disc.center(), Vec2::splat(side * PLAY_ICON));
+    icon.paint(painter, place, color);
+    ring_focus(ui, t, &response, rect, rect.height() / 2.0);
+    response
+}
+
+/// A seek bar along the middle of `rect`, filled up to `progress`, or to the pointer that drags it.
+pub fn seek_bar(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    id: Id,
+    progress: f32,
+    enabled: bool,
+) -> SeekBarOutput {
+    let size = Vec2::new(rect.width(), t.px(SEEK_TRACK));
+    let track = Rect::from_center_size(rect.center(), size);
+    let mut bar = seek_input(ui, id, track, SEEK_REACH * t.scale, progress, enabled);
+    // It stays where it is let go: the progress follows only once the seek is sent.
+    bar.shown = bar.seek.unwrap_or(bar.shown);
+    let ink = Ink {
+        text: if enabled { t.accent } else { t.disabled_text() },
+        soft: t.body,
+        track: t.layer(30),
+    };
+    paint_seek_bar(ui.painter(), track, bar.shown, bar.hover, &ink);
+    bar
+}
+
+/// Paints a small copy of a song's `cover` over the square `rect`, or a note on a quiet square for
+/// a song without one.
+pub fn paint_cover(painter: &Painter, t: &PanelTheme, rect: Rect, cover: Option<&ArtTextures>) {
+    let radius = t.px(COVER_RADIUS);
+    // One grey pixel stands for a cover that a song does not have.
+    let cover = cover.filter(|art| art.cover.size() != [1, 1]);
+    if let Some(cover) = cover {
+        let uv = crop(cover.small.size_vec2(), rect.size());
+        let picture = RectShape::filled(rect, radius, Color32::WHITE);
+        painter.add(picture.with_texture(cover.small.id(), uv));
+    } else {
+        painter.rect_filled(rect, radius, t.layer(14));
+        Icon::Song.paint(painter, icon_place(t, rect), t.muted);
+    }
+}
+
+/// A square button that floats over the display, laid over `rect`. It never has the keyboard.
+pub fn floating_button(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, icon: Icon) -> Response {
+    let response = point(ui.interact(rect, id, Sense::CLICK), true);
+    let touch = touch(ui, &response, true);
+    let painter = ui.painter();
+    let radius = t.px(CONTROL_RADIUS);
+    painter.add(shadow(t, 2.0, 12.0, 110).as_shape(rect, radius));
+    painter.extend(raised(t, rect, radius, touch.fill(t)));
+    let color = t.text.lerp_to_gamma(t.heading, touch.hover);
+    icon.paint(painter, icon_place(t, rect), color);
     response
 }
 

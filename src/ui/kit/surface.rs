@@ -25,7 +25,7 @@ const COVER_BRIGHTNESS: f32 = 0.11;
 const DARK_COVER: f32 = 0.2;
 const LIGHT_COVER: f32 = 0.35;
 
-/// Opacity of the sidebar's level over the base.
+/// Opacity of the level of the sidebar and of the strip over the base.
 const SIDE: f32 = 0.55;
 
 /// The colour ramp from transparent at the top to opaque at the bottom, over the whole of a
@@ -96,6 +96,15 @@ pub fn side(t: &PanelTheme, rect: Rect) -> Shape {
     RectShape::filled(rect, radius, with_alpha(t.recess, SIDE)).into()
 }
 
+/// The strip across the bottom of a window over `rect`, right of its [`side`] and level with it.
+pub fn strip(t: &PanelTheme, rect: Rect) -> Shape {
+    let radius = CornerRadius {
+        se: t.px(WINDOW_RADIUS).round() as u8,
+        ..CornerRadius::ZERO
+    };
+    RectShape::filled(rect, radius, with_alpha(t.recess, SIDE)).into()
+}
+
 /// The cover `art` in the base over `rect`, below its tint, with `opacity` over what is there: its
 /// colour field, too soft to show a shape behind text.
 fn cover(t: &PanelTheme, art: &ArtTextures, opacity: f32, rect: Rect) -> [Shape; 2] {
@@ -128,7 +137,7 @@ fn strength(art: &ArtTextures) -> f32 {
 
 /// The part of an image of size `image` that fills an area of size `target` without being
 /// distorted.
-fn crop(image: Vec2, target: Vec2) -> Rect {
+pub(super) fn crop(image: Vec2, target: Vec2) -> Rect {
     let cover = cover_rect(image, Rect::from_min_size(Pos2::ZERO, target));
     Rect::from_center_size(FULL_UV.center(), target / cover.size())
 }
@@ -329,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn texts_are_readable_on_the_side_of_a_window() {
+    fn texts_are_readable_on_the_side_and_the_strip_of_a_window() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
         for color in [RED, BLUE, [0; 3], [255; 3], [250, 220, 40]] {
             let scheme = Scheme::from_art(Color32::from_rgb(color[0], color[1], color[2]));
@@ -338,11 +347,22 @@ mod tests {
                 let Shape::Rect(side) = side(&t, rect) else {
                     panic!("the side is one shape");
                 };
+                let Shape::Rect(strip) = strip(&t, rect) else {
+                    panic!("the strip is one shape");
+                };
+                assert_eq!(side.fill, strip.fill);
                 for texel in texels {
                     let top = mix(t.base, Color32::from_gray(texel), t.tint());
                     for base in [top, mix(t.foot, top, FOOT)] {
                         let surface = base.blend(side.fill);
-                        for (role, min) in [(t.heading, 9.0), (t.text, 7.0)] {
+                        for (role, min) in [
+                            (t.heading, 9.0),
+                            (t.text, 7.0),
+                            (t.body, 4.5),
+                            (t.accent, 4.5),
+                            (t.muted, 3.5),
+                            (t.disabled_text(), 3.0),
+                        ] {
                             let ratio = contrast(role, surface);
                             assert!(ratio >= min, "{color:?} light {light} {ratio}");
                         }

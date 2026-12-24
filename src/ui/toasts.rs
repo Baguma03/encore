@@ -21,6 +21,7 @@ use super::kit::{
 };
 use super::panel_theme::PanelTheme;
 use super::widgets::{ease, lerp};
+use super::window::STRIP_HEIGHT;
 
 /// Width of a notification.
 const WIDTH: f32 = 320.0;
@@ -33,8 +34,6 @@ const LINES: usize = 6;
 /// Opacity of 255 of a card's shadow, in dark and in light panels. It sets the card off from those
 /// of a window below it, which have the same fill.
 const SHADOW: [f32; 2] = [170.0, 90.0];
-/// Height at the bottom of the app window that no notification covers.
-const CLEAR: f32 = 56.0;
 /// Room above the app window from which on a notification fits there.
 const ROOM_ABOVE: f32 = 90.0;
 /// Thickness of the progress bar.
@@ -197,8 +196,8 @@ impl Toasts {
 
 /// Where notifications of these `heights` are on `screen`, the one nearest to the edge first: up
 /// from the bottom-right corner, or down from the top centre while the app window over `window` is
-/// open. They lie above it where there is room, else over its header, and never on its lowest
-/// part. Those that find no room are left out, but never the first.
+/// open. They lie above it where there is room, else over its header, and never on its playback
+/// strip. Those that find no room are left out, but never the first.
 fn stack(heights: &[f32], screen: Rect, window: Option<Rect>, t: &PanelTheme) -> Vec<Rect> {
     let gap = t.px(GAP_M);
     let width = t.px(WIDTH);
@@ -208,7 +207,7 @@ fn stack(heights: &[f32], screen: Rect, window: Option<Rect>, t: &PanelTheme) ->
         Some(window) => {
             let above = window.top() - screen.top() >= t.px(ROOM_ABOVE);
             let margin = if above { GAP_XL } else { GAP_S };
-            let end = window.bottom() - t.px(CLEAR + GAP_S);
+            let end = window.bottom() - t.px(STRIP_HEIGHT + GAP_S);
             (margin, end - screen.top() - t.px(margin))
         }
     };
@@ -535,7 +534,7 @@ mod tests {
                 b.window = Some(window);
                 b.push(count - 1);
                 let cards = b.settled();
-                let foot = window.bottom() - b.t.px(CLEAR);
+                let foot = window.bottom() - b.t.px(STRIP_HEIGHT);
                 for card in &cards {
                     assert!((card.center().x - b.screen.x / 2.0).abs() < 0.6, "{card:?}");
                     assert!(card.bottom() <= foot, "{screen:?} {count} {card:?}");
@@ -598,7 +597,10 @@ mod tests {
         b.toasts.push(toast);
         let cards = b.settled();
         assert_eq!(cards.len(), 2);
-        assert!(cards[1].bottom() <= window.bottom() - CLEAR, "{cards:?}");
+        assert!(
+            cards[1].bottom() <= window.bottom() - STRIP_HEIGHT,
+            "{cards:?}"
+        );
     }
 
     #[test]

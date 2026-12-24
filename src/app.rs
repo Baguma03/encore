@@ -1,10 +1,11 @@
 pub mod keys;
+pub mod playback;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Vec2, ViewportCommand};
+use egui::Vec2;
 use encore::genius::Genius;
 use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState, SongKey};
 
@@ -21,9 +22,10 @@ use crate::ui::lyrics_panel::{self, LyricsPanel};
 use crate::ui::pages;
 use crate::ui::panel_theme::{is_light, PanelTheme, ThemeSwitch};
 use crate::ui::toasts::{self, Clicked, Progress, Toast, Toasts};
-use crate::ui::window::{AppWindow, Choice};
-use crate::ui::{self, ArtView, ColourSource, SongLyrics, View};
+use crate::ui::window::{AppWindow, Choice, MenuButton, Playing};
+use crate::ui::{self, seek_target, ArtView, ColourSource, SongLyrics, View, SEEK_STEP};
 use keys::{Action, Keys, Open};
+use playback::Playback;
 
 const PLAYING_FRAME: Duration = Duration::from_millis(33);
 const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -34,33 +36,19 @@ const FAILED_TOAST: Duration = Duration::from_secs(10);
 const CANCELLED_TOAST: Duration = Duration::from_secs(3);
 const NOTICE_TOAST: Duration = Duration::from_secs(3);
 const FONT_TOAST: Duration = Duration::from_secs(3);
-/// How far ← and → seek within the song.
-const SEEK_STEP: Duration = Duration::from_secs(5);
 
-/// Where the current song is: the target of a keyboard seek still on its way to the player,
-/// else the player's elapsed time. Seeks in quick succession thus add up.
-fn seek_position(state: &PlayerState, pending: Option<&PendingSeek>) -> Duration {
-    let elapsed = state.elapsed();
-    let file = state.current.as_ref().map(|s| s.file.as_str());
-    pending
-        .filter(|p| Some(p.file.as_str()) == file)
-        .and_then(|p| {
-            lyrics_panel::pending_position(
-                elapsed,
-                state.state == PlayState::Playing,
-                p.to,
-                p.at.elapsed(),
-            )
-        })
-        .unwrap_or(elapsed)
-}
-
-/// A keyboard seek sent to the player.
-struct PendingSeek {
-    /// The song it seeks within.
-    file: String,
-    to: Duration,
-    at: std::time::Instant,
+/// How long until the next frame while nothing else asks for one, in a layout whose backdrop moves
+/// if `motion` is on; `busy` tells whether a fade or a notification is under way. The lyrics
+/// manager and the export panel show what is going on behind them. The app window does not count:
+/// it asks for the frames of its own animations.
+fn next_frame(play: PlayState, layout: Layout, motion: bool, busy: bool, open: Open) -> Duration {
+    // The moving backdrop keeps flowing while paused.
+    let moving = busy || (motion && layout.animated_backdrop);
+    if play == PlayState::Playing || moving || open.export || open.lyrics {
+        PLAYING_FRAME
+    } else {
+        IDLE_TICK
+    }
 }
 
 /// What is asked of [`Genius`] for a frame.
@@ -158,7 +146,9 @@ pub struct App {
     genius: Genius,
     layout: Layout,
     fullscreen: bool,
-    cursor_visible: bool,
+    /// The mouse cursor is turned on. Turned off, it still shows when it is needed; see
+    /// [`MenuButton::show_cursor`].
+    cursor_on: bool,
     lyrics_enabled: bool,
     show_clock: bool,
     motion: bool,
@@ -191,8 +181,9 @@ pub struct App {
     theme_switch: ThemeSwitch,
     keys: Keys,
     window: AppWindow,
+    menu_button: MenuButton,
     lyrics_panel: Option<LyricsPanel>,
-    pending_seek: Option<PendingSeek>,
+    playback: Playback,
 }
 
 impl App {
@@ -263,7 +254,7 @@ impl App {
             lyrics,
             genius,
             fullscreen: true,
-            cursor_visible: true,
+            cursor_on: true,
             export_panel: None,
             export_formats: vec![Aspect::Portrait],
             export_quality: Quality::default(),
@@ -275,26 +266,40 @@ impl App {
             theme_switch: ThemeSwitch::new(light),
             keys: Keys::default(),
             window: AppWindow::default(),
+            menu_button: MenuButton::default(),
             lyrics_panel: None,
-            pending_seek: None,
+            playback: Playback::default(),
         }
+    }
+
+    /// What is open over the layout.
+    fn open(&self, state: &PlayerState) -> Open {
+        let lyrics = self.lyrics_panel.as_ref();
+        Open {
+            export: self.export_panel.is_some(),
+            lyrics: lyrics.is_some(),
+            page: self.window.page(),
+            syncing: lyrics.is_some_and(LyricsPanel::is_syncing),
+            typing: self.keys.typing(),
+            song: state.current.is_some(),
+        }
+    }
+
+    /// Sends `command` to the player, whose state is `state`.
+    fn send(&mut self, command: Command, state: &PlayerState) {
+        self.playback.record(command, state, Instant::now());
+        self.player.send(command);
+    }
+
+    /// Where the current song is, with a seek still on its way to the player.
+    fn position(&mut self, state: &PlayerState) -> Duration {
+        self.playback.position(state, Instant::now())
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, state: &PlayerState) {
         let presses = ctx.input(|i| self.keys.presses(&i.events));
         for press in presses {
-            let open = Open {
-                export: self.export_panel.is_some(),
-                lyrics: self.lyrics_panel.is_some(),
-                page: self.window.page(),
-                syncing: self
-                    .lyrics_panel
-                    .as_ref()
-                    .is_some_and(LyricsPanel::is_syncing),
-                typing: self.keys.typing(),
-                song: state.current.is_some(),
-            };
-            if let Some(action) = keys::key_action(press, open) {
+            if let Some(action) = keys::key_action(press, self.open(state)) {
                 self.run_action(ctx, action, state);
             }
         }
@@ -309,10 +314,14 @@ impl App {
             Action::Fullscreen => self.fullscreen = !self.fullscreen,
             Action::Quit | Action::ToggleWindow | Action::OpenPage(_) | Action::CloseWindow => {}
             Action::Cursor => {
-                self.cursor_visible = !self.cursor_visible;
-                ctx.send_viewport_cmd(ViewportCommand::CursorVisible(self.cursor_visible));
+                self.cursor_on = !self.cursor_on;
+                if !self.cursor_on {
+                    // It goes at once, not when the button does.
+                    self.menu_button.dismiss();
+                }
             }
-            Action::TogglePause => self.player.send(Command::TogglePause),
+            Action::TogglePause => self.send(Command::TogglePause, state),
+            Action::Playback(command) => self.send(command, state),
             Action::Layout => self.layout = self.layout.next(),
             Action::LayoutBack => self.layout = self.layout.prev(),
             Action::Lyrics => self.lyrics_enabled = !self.lyrics_enabled,
@@ -347,27 +356,23 @@ impl App {
             }
             Action::SeekBack | Action::SeekForward => {
                 if let Some(song) = &state.current {
-                    let from = seek_position(state, self.pending_seek.as_ref());
+                    let from = self.position(state);
                     let forward = action == Action::SeekForward;
-                    let to = lyrics_panel::seek_target(from, SEEK_STEP, forward, song.duration);
-                    self.player.send(Command::SeekTo(to));
-                    self.pending_seek = Some(PendingSeek {
-                        file: song.file.clone(),
-                        to,
-                        at: std::time::Instant::now(),
-                    });
+                    let to = seek_target(from, SEEK_STEP, forward, song.duration);
+                    self.send(Command::SeekTo(to), state);
                 }
             }
-            Action::Previous => self.player.send(Command::Previous),
-            Action::Next => self.player.send(Command::Next),
+            Action::Previous => self.send(Command::Previous, state),
+            Action::Next => self.send(Command::Next, state),
             Action::OpenExport => {
                 if let Some(song) = &state.current {
-                    self.open_export_panel(song.clone(), state.next.clone(), state.elapsed());
+                    let position = self.position(state);
+                    self.open_export_panel(song.clone(), state.next.clone(), position);
                 }
             }
             Action::CloseExport => self.export_panel = None,
             Action::MarkIn | Action::MarkOut if state.current.is_some() => {
-                let at = state.elapsed();
+                let at = self.position(state);
                 let label = if action == Action::MarkIn {
                     self.marks.start = Some(at);
                     "In"
@@ -454,7 +459,7 @@ impl App {
         }
     }
 
-    fn open_export_panel(&mut self, song: SongInfo, next: Option<SongInfo>, elapsed: Duration) {
+    fn open_export_panel(&mut self, song: SongInfo, next: Option<SongInfo>, position: Duration) {
         let lyrics = self.song_lyrics(&song);
         let audio_found = song
             .local_path(self.config.music_dir.as_deref())
@@ -463,7 +468,7 @@ impl App {
             song,
             next,
             lyrics,
-            elapsed,
+            position,
             self.marks,
             audio_found,
             LiveLook {
@@ -480,12 +485,12 @@ impl App {
         ));
     }
 
-    fn show_export_panel(&mut self, ctx: &egui::Context, theme: &PanelTheme, elapsed: Duration) {
+    fn show_export_panel(&mut self, ctx: &egui::Context, theme: &PanelTheme, position: Duration) {
         let Some(mut panel) = self.export_panel.take() else {
             return;
         };
         let lyrics = self.song_lyrics(panel.song());
-        panel.refresh_lyrics(&lyrics, elapsed);
+        panel.refresh_lyrics(&lyrics, position);
         panel.refresh_notes(song_notes(&self.genius, panel.song(), panel.lyrics()));
         let material = Material::new(art_view(&self.art, &self.colour_source), self.tint);
         match panel.show(
@@ -501,7 +506,13 @@ impl App {
         }
     }
 
-    fn show_lyrics_panel(&mut self, ctx: &egui::Context, theme: &PanelTheme, state: &PlayerState) {
+    fn show_lyrics_panel(
+        &mut self,
+        ctx: &egui::Context,
+        theme: &PanelTheme,
+        state: &PlayerState,
+        position: Duration,
+    ) {
         let Some(mut panel) = self.lyrics_panel.take() else {
             return;
         };
@@ -520,7 +531,7 @@ impl App {
             self.layout.aligns_lyrics && self.lyrics_align_for(self.layout) == LyricsAlign::Left;
         let env = lyrics_panel::Env {
             provider: &self.lyrics,
-            elapsed: playing.then(|| state.elapsed()),
+            elapsed: playing.then_some(position),
             dock_right,
             lyrics_visible: self.lyrics_enabled,
             playing: state.state == PlayState::Playing,
@@ -530,8 +541,8 @@ impl App {
         for toast in out.toasts {
             self.toasts.push(toast);
         }
-        for cmd in out.commands {
-            self.player.send(cmd);
+        for command in out.commands {
+            self.send(command, state);
         }
         if !out.close {
             self.lyrics_panel = Some(panel);
@@ -689,7 +700,13 @@ impl App {
         }
     }
 
-    fn draw_layout(&self, ui: &mut egui::Ui, state: &PlayerState, lyrics: &SongLyrics) {
+    /// Draws the layout and returns what a click on it asks of the player.
+    fn draw_layout(
+        &self,
+        ui: &mut egui::Ui,
+        state: &PlayerState,
+        lyrics: &SongLyrics,
+    ) -> Option<Command> {
         let mut view = self.view(state, lyrics);
         let previewing = state
             .current
@@ -714,15 +731,10 @@ impl App {
             .page
             .as_ref()
             .is_some_and(|(song, lyrics)| self.genius.has_nothing(song, lyrics.as_ref()));
-        let cmd = (self.layout.draw)(ui, &view);
+        let command = (self.layout.draw)(ui, &view);
         // The backdrops of the app window and the panels block clicks; this guards against any that
         // slip through.
-        let covered = self.export_panel.is_some()
-            || self.lyrics_panel.is_some()
-            || self.window.page().is_some();
-        if let Some(cmd) = cmd.filter(|_| !covered) {
-            self.player.send(cmd);
-        }
+        command.filter(|_| !self.open(state).covers())
     }
 
     /// Draws the app window and returns what is chosen in it.
@@ -732,6 +744,7 @@ impl App {
         theme: &PanelTheme,
         state: &PlayerState,
         lyrics: &LyricsState,
+        position: Duration,
     ) -> Option<Choice> {
         let env = pages::Env {
             config: &self.config,
@@ -742,7 +755,12 @@ impl App {
             fullscreen: self.fullscreen,
             art_file: self.art.current().map(|art| art.song_file.as_str()),
         };
-        self.window.show(ctx, theme, &self.material(), &env)
+        let playing = Playing {
+            position,
+            cover: self.art.current(),
+        };
+        self.window
+            .show(ctx, theme, &self.material(), &env, &playing)
     }
 }
 
@@ -777,14 +795,24 @@ impl eframe::App for App {
 
         let lyrics = self.update_lyrics(&state);
 
-        egui::CentralPanel::no_frame().show(ui, |ui| self.draw_layout(ui, &state, &lyrics));
+        let clicked = egui::CentralPanel::no_frame()
+            .show(ui, |ui| self.draw_layout(ui, &state, &lyrics))
+            .inner;
+        if let Some(command) = clicked {
+            self.send(command, &state);
+        }
+        let position = self.position(&state);
         let theme = self.panel_theme(&ctx);
-        if let Some(choice) = self.show_window(&ctx, &theme, &state, &lyrics.state) {
+        let covered = self.open(&state).covers();
+        if self.menu_button.show(&ctx, &theme, covered) {
+            self.run_action(&ctx, Action::ToggleWindow, &state);
+        }
+        if let Some(choice) = self.show_window(&ctx, &theme, &state, &lyrics.state, position) {
             self.run_action(&ctx, keys::chosen(choice), &state);
         }
 
-        self.show_export_panel(&ctx, &theme, state.elapsed());
-        self.show_lyrics_panel(&ctx, &theme, &state);
+        self.show_export_panel(&ctx, &theme, position);
+        self.show_lyrics_panel(&ctx, &theme, &state, position);
         self.poll_exports(&ctx);
         let progress = self.export_progress();
         let window = self.window.rect(&ctx, &theme);
@@ -799,20 +827,18 @@ impl eframe::App for App {
         }
 
         let now = Instant::now();
-        let fading = self.art.fade() < 1.0
+        let busy = self.art.fade() < 1.0
             || self.colour_source.switch(now).is_some()
-            || self.theme_switch.blend(now).is_some();
-        // The app window is not among them: it asks for the frames of its own animations.
-        let overlays = self.export_panel.is_some()
-            || self.lyrics_panel.is_some()
+            || self.theme_switch.blend(now).is_some()
             || progress.is_some()
             || !self.toasts.is_empty();
-        // The moving backdrop keeps flowing while paused.
-        let moving = self.motion && self.layout.animated_backdrop;
-        if state.state == PlayState::Playing || fading || overlays || moving {
-            ctx.request_repaint_after(PLAYING_FRAME);
-        } else {
-            ctx.request_repaint_after(IDLE_TICK);
+        let open = self.open(&state);
+        self.menu_button
+            .show_cursor(&ctx, self.cursor_on, open.covers());
+        let next = next_frame(state.state, self.layout, self.motion, busy, open);
+        ctx.request_repaint_after(next);
+        if let Some(wait) = self.playback.wait(now) {
+            ctx.request_repaint_after(wait);
         }
     }
 }
@@ -824,6 +850,7 @@ mod tests {
     use super::*;
     use crate::config::TextSizes;
     use crate::player::Origin;
+    use crate::ui::pages::Page;
 
     const WIDE: Vec2 = Vec2::new(1920.0, 1080.0);
 
@@ -1017,6 +1044,45 @@ mod tests {
         let earlier = Some(song("Earlier").lyrics_key());
         let query = notes_query(handwritten(), WIDE, &view, false, earlier, |_| true);
         assert_eq!(query.page, Some((song("Now").lyrics_key(), None)));
+    }
+
+    #[test]
+    fn an_open_window_asks_for_no_steady_frames() {
+        let nothing = Open::default();
+        let window = Open {
+            page: Some(Page::About),
+            ..nothing
+        };
+        let (export, lyrics) = (
+            Open {
+                export: true,
+                ..nothing
+            },
+            Open {
+                lyrics: true,
+                ..nothing
+            },
+        );
+        assert!(Layout::all().any(|l| l.animated_backdrop));
+        for layout in Layout::all() {
+            for motion in [true, false] {
+                let next = |play, busy, open| next_frame(play, layout, motion, busy, open);
+                let still = if motion && layout.animated_backdrop {
+                    PLAYING_FRAME
+                } else {
+                    IDLE_TICK
+                };
+                for open in [nothing, window] {
+                    assert_eq!(next(PlayState::Paused, false, open), still, "{layout:?}");
+                    assert_eq!(next(PlayState::Stopped, false, open), still, "{layout:?}");
+                    assert_eq!(next(PlayState::Playing, false, open), PLAYING_FRAME);
+                    assert_eq!(next(PlayState::Paused, true, open), PLAYING_FRAME);
+                }
+                for open in [export, lyrics] {
+                    assert_eq!(next(PlayState::Paused, false, open), PLAYING_FRAME);
+                }
+            }
+        }
     }
 
     #[test]

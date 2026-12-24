@@ -38,6 +38,7 @@ pub enum Icon {
     Fullscreen,
     LeaveFullscreen,
     Quit,
+    Menu,
     Cross,
     Minus,
     Plus,
@@ -51,6 +52,10 @@ pub enum Icon {
     // Playback.
     Play,
     Pause,
+    Previous,
+    Next,
+    /// A note.
+    Song,
     // Settings.
     Style,
     Size,
@@ -68,13 +73,14 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 28] = [
+    pub const ALL: [Icon; 32] = [
         Icon::Export,
         Icon::Shortcuts,
         Icon::About,
         Icon::Fullscreen,
         Icon::LeaveFullscreen,
         Icon::Quit,
+        Icon::Menu,
         Icon::Cross,
         Icon::Minus,
         Icon::Plus,
@@ -85,6 +91,9 @@ impl Icon {
         Icon::Lyrics,
         Icon::Play,
         Icon::Pause,
+        Icon::Previous,
+        Icon::Next,
+        Icon::Song,
         Icon::Style,
         Icon::Size,
         Icon::Alignment,
@@ -149,6 +158,11 @@ impl Icon {
                 pen.arc([12.0, 13.0], 7.5, [-0.13, 0.63]);
                 pen.line(&[[12.0, 3.75], [12.0, 11.5]]);
             }
+            Icon::Menu => {
+                for y in [6.67, 12.0, 17.33] {
+                    pen.line(&[[4.0, y], [20.0, y]]);
+                }
+            }
             Icon::Cross => {
                 pen.line(&[[6.67, 6.67], [17.33, 17.33]]);
                 pen.line(&[[6.67, 17.33], [17.33, 6.67]]);
@@ -196,6 +210,18 @@ impl Icon {
             Icon::Pause => {
                 pen.fill(&[[6.0, 4.67], [10.0, 4.67], [10.0, 19.33], [6.0, 19.33]]);
                 pen.fill(&[[14.0, 4.67], [18.0, 4.67], [18.0, 19.33], [14.0, 19.33]]);
+            }
+            Icon::Previous => {
+                pen.fill(&[[4.0, 5.33], [6.67, 5.33], [6.67, 18.67], [4.0, 18.67]]);
+                pen.fill(&[[20.0, 5.0], [20.0, 19.0], [8.33, 12.0]]);
+            }
+            Icon::Next => {
+                pen.fill(&[[4.0, 5.0], [15.67, 12.0], [4.0, 19.0]]);
+                pen.fill(&[[17.33, 5.33], [20.0, 5.33], [20.0, 18.67], [17.33, 18.67]]);
+            }
+            Icon::Song => {
+                pen.circle([8.67, 17.0], 3.0);
+                pen.line(&[[11.67, 17.0], [11.67, 4.0], [17.33, 7.0]]);
             }
             Icon::Style => {
                 pen.frame([4.0, 5.33], [20.0, 18.67], 3.0);

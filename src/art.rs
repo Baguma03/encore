@@ -25,6 +25,8 @@ const COVER_MAX: u32 = 1024;
 const ART_DOWNLOAD_MAX: u64 = 20 * 1024 * 1024;
 /// Longer side of the next song's cover thumbnail.
 const THUMB_MAX: u32 = 192;
+/// Longer side of the small copy of a cover.
+const SMALL_COVER: u32 = 96;
 const ARTIST_BG_MAX: u32 = 2560;
 const BACKDROP_SMALL: u32 = 64;
 const BACKDROP_LARGE: u32 = 256;
@@ -63,6 +65,8 @@ pub const ART_FADE: Duration = Duration::from_millis(400);
 pub struct ArtTextures {
     pub song_file: String,
     pub cover: TextureHandle,
+    /// The cover for places so small that the full one would look rough.
+    pub small: TextureHandle,
     pub backdrop: TextureHandle,
     /// Soft, full-brightness copy of the cover for the animated backdrop.
     pub motion: TextureHandle,
@@ -88,6 +92,8 @@ pub struct ArtTextures {
 #[derive(Clone)]
 pub struct ArtImages {
     pub cover: ColorImage,
+    /// The cover for places so small that the full one would look rough.
+    pub small: ColorImage,
     /// Blurred, darkened small copy of the cover.
     pub backdrop: ColorImage,
     /// Blurred, slightly more saturated square crop of the cover at full brightness.
@@ -415,6 +421,7 @@ pub fn upload(ctx: &egui::Context, song_file: &str, images: ArtImages) -> ArtTex
     };
     ArtTextures {
         cover: load("cover", images.cover),
+        small: load("small", images.small),
         backdrop: load("backdrop", images.backdrop),
         // Mirrored so the backdrop can tile it seamlessly past its edges.
         motion: ctx.load_texture(
@@ -479,6 +486,7 @@ pub fn cover_images(cover: DynamicImage, artist: Option<ArtistImage>) -> ArtImag
         brightness: brightness(&small),
         scheme: Scheme::from_art(average_color(&small)),
         palette: palette(&imageops::thumbnail(&small, PALETTE_SAMPLE, PALETTE_SAMPLE)),
+        small: to_color_image(&cover.thumbnail(SMALL_COVER, SMALL_COVER).to_rgba8()),
         cover: to_color_image(&cover.to_rgba8()),
     }
 }

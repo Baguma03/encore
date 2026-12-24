@@ -216,6 +216,52 @@ pub fn fmt_time(d: Duration) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// How far a step back or forward seeks, and how far it does while lyrics are synced.
+pub const SEEK_STEP: Duration = Duration::from_secs(5);
+pub const SYNC_STEP: Duration = Duration::from_secs(3);
+/// Seeks stop this far before the end of the song: reaching the end finishes it, and the player
+/// moves on to the next one.
+const END_GUARD: Duration = Duration::from_secs(1);
+/// A seek shows its target until the player reports a position this close to it, or for at
+/// most `SEEK_HOLD`.
+const SEEK_SETTLE: Duration = Duration::from_millis(400);
+pub const SEEK_HOLD: Duration = Duration::from_secs(1);
+
+/// `to` kept within the song: from its start to `END_GUARD` before its end.
+pub fn clamp_seek(to: Duration, duration: Option<Duration>) -> Duration {
+    match duration {
+        Some(d) => to.min(d.saturating_sub(END_GUARD)),
+        None => to,
+    }
+}
+
+/// The position a `step` back or forward from `elapsed` seeks to, within the song. A step
+/// forward never goes back, even within `END_GUARD` of the end.
+pub fn seek_target(
+    elapsed: Duration,
+    step: Duration,
+    forward: bool,
+    duration: Option<Duration>,
+) -> Duration {
+    if forward {
+        clamp_seek(elapsed + step, duration).max(elapsed)
+    } else {
+        elapsed.saturating_sub(step)
+    }
+}
+
+/// The position to show while a seek to `to`, asked for `since` ago, is on its way to the
+/// player, or None once the player reports `elapsed` near it or the seek is too old to wait for.
+pub fn pending_position(
+    elapsed: Duration,
+    playing: bool,
+    to: Duration,
+    since: Duration,
+) -> Option<Duration> {
+    let expected = if playing { to + since } else { to };
+    (since < SEEK_HOLD && elapsed.abs_diff(expected) >= SEEK_SETTLE).then_some(expected)
+}
+
 /// Lays out `text` on one line, shrinking the font by 5% steps until it is narrower than `max_width`.
 pub fn fit_text(
     painter: &Painter,
@@ -308,6 +354,7 @@ mod tests {
             file,
             ArtImages {
                 cover: image(),
+                small: image(),
                 backdrop: image(),
                 motion: image(),
                 field: image(),
@@ -623,6 +670,56 @@ mod tests {
         assert_eq!(fmt_time(Duration::from_secs(65)), "1:05");
         assert_eq!(fmt_time(Duration::from_millis(599_999)), "9:59");
         assert_eq!(fmt_time(Duration::from_secs(3600)), "60:00");
+    }
+
+    #[test]
+    fn seeks_stay_within_the_song() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        // Forward stops short of the end, which would finish the song.
+        assert_eq!(seek_target(s(197), SEEK_STEP, true, Some(s(200))), s(199));
+        // Within the guard a step forward stays put rather than going back.
+        assert_eq!(
+            seek_target(ms(199_500), SEEK_STEP, true, Some(s(200))),
+            ms(199_500)
+        );
+        assert_eq!(seek_target(s(2), SEEK_STEP, false, Some(s(200))), s(0));
+        assert_eq!(seek_target(s(10), SEEK_STEP, false, None), s(5));
+        assert_eq!(seek_target(s(10), SEEK_STEP, true, None), s(15));
+        assert_eq!(seek_target(s(10), SYNC_STEP, false, None), s(7));
+        assert_eq!(seek_target(s(10), SYNC_STEP, true, Some(s(200))), s(13));
+        assert_eq!(clamp_seek(s(200), Some(s(200))), s(199));
+        assert_eq!(clamp_seek(s(50), Some(s(200))), s(50));
+        assert_eq!(clamp_seek(s(500), None), s(500));
+        assert_eq!(clamp_seek(s(5), Some(ms(500))), s(0));
+    }
+
+    #[test]
+    fn seeks_show_their_target_until_the_player_reports_it() {
+        let ms = Duration::from_millis;
+        // Paused: the target until the player is there.
+        assert_eq!(
+            pending_position(ms(10_000), false, ms(30_000), ms(50)),
+            Some(ms(30_000))
+        );
+        assert_eq!(
+            pending_position(ms(30_000), false, ms(30_000), ms(50)),
+            None
+        );
+        // Playing: the target moves on with time.
+        assert_eq!(
+            pending_position(ms(10_000), true, ms(30_000), ms(200)),
+            Some(ms(30_200))
+        );
+        assert_eq!(
+            pending_position(ms(30_150), true, ms(30_000), ms(200)),
+            None
+        );
+        // A seek the player never reports is let go.
+        assert_eq!(
+            pending_position(ms(10_000), false, ms(30_000), ms(1_500)),
+            None
+        );
     }
 
     #[test]

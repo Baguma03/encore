@@ -18,6 +18,8 @@ use egui::{
 
 pub use controls::*;
 pub use icons::Icon;
+#[cfg(test)]
+pub use sheet::Script;
 pub use surface::*;
 
 use super::panel_theme::PanelTheme;
@@ -487,6 +489,9 @@ mod tests {
 
     type Draw = fn(&mut Ui, &PanelTheme);
 
+    /// Where the tests put a control that is laid over a rectangle.
+    const PLACE: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(60.0, 40.0));
+
     /// An entry of a sidebar with its label.
     fn nav(ui: &mut Ui, t: &PanelTheme, emphasis: Emphasis, enabled: bool) -> Response {
         let item = NavItem {
@@ -531,6 +536,19 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_text_button_is_readable_on_a_card() {
+        for t in looks() {
+            let id = Id::unique("step");
+            let drawn = shapes(|ui| drop(text_button(ui, &t, PLACE, id, "+5 s", false)));
+            let [(text, fill)] = inks(&t, &drawn)[..] else {
+                panic!("one text");
+            };
+            let fill = t.card.blend(fill);
+            assert!(contrast(text, fill) >= 3.0, "{fill:?} {text:?}");
+        }
+    }
+
+    #[test]
     fn segments_are_drawn_readable() {
         for t in looks() {
             let drawn = shapes(|ui| {
@@ -547,7 +565,7 @@ mod tests {
 
     #[test]
     fn a_press_darkens_and_stays_readable() {
-        let controls: [Draw; 7] = [
+        let controls: [Draw; 8] = [
             |ui, t| drop(chip(ui, t, "Right", true, true)),
             |ui, t| drop(chip(ui, t, "Right", false, true)),
             |ui, t| drop(button(ui, t, Emphasis::Secondary, None, "Right", true)),
@@ -555,6 +573,7 @@ mod tests {
             |ui, t| drop(segmented(ui, t, &["Right", "Left"], 1, true)),
             |ui, t| drop(nav(ui, t, Emphasis::Secondary, true)),
             |ui, t| drop(nav(ui, t, Emphasis::Quiet, true)),
+            |ui, t| drop(text_button(ui, t, PLACE, Id::unique("step"), "+5 s", true)),
         ];
         let pos = Pos2::new(30.0, 15.0);
         let hovered = vec![Event::PointerMoved(pos)];
@@ -612,7 +631,7 @@ mod tests {
     #[test]
     fn only_enabled_controls_take_clicks() {
         let t = PanelTheme::default();
-        let place = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0));
+        let place = PLACE;
         for enabled in [true, false] {
             let id = Id::unique("control");
             let taken = [
@@ -626,8 +645,10 @@ mod tests {
                 takes_click(|ui| icon_button(ui, &t, place, id, Icon::Cross, false, enabled)),
                 takes_click(|ui| nudge(ui, &t, place, id, Icon::Plus, enabled)),
                 takes_click(|ui| nav(ui, &t, Emphasis::Secondary, enabled)),
+                takes_click(|ui| text_button(ui, &t, place, id, "+5 s", enabled)),
+                takes_click(|ui| play_button(ui, &t, place, id, true, enabled)),
             ];
-            assert_eq!(taken, [enabled; 6]);
+            assert_eq!(taken, [enabled; 8]);
         }
     }
 

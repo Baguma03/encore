@@ -28,15 +28,17 @@ use encore::portal::{FilePicker, PickResult};
 
 use super::kit::{
     self, body_font, button, card, card_inset, chip, control_font, heading, hit, hit_at, mono_font,
-    muted, paint_key_cap, settings, small_font, switch_row, title_font, Emphasis, Icon, Material,
-    Setting, ACTION_HEIGHT, CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
-    WINDOW_RADIUS,
+    muted, paint_key_cap, play_button, seek_bar, settings, small_font, switch_row, title_font,
+    Emphasis, Icon, Material, Setting, ACTION_HEIGHT, CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS,
+    GAP_L, GAP_M, GAP_S, WINDOW_RADIUS,
 };
 use super::panel_theme::PanelTheme;
-use super::scheme::Ink;
 use super::toasts::Toast;
-use super::widgets::{ease, lerp, paint_seek_bar, seek_input};
-use super::{fmt_time, font_bold, with_alpha};
+use super::widgets::{ease, lerp};
+use super::{
+    clamp_seek, fmt_time, font_bold, pending_position, seek_target, with_alpha, SEEK_STEP,
+    SYNC_STEP,
+};
 use crate::player::{Command, SongInfo};
 
 /// File types offered by the file dialog and accepted when dropped on the window.
@@ -91,24 +93,7 @@ const OFFSET_STEPS: [(i64, &str); 4] = [
 /// Largest offset the nudges reach either way.
 const MAX_OFFSET_MS: i64 = 60_000;
 
-/// How far ← and → seek in the sync view.
-const SEEK_STEP: Duration = Duration::from_secs(3);
-/// How far ← and → and the transport's buttons seek in the other views.
-const TRANSPORT_STEP: Duration = Duration::from_secs(5);
-/// Seeks stop this far before the end of the song: reaching the end finishes it, the player
-/// moves on to the next song and the panel follows, clearing the editor.
-const END_GUARD: Duration = Duration::from_secs(1);
-/// A seek shows its target until the player reports a position this close to it, or for at
-/// most `SEEK_HOLD`.
-const SEEK_SETTLE: Duration = Duration::from_millis(400);
-const SEEK_HOLD: Duration = Duration::from_secs(1);
-/// Thickness of the transport's seek bar, which thickens on hover.
-const TRANSPORT_TRACK: f32 = 4.0;
-/// Room around the seek bar that takes clicks.
-const TRANSPORT_REACH: Vec2 = Vec2::new(6.0, 16.0);
 const MIN_TRANSPORT_BAR: f32 = 40.0;
-/// Side of the icon on the play button, for the button's radius.
-const PLAY_ICON: f32 = 1.05;
 /// Clicking a line's time plays from this long before the line, to hear the lead-in.
 const LEAD_IN: Duration = Duration::from_secs(1);
 /// Step of a line's ± nudges, in milliseconds.
@@ -527,41 +512,6 @@ pub fn playback_key(key: Key, modifiers: Modifiers, typing: bool) -> Option<Play
     })
 }
 
-/// `to` kept within the song: from its start to `END_GUARD` before its end.
-pub fn clamp_seek(to: Duration, duration: Option<Duration>) -> Duration {
-    match duration {
-        Some(d) => to.min(d.saturating_sub(END_GUARD)),
-        None => to,
-    }
-}
-
-/// The position a `step` back or forward from `elapsed` seeks to, within the song. A step
-/// forward never goes back, even within `END_GUARD` of the end.
-pub fn seek_target(
-    elapsed: Duration,
-    step: Duration,
-    forward: bool,
-    duration: Option<Duration>,
-) -> Duration {
-    if forward {
-        clamp_seek(elapsed + step, duration).max(elapsed)
-    } else {
-        elapsed.saturating_sub(step)
-    }
-}
-
-/// The position to show while a seek to `to`, asked for `since` ago, is on its way to the
-/// player, or None once the player reports `elapsed` near it or the seek is too old to wait for.
-pub fn pending_position(
-    elapsed: Duration,
-    playing: bool,
-    to: Duration,
-    since: Duration,
-) -> Option<Duration> {
-    let expected = if playing { to + since } else { to };
-    (since < SEEK_HOLD && elapsed.abs_diff(expected) >= SEEK_SETTLE).then_some(expected)
-}
-
 /// A playback position as `m:ss.xx`, the transport's elapsed time.
 pub fn fmt_clock(position: Duration) -> String {
     let cs = (position.as_millis() + 5) / 10;
@@ -815,6 +765,7 @@ impl LyricsPanel {
     pub fn follow(&mut self, song: &SongInfo) {
         if self.draft.follow(song) {
             self.searcher.cancel();
+            self.seek = None;
         }
     }
 
@@ -945,7 +896,7 @@ impl LyricsPanel {
             keys
         });
         for key in keys {
-            self.playback(key, env, TRANSPORT_STEP, out);
+            self.playback(key, env, SEEK_STEP, out);
         }
     }
 
@@ -1015,7 +966,7 @@ impl LyricsPanel {
             _ => None,
         };
         if let Some(key) = playback {
-            self.playback(key, env, SEEK_STEP, out);
+            self.playback(key, env, SYNC_STEP, out);
             return;
         }
         let Some(sync) = self.draft.sync.as_mut() else {
@@ -2201,7 +2152,7 @@ fn transport(
     out: &mut Output,
 ) {
     let live = env.elapsed.is_some();
-    let step = if sync { SEEK_STEP } else { TRANSPORT_STEP };
+    let step = if sync { SYNC_STEP } else { SEEK_STEP };
     let keys = |key: &str| {
         if sync {
             format!("({key})")
@@ -2213,8 +2164,8 @@ fn transport(
         let (side, gap) = (t.px(CONTROL_HEIGHT), t.px(GAP_S));
         ui.set_height(side);
         ui.spacing_mut().item_spacing.x = gap;
-        let (rect, response) = hit(ui, Vec2::splat(side), live);
-        paint_play_button(ui, t, rect, &response, env.playing, live);
+        let (rect, place) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+        let response = play_button(ui, t, rect, place.id.with("play"), env.playing, live);
         let label = if env.playing { "Pause" } else { "Play" };
         if response
             .on_hover_text(format!("{label} {}", keys("P")))
@@ -2261,24 +2212,8 @@ fn transport(
             (Some(e), Some(d)) => (e.as_secs_f32() / d.as_secs_f32()).clamp(0.0, 1.0),
             _ => 0.0,
         };
-        let track = Rect::from_center_size(
-            bar_rect.center(),
-            Vec2::new(bar_rect.width(), t.px(TRANSPORT_TRACK)),
-        );
-        let ink = Ink {
-            text: t.accent,
-            soft: t.body,
-            track: t.layer(30),
-        };
-        let bar = seek_input(
-            ui,
-            Id::unique("lyrics-transport-seek"),
-            track,
-            TRANSPORT_REACH * t.scale,
-            progress,
-            live && length.is_some(),
-        );
-        paint_seek_bar(ui.painter(), track, bar.shown, bar.hover, &ink);
+        let id = Id::unique("lyrics-transport-seek");
+        let bar = seek_bar(ui, t, bar_rect, id, progress, live && length.is_some());
         let target = |fraction: f32| length.map(|d| clamp_seek(d.mul_f32(fraction), duration));
         if let Some(to) = bar.seek.and_then(target) {
             out.commands.push(Command::SeekTo(to));
@@ -2308,32 +2243,6 @@ fn transport(
             t.muted,
         );
     });
-}
-
-/// The transport's play/pause button: an accent disc with the icon of what it does.
-fn paint_play_button(
-    ui: &Ui,
-    t: &PanelTheme,
-    rect: Rect,
-    response: &Response,
-    playing: bool,
-    enabled: bool,
-) {
-    let painter = ui.painter();
-    let pressed = enabled && response.is_pointer_button_down_on();
-    let r = rect.width() / 2.0 * if pressed { 0.92 } else { 1.0 };
-    let color = if enabled {
-        let disc = Rect::from_center_size(rect.center(), Vec2::splat(2.0 * r));
-        let lit = if response.hovered() { 1.0 } else { 0.0 };
-        kit::fill_accent(painter, t, disc, r, lit);
-        t.on_accent
-    } else {
-        painter.circle_filled(rect.center(), r, t.disabled_fill(true));
-        t.disabled_text()
-    };
-    let icon = if playing { Icon::Pause } else { Icon::Play };
-    let side = Vec2::splat(r * PLAY_ICON);
-    icon.paint(painter, Rect::from_center_size(rect.center(), side), color);
 }
 
 /// The playback position as `mm:ss.xx` in monospace, or blanks when the song isn't playing.
@@ -2821,7 +2730,8 @@ fn drop_hint(ctx: &egui::Context, t: &PanelTheme, rect: Rect) {
 mod tests {
     use super::*;
     use crate::app::keys::{key_action, Action, Keys, Open};
-    use crate::player::Origin as PlayerOrigin;
+    use crate::app::playback::Playback;
+    use crate::player::{Origin as PlayerOrigin, PlayState, PlayerState};
     use crate::ui::scheme::{contrast, Scheme};
 
     #[test]
@@ -3082,7 +2992,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_keys_and_seeks() {
+    fn sync_view_keys() {
         assert_eq!(sync_key(Key::Space), Some(SyncKey::Stamp));
         assert_eq!(sync_key(Key::Enter), Some(SyncKey::Stamp));
         assert_eq!(sync_key(Key::Backspace), Some(SyncKey::Back));
@@ -3094,64 +3004,13 @@ mod tests {
         assert_eq!(sync_key(Key::K), Some(SyncKey::LineUp));
         assert_eq!(sync_key(Key::ArrowUp), Some(SyncKey::LineUp));
         assert_eq!(sync_key(Key::Y), None);
-        let s = Duration::from_secs;
-        let step = SEEK_STEP;
-        assert_eq!(seek_target(s(10), step, false, None), s(7));
-        assert_eq!(seek_target(s(1), step, false, None), s(0));
-        assert_eq!(seek_target(s(10), step, true, Some(s(200))), s(13));
-        assert_eq!(seek_target(s(10), TRANSPORT_STEP, true, None), s(15));
-        assert_eq!(seek_target(s(10), TRANSPORT_STEP, false, None), s(5));
         assert_eq!(fmt_position(Duration::from_millis(62_345)), "01:02.35");
         assert_eq!(fmt_position(Duration::from_millis(62_344)), "01:02.34");
     }
 
     #[test]
-    fn seeks_stay_within_the_song() {
-        let s = Duration::from_secs;
+    fn clocks_show_hundredths() {
         let ms = Duration::from_millis;
-        // Forward stops short of the end, which would finish the song.
-        assert_eq!(
-            seek_target(s(197), TRANSPORT_STEP, true, Some(s(200))),
-            s(199)
-        );
-        // Within the guard a step forward stays put rather than going back.
-        assert_eq!(
-            seek_target(ms(199_500), TRANSPORT_STEP, true, Some(s(200))),
-            ms(199_500)
-        );
-        assert_eq!(seek_target(s(2), TRANSPORT_STEP, false, Some(s(200))), s(0));
-        assert_eq!(clamp_seek(s(200), Some(s(200))), s(199));
-        assert_eq!(clamp_seek(s(50), Some(s(200))), s(50));
-        assert_eq!(clamp_seek(s(500), None), s(500));
-        assert_eq!(clamp_seek(s(5), Some(ms(500))), s(0));
-    }
-
-    #[test]
-    fn seeks_show_their_target_until_the_player_reports_it() {
-        let ms = Duration::from_millis;
-        // Paused: the target until the player is there.
-        assert_eq!(
-            pending_position(ms(10_000), false, ms(30_000), ms(50)),
-            Some(ms(30_000))
-        );
-        assert_eq!(
-            pending_position(ms(30_000), false, ms(30_000), ms(50)),
-            None
-        );
-        // Playing: the target moves on with time.
-        assert_eq!(
-            pending_position(ms(10_000), true, ms(30_000), ms(200)),
-            Some(ms(30_200))
-        );
-        assert_eq!(
-            pending_position(ms(30_150), true, ms(30_000), ms(200)),
-            None
-        );
-        // A seek the player never reports is let go.
-        assert_eq!(
-            pending_position(ms(10_000), false, ms(30_000), ms(1_500)),
-            None
-        );
         assert_eq!(fmt_clock(ms(62_345)), "1:02.35");
         assert_eq!(fmt_clock(ms(5_004)), "0:05.00");
         assert_eq!(fmt_clock(ms(600_000)), "10:00.00");
@@ -3192,7 +3051,7 @@ mod tests {
         assert_eq!(sync_key(Key::ArrowLeft), Some(SyncKey::SeekBack));
         assert_eq!(sync_key(Key::ArrowRight), Some(SyncKey::SeekForward));
         assert_eq!(sync_key(Key::P), Some(SyncKey::TogglePause));
-        assert!(SEEK_STEP < TRANSPORT_STEP);
+        assert!(SYNC_STEP < SEEK_STEP);
     }
 
     #[test]
@@ -3404,6 +3263,8 @@ mod tests {
         repaint: Duration,
         /// What the frame's keys do in the app.
         actions: Vec<Action>,
+        /// What the panel asks of the player.
+        commands: Vec<Command>,
     }
 
     impl Drawn {
@@ -3465,7 +3326,7 @@ mod tests {
                 ..Default::default()
             };
             self.keys.hook(&self.ctx, &mut input);
-            let mut actions = vec![];
+            let (mut actions, mut commands) = (vec![], vec![]);
             let mut output = self.ctx.run_ui(input, |ui| {
                 let open = Open {
                     lyrics: true,
@@ -3486,6 +3347,7 @@ mod tests {
                 };
                 let ctx = ui.ctx().clone();
                 let out = self.panel.show(&ctx, &theme, &Material::default(), &env);
+                commands.extend(out.commands);
                 for toast in out.toasts {
                     self.toasts.push(toast);
                 }
@@ -3508,6 +3370,7 @@ mod tests {
                 asked: root.commands.contains(&egui::ViewportCommand::RequestPaste),
                 repaint: root.repaint_delay,
                 actions,
+                commands,
             }
         }
 
@@ -3537,6 +3400,61 @@ mod tests {
             let singers = info.singers.as_ref()?;
             Some(singers.names().into_iter().map(str::to_owned).collect())
         }
+    }
+
+    #[test]
+    fn seeks_of_the_panel_and_of_the_app_are_one() {
+        let s = Duration::from_secs;
+        let now = Instant::now();
+        let paused = |at| PlayerState::snapshot(song("A"), at, PlayState::Paused);
+        let mut playback = Playback::default();
+        let mut b = Bench::new("seeks");
+        // The app has a seek on its way when the panel opens.
+        let mut state = paused(s(10));
+        playback.record(Command::SeekTo(s(20)), &state, now);
+        let mut time = 1.0;
+        let mut frame = |state: &PlayerState, playback: &mut Playback, events| {
+            time += 0.1;
+            b.elapsed = Some(playback.position(state, now));
+            let drawn = b.frame(time, events);
+            for command in &drawn.commands {
+                playback.record(*command, state, now);
+            }
+            drawn
+        };
+        let shown = frame(&state, &mut playback, vec![]);
+        assert!(shown.find("0:20.00").is_some());
+        // Steps of the panel go on from there, and each from the one before.
+        for to in [25, 30, 35] {
+            let drawn = frame(&state, &mut playback, press(Key::ArrowRight));
+            assert_eq!(drawn.commands, [Command::SeekTo(s(to))]);
+            assert_eq!(playback.position(&state, now), s(to));
+        }
+        assert!(frame(&state, &mut playback, vec![])
+            .find("0:35.00")
+            .is_some());
+        // So does one of the app in between.
+        playback.record(Command::SeekTo(s(70)), &state, now);
+        let drawn = frame(&state, &mut playback, press(Key::ArrowLeft));
+        assert_eq!(drawn.commands, [Command::SeekTo(s(65))]);
+        // Once the player has caught up, the panel shows where the player is.
+        for at in [65, 66, 40] {
+            state = paused(s(at));
+            let clock = fmt_clock(s(at));
+            let drawn = frame(&state, &mut playback, vec![]);
+            assert!(drawn.find(&clock).is_some(), "{clock}");
+        }
+    }
+
+    #[test]
+    fn a_seek_does_not_reach_into_the_next_song() {
+        let mut b = Bench::new("next-song");
+        b.elapsed = Some(Duration::from_secs(50));
+        let drawn = b.frame(1.0, press(Key::ArrowRight));
+        assert_eq!(drawn.commands, [Command::SeekTo(Duration::from_secs(55))]);
+        b.panel.follow(&song("B"));
+        b.elapsed = Some(Duration::ZERO);
+        assert!(b.frame(1.1, vec![]).find("0:00.00").is_some());
     }
 
     const EDITOR: &str = "lyrics-editor-text";
