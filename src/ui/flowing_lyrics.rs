@@ -4,12 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use egui::text::LayoutJob;
-use egui::{Align, Color32, FontId, Galley, Id, Painter, Pos2, Rect};
+use egui::{Align, Color32, Galley, Id, Painter, Pos2, Rect};
 use encore::lyrics::{Lyrics, LyricsState};
 
 use super::lyrics_column::{self, INACTIVE_SCALE, LINE_EMPHASIS, SCROLL_RATE};
-use super::widgets::{ease, lerp, paint_smeared_galley, smooth_value};
+use super::widgets::{ease, lerp, paint_smeared_galley, smooth_value, GrowingLine};
 use super::{display_bold, with_alpha, View};
 use crate::config::{LyricsAlign, LyricsFlow};
 
@@ -136,13 +135,6 @@ fn lyrics_halign(align: LyricsAlign) -> Align {
     }
 }
 
-/// Lays out `text` aligned by `halign` on x = 0, wrapped at `width`.
-fn aligned(painter: &Painter, text: &str, font: FontId, width: f32, halign: Align) -> Arc<Galley> {
-    let mut job = LayoutJob::simple(text.to_owned(), font, Color32::WHITE, width);
-    job.halign = halign;
-    painter.layout_job(job)
-}
-
 /// Opacity of a stacked entry `distance` lines below the scroll position (negative above it):
 /// full on the active line, fading over the three below it, and gone once it has moved a line
 /// up.
@@ -220,6 +212,7 @@ pub fn paint_lyrics(
         base,
         halign,
         color,
+        exact: view.capture,
     };
     match view.lyrics_flow {
         LyricsFlow::Stacked if synced => {
@@ -242,6 +235,31 @@ struct Lines<'a> {
     base: f32,
     halign: Align,
     color: Color32,
+    /// Whether the sizes of growing lines are laid out exactly; see [`GrowingLine`].
+    exact: bool,
+}
+
+impl Lines<'_> {
+    /// Lays out `text` aligned on x = 0 at `scale`, which goes from `small` to 1. It wraps at
+    /// `width` times its scale.
+    fn lay_out(
+        &self,
+        painter: &Painter,
+        text: &str,
+        width: f32,
+        small: f32,
+        scale: f32,
+    ) -> Arc<Galley> {
+        let line = GrowingLine {
+            text,
+            font: display_bold(self.base),
+            small,
+            width,
+            halign: self.halign,
+            exact: self.exact,
+        };
+        line.layout(painter, scale)
+    }
 }
 
 /// Four lines with the active one's top at the slot: the previous one dimmed above it, the next
@@ -263,6 +281,7 @@ fn paint_classic(
         base,
         halign,
         color,
+        ..
     } = *lines;
     let now = ui.ctx().input(|i| i.time);
     let position =
@@ -278,13 +297,7 @@ fn paint_classic(
     for (i, text) in entries.iter().enumerate().take(last + 1).skip(first) {
         let distance = i as f32 - position;
         let scale = trio_scale(distance);
-        let galley = aligned(
-            painter,
-            text,
-            display_bold(base * scale),
-            rect.width() * scale,
-            halign,
-        );
+        let galley = lines.lay_out(painter, text, rect.width(), SIDE_SCALE, scale);
         let height = galley.size().y;
         laid_out.push((distance, y, galley));
         y += height + gap;
@@ -322,6 +335,7 @@ fn paint_stacked(ui: &egui::Ui, painter: &Painter, rect: Rect, lines: &Lines, id
         base,
         halign,
         color,
+        ..
     } = *lines;
     let now = ui.ctx().input(|i| i.time);
     let scroll = scroll_to(ui.ctx(), id, active as f32, now, STACK_SCROLL);
@@ -337,13 +351,7 @@ fn paint_stacked(ui: &egui::Ui, painter: &Painter, rect: Rect, lines: &Lines, id
     for (i, text) in entries.iter().enumerate().take(last + 1).skip(first) {
         let distance = i as f32 - position;
         let scale = trio_scale(distance);
-        let galley = aligned(
-            painter,
-            text,
-            display_bold(base * scale),
-            rect.width() * scale,
-            halign,
-        );
+        let galley = lines.lay_out(painter, text, rect.width(), SIDE_SCALE, scale);
         let height = galley.size().y;
         laid_out.push((distance, y, galley));
         y += height + gap;
@@ -391,6 +399,7 @@ fn paint_scrolling(ui: &egui::Ui, painter: &Painter, rect: Rect, lines: &Lines, 
         base,
         halign,
         color,
+        ..
     } = *lines;
     let ctx = ui.ctx();
     let x = aligned_x(rect, halign);
@@ -402,13 +411,7 @@ fn paint_scrolling(ui: &egui::Ui, painter: &Painter, rect: Rect, lines: &Lines, 
         let target = if i == active { 1.0 } else { 0.0 };
         let emphasis = ease(ctx.animate_value_with_time(id.with(i), target, LINE_EMPHASIS));
         let scale = lerp(INACTIVE_SCALE, 1.0, emphasis);
-        let galley = aligned(
-            painter,
-            text,
-            display_bold(base * scale),
-            rect.width() * scale,
-            halign,
-        );
+        let galley = lines.lay_out(painter, text, rect.width(), INACTIVE_SCALE, scale);
         if i == active {
             active_top = y;
         }
@@ -475,6 +478,7 @@ fn paint_edge_faded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::widgets::tests::sizes_between;
     use encore::lyrics::LyricLine;
 
     fn synced(spec: &[(u64, &str)]) -> Lyrics {
@@ -571,6 +575,27 @@ mod tests {
         assert!(stack_alpha(-0.5) > 0.0 && stack_alpha(-0.5) < 0.5);
         assert_eq!(stack_alpha(-1.0), 0.0);
         assert!(stack_alpha(1.5) < stack_alpha(1.0) && stack_alpha(1.5) > stack_alpha(2.0));
+    }
+
+    #[test]
+    fn exports_lay_out_every_size_of_a_growing_line() {
+        const BASE: f32 = 40.0;
+        let area = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
+        for flow in [
+            LyricsFlow::Stacked,
+            LyricsFlow::Scrolling,
+            LyricsFlow::Classic,
+        ] {
+            let count = |capture| {
+                sizes_between(capture, flow, BASE, |ui, view| {
+                    paint_lyrics(ui, ui.painter(), area, 200.0, BASE, view, Color32::WHITE);
+                })
+            };
+            let [exact, scaled] = count(true);
+            assert!(exact > 0 && scaled == 0, "{flow:?}: {exact}, {scaled}");
+            let [exact, scaled] = count(false);
+            assert!(exact == 0 && scaled > 0, "{flow:?}: {exact}, {scaled}");
+        }
     }
 
     #[test]

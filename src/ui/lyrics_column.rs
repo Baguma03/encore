@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use egui::{Align2, Color32, Id, Pos2, Rect, Vec2};
+use egui::{Align, Align2, Color32, Id, Pos2, Rect, Vec2};
 use encore::lyrics::{Lyrics, LyricsState};
 
 use super::scheme::Ink;
 use super::widgets::{
-    ease, edge_fade, lerp, paint_blurred_galley, paint_text_shadow, smooth_value,
+    ease, edge_fade, lerp, paint_blurred_galley, paint_text_shadow, smooth_value, GrowingLine,
 };
 use super::{display_bold, display_light, with_alpha, View};
 
@@ -137,16 +137,18 @@ pub fn paint(ui: &egui::Ui, id: Id, column: &LyricsColumn, view: &View) {
                 let target = if active == Some(i) { 1.0 } else { 0.0 };
                 let emphasis = ease(ctx.animate_value_with_time(id.with(i), target, LINE_EMPHASIS));
                 let scale = lerp(INACTIVE_SCALE, 1.0, emphasis);
-                let text = match line.text.trim() {
-                    "" => "• • •".to_owned(),
-                    t => t.to_owned(),
+                let line = GrowingLine {
+                    text: match line.text.trim() {
+                        "" => "• • •",
+                        t => t,
+                    },
+                    font: display_bold(base),
+                    small: INACTIVE_SCALE,
+                    width: rect.width(),
+                    halign: Align::Min,
+                    exact: view.capture,
                 };
-                let galley = painter.layout(
-                    text,
-                    display_bold(base * scale),
-                    Color32::WHITE,
-                    rect.width() * scale,
-                );
+                let galley = line.layout(&painter, scale);
                 tops.push(y);
                 y += galley.size().y + gap;
                 laid_out.push((galley, emphasis));
@@ -225,6 +227,31 @@ pub fn paint(ui: &egui::Ui, id: Id, column: &LyricsColumn, view: &View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::LyricsFlow;
+    use crate::ui::widgets::tests::sizes_between;
+
+    #[test]
+    fn exports_lay_out_every_size_of_a_growing_line() {
+        let column = LyricsColumn {
+            rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)),
+            clear_top: 0.0,
+            base: 40.0,
+            anchor: 0.3,
+            alpha: 1.0,
+            line_alpha,
+            shadow: 0.0,
+            ink: Ink::WHITE,
+        };
+        let count = |capture| {
+            sizes_between(capture, LyricsFlow::Stacked, column.base, |ui, view| {
+                paint(ui, Id::unique("column"), &column, view);
+            })
+        };
+        let [exact, scaled] = count(true);
+        assert!(exact > 0 && scaled == 0, "{exact}, {scaled}");
+        let [exact, scaled] = count(false);
+        assert!(exact == 0 && scaled > 0, "{exact}, {scaled}");
+    }
 
     #[test]
     fn upcoming_lines_are_brighter_than_past_ones() {

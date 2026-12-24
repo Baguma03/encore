@@ -10,10 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::epaint::Primitive;
-use egui::{Color32, ColorImage, Pos2, RawInput, Rect, Vec2, ViewportId, ViewportInfo};
+use egui::{
+    Color32, ColorImage, FontDefinitions, FontFamily, Pos2, RawInput, Rect, Vec2, ViewportId,
+    ViewportInfo,
+};
 use encore::lyrics::{LyricLine, Lyrics, LyricsState};
 use image::{DynamicImage, Rgb, RgbImage};
 
+use super::fonts::{self, DisplayFont, FontSpec, DISPLAY_BOLD};
 use super::scheme::Scheme;
 use super::{install_fonts, ArtView, View};
 use crate::art::{self, ArtTextures, Thumb, ART_FADE};
@@ -52,6 +56,16 @@ const WORDS: &[&str] = &[
     "I", "know", "you", "hold", "my", "breath", "Every", "paper", "boat", "exits",
 ];
 
+/// Lines of several lengths for [`stretch`]: an ordinary one, one that wraps, one in Japanese, a
+/// very short one and another ordinary one.
+const MIXED: &[&str] = &[
+    "Paper boats are leaving the harbour",
+    "Hold the lantern a little higher until every quiet window on the far shore has answered us",
+    "静かな港に小さな舟を浮かべて夜明けを待つ",
+    "Oh, hello",
+    "Half of the morning is already ours",
+];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Words {
     Synced,
@@ -59,6 +73,8 @@ enum Words {
     Late,
     Plain,
     Missing,
+    /// Synced, the lines of [`MIXED`]: without the ones the bundled font cannot write if `false`.
+    Mixed(bool),
 }
 
 /// A layout with the settings that change what it has to draw.
@@ -191,6 +207,14 @@ fn lyrics(kind: Words, song: usize, length: f64) -> LyricsState {
         Words::Late => synced(length + LATE),
         Words::Plain => Lyrics::Plain((0..count).map(|i| line(song, i)).collect()),
         Words::Missing => return LyricsState::NotFound,
+        Words::Mixed(all) => {
+            let mixed: Vec<_> = MIXED.iter().filter(|text| all || text.is_ascii()).collect();
+            let line = |i: usize| LyricLine {
+                time: Duration::from_secs_f64(line_time(song, i)),
+                text: mixed[i % mixed.len()].to_string(),
+            };
+            Lyrics::Synced((0..count).map(line).collect())
+        }
     }))
 }
 
@@ -708,6 +732,75 @@ fn frames() {
         }
         println!("{:<24} {number} pictures", case.name);
     }
+}
+
+/// Seconds that [`stretch`] draws before its first picture, for the animations to settle.
+const LEAD: f64 = 2.0;
+
+/// Saves every frame of a stretch of a song at 60 frames per second, at 1920x1080, as
+/// `<case>-<n>.png` in the folder `ENCORE_BENCH_FRAMES`, which is created if needed. The lyrics
+/// have short and long lines, some of which wrap. Every run gives the same files.
+///
+/// `ENCORE_BENCH_CASES` names the cases, as for [`costs`], `ENCORE_BENCH_FROM` sets where in the
+/// song the stretch begins (0 by default) and `ENCORE_BENCH_SECONDS` how long it is (10 by
+/// default). `ENCORE_BENCH_FONT` is an entry of the display font list, a font that writes what the
+/// bundled one lacks; without it the line in Japanese is left out.
+#[test]
+#[ignore = "needs a GPU"]
+fn stretch() {
+    let folder = std::env::var_os("ENCORE_BENCH_FRAMES").expect("ENCORE_BENCH_FRAMES, a folder");
+    let folder = PathBuf::from(folder);
+    std::fs::create_dir_all(&folder).expect("folder");
+    let seconds = |name: &str, default: f64| {
+        std::env::var(name).map_or(default, |value| value.parse().expect("seconds"))
+    };
+    let from = seconds("ENCORE_BENCH_FROM", 0.0);
+    let count = (seconds("ENCORE_BENCH_SECONDS", 10.0) / IMMEDIATE_FRAME).round() as usize;
+    let lead = (from.min(LEAD) / IMMEDIATE_FRAME).round() as usize;
+    let fonts = mixed_fonts();
+    let words = Words::Mixed(fonts.is_some());
+    let mut screen = Screen::new();
+    for case in chosen_cases() {
+        screen.reset();
+        if let Some(fonts) = &fonts {
+            screen.renderer.ctx().set_fonts(fonts.clone());
+        }
+        let length = from + count as f64 * IMMEDIATE_FRAME + LATE;
+        let mut stage = Stage::new(screen.renderer.ctx(), Case { words, ..case }, length, false);
+        for frame in 0..lead + count {
+            let time = frame as f64 * IMMEDIATE_FRAME;
+            let moment = Moment {
+                song: 0,
+                elapsed: from + time - lead as f64 * IMMEDIATE_FRAME,
+                paused: false,
+                artist: false,
+            };
+            let (pixels, _) = screen.draw(&mut stage, moment, time);
+            if let Some(number) = frame.checked_sub(lead) {
+                let name = format!("{}-{number:04}.png", case.name);
+                save(&folder.join(name), pixels);
+            }
+        }
+        println!("{:<24} {count} pictures", case.name);
+    }
+}
+
+/// The app's fonts with the one named in `ENCORE_BENCH_FONT` behind the bundled display font.
+fn mixed_fonts() -> Option<FontDefinitions> {
+    const EXTRA: &str = "extra";
+    let entry = std::env::var("ENCORE_BENCH_FONT").ok()?;
+    let extra = fonts::resolve(&FontSpec::parse(&entry, None)).expect("ENCORE_BENCH_FONT");
+    let bold = fonts::definitions(&extra, None)
+        .font_data
+        .remove(DISPLAY_BOLD);
+    let mut fonts = fonts::definitions(&DisplayFont::bundled(), None);
+    fonts
+        .font_data
+        .insert(EXTRA.to_owned(), bold.expect("a bold face"));
+    let family = FontFamily::Name(DISPLAY_BOLD.into());
+    let chain = fonts.families.get_mut(&family).expect("the display font");
+    chain.insert(1, EXTRA.to_owned());
+    Some(fonts)
 }
 
 fn save(path: &Path, pixels: &[u8]) {
