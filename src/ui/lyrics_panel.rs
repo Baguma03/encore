@@ -2745,10 +2745,11 @@ mod tests {
             Color32::from_rgb(250, 220, 40),
             Color32::from_rgb(40, 200, 120),
         ];
-        let schemes = covers.map(|c| Some(Scheme::from_art(c)));
-        for scheme in schemes.into_iter().chain([None]) {
+        let covers = covers.into_iter().map(|c| Some((Scheme::from_art(c), c)));
+        for cover in covers.chain([None]) {
+            let cover = cover.as_ref().map(|(scheme, lead)| (scheme, *lead));
             for light in [false, true] {
-                let t = PanelTheme::new(scheme.as_ref(), light, window);
+                let t = PanelTheme::new(cover, light, window);
                 for level in [t.card, t.control] {
                     assert_ne!(entry_fill(&t, level, true, false), level);
                     for (selected, side) in [(false, 3.5), (true, 4.5)] {
@@ -2762,7 +2763,7 @@ mod tests {
                         ];
                         for (role, min) in roles {
                             let ratio = contrast(role, fill);
-                            assert!(ratio >= min, "{light} {scheme:?}: {role:?} {ratio}");
+                            assert!(ratio >= min, "{light} {cover:?}: {role:?} {ratio}");
                         }
                     }
                 }
@@ -4049,7 +4050,7 @@ mod snapshot {
         let material = Material::new(art, true);
         let light = is_light(theme_named("ENCORE_LYRICS_PANEL_THEME"), &art);
         let window = Vec2::new(w as f32, h as f32);
-        let theme = PanelTheme::new(material.scheme().as_ref(), light, window);
+        let theme = material.theme(light, window);
         let mut toasts = Toasts::default();
         let mut pixels = Vec::new();
         for i in 0..20 {

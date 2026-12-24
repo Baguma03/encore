@@ -2228,7 +2228,7 @@ mod snapshot {
         let material = Material::new(art, tint);
         let light = is_light(theme_named("ENCORE_EXPORT_PANEL_THEME"), &art);
         let window = Vec2::new(w as f32, h as f32);
-        let theme = PanelTheme::new(material.scheme().as_ref(), light, window);
+        let theme = material.theme(light, window);
         let mut pixels = Vec::new();
         for i in 0..15 {
             let px = r

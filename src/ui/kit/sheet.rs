@@ -428,7 +428,7 @@ fn kit_sheet() {
     let light = is_light(theme_named("ENCORE_KIT_SHEET_THEME"), &art);
     // The sizes are those of a 1920×1080 window, whatever the picture has.
     let window_size = Vec2::new(1920.0, 1080.0);
-    let t = PanelTheme::new(material.scheme().as_ref(), light, window_size);
+    let t = material.theme(light, window_size);
 
     let mut time = 0.0;
     let mut cells = vec![];

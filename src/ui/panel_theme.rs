@@ -3,12 +3,13 @@
 //! the cover's hue, dark or light, with the cover's colour as the accent. Without a cover, or with
 //! album colours off, they are neutral grey.
 
+use std::ops::RangeInclusive;
 use std::time::Instant;
 
 use egui::emath::GuiRounding;
 use egui::{Color32, Context, CornerRadius, Shadow, Stroke, Style, Vec2, Visuals};
 
-use super::scheme::{ensure_contrast, from_hsl, luminance, mix, to_hsl, Scheme};
+use super::scheme::{contrast, ensure_contrast, from_hsl, luminance, mix, to_hsl, Scheme};
 use super::widgets::lerp;
 use super::{with_alpha, ArtView};
 use crate::art::ART_FADE;
@@ -58,8 +59,8 @@ const DARK: Mode = Mode {
     base: 0.085,
     foot: 0.1,
     recess: 0.115,
-    card: 0.14,
-    control: 0.175,
+    card: 0.16,
+    control: 0.19,
     base_saturation: 0.55,
     foot_saturation: 0.85,
     saturation: 0.48,
@@ -103,8 +104,16 @@ const LIGHT: Mode = Mode {
 const VIVID_KNEE: f32 = 0.11;
 /// Saturation of a cover's primary colour from which on it counts as full of colour.
 const VIVID_FULL: f32 = 0.5;
+/// Saturation of a cover's leading colour from which on the panels take its hue, and the share of
+/// it that the accent has at least, for a cover whose average is dull.
+const LEAD_SATURATION: f32 = 0.18;
+const LEAD_SHARE: f32 = 0.3;
 /// How far the hues of the accent's two tones are apart, in degrees.
 const ACCENT_TURN: f32 = 14.0;
+/// The hues from orange to yellow, and the turn of the lighter tone for them: towards red, since
+/// further on it would be a lemon yellow.
+const WARM_HUES: RangeInclusive<f32> = 20.0..=70.0;
+const WARM_TURN: f32 = -10.0;
 
 /// WCAG contrast ratios each role keeps against every surface it can be on.
 const HEADING_CONTRAST: f32 = 9.0;
@@ -134,6 +143,10 @@ const SELECTED_SATURATION: f32 = 0.8;
 /// light panels, and of [`glare`] in one filled with the accent.
 const LIT_WEIGHT: [f32; 2] = [0.05, 0.12];
 const LIT_ACCENT_WEIGHT: f32 = 0.12;
+/// The steps of lightness in which the cards and controls of dark panels get darker for the texts
+/// on them, and how many there are at most.
+const LEVEL_STEP: f32 = 0.002;
+const LEVEL_STEPS: u8 = 8;
 /// Weight of white in the top edge of a surface, in dark and in light panels.
 const EDGE_WEIGHT: [f32; 2] = [0.08, 0.7];
 
@@ -189,27 +202,50 @@ impl Default for PanelTheme {
 }
 
 impl PanelTheme {
-    /// The `light` or dark theme for the cover's current, already cross-faded `scheme`, or the
-    /// neutral one without a cover, in a window of size `window`. Called every frame, so panels
-    /// follow the song-change cross-fade and the window.
-    pub fn new(scheme: Option<&Scheme>, light: bool, window: Vec2) -> Self {
+    /// The `light` or dark theme for a `cover` with this scheme and this leading colour, or the
+    /// neutral one without a cover, in a window of size `window`. The hue is that of the leading
+    /// colour, as the average of a cover of several colours is a colour it does not have; the
+    /// levels are as saturated as the average.
+    pub fn new(cover: Option<(&Scheme, Color32)>, light: bool, window: Vec2) -> Self {
         let (mode, mode_light) = if light { (&LIGHT, 1.0) } else { (&DARK, 0.0) };
-        let [h, s, _] = scheme.map_or([0.0; 3], |s| to_hsl(s.primary));
+        let [average_hue, s, _] = cover.map_or([0.0; 3], |(scheme, _)| to_hsl(scheme.primary));
+        let lead = cover.and_then(|(_, lead)| lead_hue(lead));
+        let (h, accent_s) = lead.map_or((average_hue, s), |[hue, saturation]| {
+            (hue, s.max(LEAD_SHARE * saturation))
+        });
         let vivid = vividness(s);
         let level = |lightness, saturation: f32| from_hsl([h, vivid * saturation, lightness]);
         let base = level(mode.base, mode.base_saturation);
         let foot = level(mode.foot, mode.foot_saturation);
-        let [recess, card, control] =
-            [mode.recess, mode.card, mode.control].map(|l| level(l, mode.saturation));
+        let recess = level(mode.recess, mode.saturation);
+        // No accent takes a control under the pointer further than this.
+        let lit = |control| mix(glare(mode_light), control, LIT_WEIGHT[usize::from(light)]);
+        // Yellows and greens are so bright for their lightness that headings, which can be no more
+        // than white, read only on slightly darker controls. The cards keep their distance.
+        let raised = |step: u8| {
+            let darker = LEVEL_STEP * f32::from(step);
+            [mode.card, mode.control].map(|l| level(l - darker, mode.saturation))
+        };
+        let [mut card, mut control] = raised(0);
+        for step in 1..=LEVEL_STEPS {
+            if light || contrast(Color32::WHITE, lit(control)) >= HEADING_CONTRAST {
+                break;
+            }
+            [card, control] = raised(step);
+        }
 
-        let on_dark = scheme.map_or(Color32::WHITE, |s| s.text);
+        let on_dark = cover.map_or(Color32::WHITE, |(scheme, _)| match lead {
+            Some([hue, _]) => {
+                let [_, saturation, lightness] = to_hsl(scheme.text);
+                from_hsl([hue, saturation, lightness])
+            }
+            None => scheme.text,
+        });
         let heading = if light { level(0.13, 0.5) } else { on_dark };
         // Text is lighter than every surface of dark panels and darker than every one of light
         // ones, so what reads on the nearest surface reads on all.
-        // No accent takes a control under the pointer further than this.
-        let lit = mix(glare(mode_light), control, LIT_WEIGHT[usize::from(light)]);
         let mut surfaces = base_range(base, foot, mode).to_vec();
-        surfaces.extend([recess, card, control, lit]);
+        surfaces.extend([recess, card, control, lit(control)]);
         let by_luminance = |a: &Color32, b: &Color32| luminance(*a).total_cmp(&luminance(*b));
         let nearest = if light {
             surfaces.into_iter().min_by(by_luminance)
@@ -221,12 +257,13 @@ impl PanelTheme {
         let role = |weight, min| ensure_contrast(mix(heading, card, weight), nearest, min);
 
         // The accent and selections keep more colour than the levels for a muted cover.
-        let rich = vivid.powf(0.7);
+        let accent_vivid = vividness(accent_s);
+        let rich = accent_vivid.powf(0.7);
         let [grey, colourful] = mode.accent;
         let accent = [
             h,
             rich * mode.accent_saturation,
-            lerp(grey, colourful, vivid),
+            lerp(grey, colourful, accent_vivid),
         ];
         let accent = from_hsl(accent);
         let accent = ensure_contrast(accent, nearest, mode.accent_contrast);
@@ -236,8 +273,13 @@ impl PanelTheme {
             mix(accent, control, SELECTED_WEIGHT)
         };
         let [ah, asat, al] = to_hsl(accent);
-        let turn = ACCENT_TURN * mode.accent_step.signum();
+        let turn = if !light && WARM_HUES.contains(&ah) {
+            WARM_TURN
+        } else {
+            ACCENT_TURN * mode.accent_step.signum()
+        };
         let step = from_hsl([ah + turn, asat, (al + mode.accent_step).clamp(0.0, 1.0)]);
+        let step = ensure_contrast(step, nearest, mode.accent_contrast);
         // The lighter tone is at the top.
         let accent_tones = if light {
             [accent, step]
@@ -273,7 +315,7 @@ impl PanelTheme {
     }
 
     /// Blend from `self` to `other` by `t`, at the scale of `other`.
-    fn lerp(&self, other: &Self, t: f32) -> Self {
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
         let f = |a: Color32, b: Color32| mix(b, a, t.clamp(0.0, 1.0));
         let [top, bottom] = self.accent_tones;
         let [other_top, other_bottom] = other.accent_tones;
@@ -469,6 +511,16 @@ fn glare(light: f32) -> Color32 {
     Color32::WHITE.lerp_to_gamma(Color32::BLACK, light)
 }
 
+/// Hue and saturation of `lead`, a cover's leading colour, unless it is a grey.
+fn lead_hue(lead: Color32) -> Option<[f32; 2]> {
+    let [hue, saturation, _] = to_hsl(lead);
+    // The saturation of HSL is high for the faintest tinge of white, this one is not.
+    let [r, g, b, _] = lead.to_array().map(f32::from);
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    let tinged = most - least >= LEAD_SATURATION * most;
+    (tinged && saturation >= LEAD_SATURATION).then_some([hue, saturation])
+}
+
 /// How saturated the panels are for a cover whose primary colour has the saturation `s`: from 0
 /// for a grey one to 1 for one full of colour, rising steeply around [`VIVID_KNEE`].
 fn vividness(s: f32) -> f32 {
@@ -559,7 +611,6 @@ fn scale_for(window: Vec2) -> f32 {
 mod tests {
     use std::time::Duration;
 
-    use super::super::scheme::contrast;
     use super::*;
     use crate::art::ArtTextures;
 
@@ -574,23 +625,37 @@ mod tests {
         Color32::from_rgb(40, 200, 120),
     ];
 
-    /// The dark and the light theme for every cover, for covers of every hue, and the neutral ones.
+    /// The theme for a cover of this average and this leading colour.
+    fn of(average: Color32, lead: Color32, light: bool) -> PanelTheme {
+        PanelTheme::new(Some((&Scheme::from_art(average), lead)), light, REFERENCE)
+    }
+
+    /// The dark and the light theme for every cover, for covers of every hue, also with a leading
+    /// colour of another hue than their average, and the neutral ones.
     fn themes() -> Vec<(String, PanelTheme)> {
         let hues = (0..24).flat_map(|h| {
             let hue = 15.0 * h as f32;
             [(0.25, 0.3), (0.6, 0.5), (1.0, 0.5), (1.0, 0.8)].map(|(s, l)| from_hsl([hue, s, l]))
         });
-        let schemes = COVERS.into_iter().chain(hues);
-        let schemes = schemes.map(|c| Some(Scheme::from_art(c)));
-        schemes
-            .chain([None])
-            .flat_map(|scheme| {
-                [false, true].map(|light| {
-                    let name = format!("light {light} {:?}", scheme.map(|s| s.primary));
-                    (name, PanelTheme::new(scheme.as_ref(), light, REFERENCE))
-                })
+        let turned = |c: Color32| {
+            [0.0, 90.0, 180.0].map(|turn| {
+                let [h, s, l] = to_hsl(c);
+                (c, from_hsl([h + turn, s, l]))
             })
-            .collect()
+        };
+        let grey = Color32::from_gray(120);
+        let marks = (0..24).map(|h| (grey, from_hsl([15.0 * h as f32, 0.9, 0.5])));
+        let covers = COVERS.into_iter().chain(hues).flat_map(turned).chain(marks);
+        let mut themes = vec![];
+        for light in [false, true] {
+            for (average, lead) in covers.clone() {
+                let name = format!("light {light} {average:?} {lead:?}");
+                themes.push((name, of(average, lead, light)));
+            }
+            let neutral = PanelTheme::new(None, light, REFERENCE);
+            themes.push((format!("light {light} neutral"), neutral));
+        }
+        themes
     }
 
     /// Every surface that text can be on, the base with the lightest and the darkest texel that
@@ -630,6 +695,10 @@ mod tests {
             }
             assert!(t.accent_tones.contains(&t.accent), "{name}");
             for tone in t.accent_tones {
+                for surface in surfaces(&t) {
+                    let ratio = contrast(tone, surface);
+                    assert!(ratio >= accent, "{name}: {tone:?} on {surface:?} {ratio}");
+                }
                 for lit in [0.0, 1.0] {
                     let ratio = contrast(t.on_accent, t.lit_accent(tone, lit));
                     assert!(ratio >= 4.5, "{name}: {tone:?} {ratio}");
@@ -754,8 +823,8 @@ mod tests {
             ([3840.0, 1080.0], 1.0),
             ([1920.0, 2160.0], 1.0),
         ] {
-            for scheme in [Some(&Scheme::default()), None] {
-                let t = PanelTheme::new(scheme, false, window.into());
+            for cover in [Some((&Scheme::default(), Color32::RED)), None] {
+                let t = PanelTheme::new(cover, false, window.into());
                 assert!((t.scale - scale).abs() < 1e-4, "{window:?} {}", t.scale);
                 assert!((t.px(30.0) - 30.0 * scale).abs() < 1e-3, "{window:?}");
             }
@@ -771,7 +840,7 @@ mod tests {
             (body.size, style.spacing.tooltip_width)
         };
         let before = size();
-        let theme = PanelTheme::new(Some(&Scheme::default()), false, 2.0 * REFERENCE);
+        let theme = PanelTheme::new(None, false, 2.0 * REFERENCE);
         let twice = (2.0 * before.0, 2.0 * before.1);
         assert_eq!(theme.scope(&ctx, size), twice);
         assert_eq!(theme.scope(&ctx, size), twice);
@@ -781,10 +850,11 @@ mod tests {
 
     #[test]
     fn surfaces_and_accent_take_the_cover_hue() {
-        let of = |cover, light| PanelTheme::new(Some(&Scheme::from_art(cover)), light, REFERENCE);
         for light in [false, true] {
-            let red = of(Color32::from_rgb(220, 40, 60), light);
-            let blue = of(Color32::from_rgb(30, 60, 200), light);
+            let [red, blue] = [[220, 40, 60], [30, 60, 200]].map(|[r, g, b]| {
+                let color = Color32::from_rgb(r, g, b);
+                of(color, color, light)
+            });
             for (a, b) in [
                 (red.base, blue.base),
                 (red.foot, blue.foot),
@@ -798,13 +868,21 @@ mod tests {
         }
     }
 
+    /// Sand and gold get no lemon yellow at their lighter end.
+    #[test]
+    fn the_lighter_tone_of_a_warm_accent_turns_towards_red() {
+        for (hue, warm) in [(30.0, true), (50.0, true), (120.0, false), (210.0, false)] {
+            let color = from_hsl([hue, 0.8, 0.5]);
+            let [top, bottom] = of(color, color, false).accent_tones.map(|c| to_hsl(c)[0]);
+            assert_eq!(top < bottom, warm, "{hue}: {top} {bottom}");
+        }
+    }
+
     #[test]
     fn follows_the_cross_fade() {
-        let a = Scheme::from_art(Color32::RED);
-        let b = Scheme::from_art(Color32::BLUE);
-        let of = |scheme: &Scheme| PanelTheme::new(Some(scheme), false, REFERENCE);
-        assert_eq!(of(&a.lerp(&b, 0.0)), of(&a));
-        assert_eq!(of(&a.lerp(&b, 1.0)), of(&b));
+        let [a, b] = [Color32::RED, Color32::BLUE].map(|c| of(c, c, false));
+        assert_eq!(a.lerp(&b, 0.0), a);
+        assert_eq!(a.lerp(&b, 1.0), b);
     }
 
     #[test]
@@ -887,8 +965,7 @@ mod tests {
     fn scope_restores_the_global_style() {
         let ctx = Context::default();
         let before = ctx.global_style();
-        let scheme = Scheme::from_art(Color32::RED);
-        let theme = PanelTheme::new(Some(&scheme), false, REFERENCE);
+        let theme = of(Color32::RED, Color32::RED, false);
         let inside = theme.scope(&ctx, || ctx.global_style().visuals.hyperlink_color);
         assert_eq!(inside, theme.accent);
         assert_eq!(*ctx.global_style(), *before);

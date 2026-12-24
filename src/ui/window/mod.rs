@@ -606,7 +606,7 @@ mod snapshot {
         settings.window_theme = theme_named("ENCORE_WINDOW_SNAPSHOT_THEME");
         let light = is_light(settings.window_theme, &art);
         let size = Vec2::new(w as f32, h as f32);
-        let theme = PanelTheme::new(material.scheme().as_ref(), light, size);
+        let theme = material.theme(light, size);
         let shown = Env {
             config: &config,
             settings: &settings,

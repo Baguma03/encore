@@ -591,11 +591,11 @@ impl App {
     /// theme setting and the size of the window.
     fn panel_theme(&mut self, ctx: &egui::Context) -> PanelTheme {
         let window = ctx.content_rect().size();
-        let scheme = self.material().scheme();
-        let light = is_light(self.settings.window_theme, &self.art_view());
-        self.theme_switch.theme(light, Instant::now(), |light| {
-            PanelTheme::new(scheme.as_ref(), light, window)
-        })
+        let art = art_view(&self.art, &self.colour_source);
+        let light = is_light(self.settings.window_theme, &art);
+        let material = Material::new(art, self.settings.tint);
+        self.theme_switch
+            .theme(light, Instant::now(), |light| material.theme(light, window))
     }
 
     /// Everything the layout draws but the notes, which depend on the rest.

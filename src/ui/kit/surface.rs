@@ -10,7 +10,6 @@ use egui::{
 
 use super::super::backdrop;
 use super::super::panel_theme::{PanelTheme, FOOT};
-use super::super::scheme::Scheme;
 use super::super::widgets::lerp;
 use super::super::{cover_rect, with_alpha, ArtView, FULL_UV};
 use super::WINDOW_RADIUS;
@@ -54,9 +53,22 @@ impl<'a> Material<'a> {
         }
     }
 
-    /// The cover's colours, following the cross-fade between two songs.
-    pub fn scheme(&self) -> Option<Scheme> {
-        self.art.map(|art| art.scheme())
+    /// The `light` or dark theme in the cover's colours, for a window of size `window`. Between two
+    /// songs it blends from the theme of one cover to that of the other, so every colour goes
+    /// straight from the one to the other, whatever their hues are. Called every frame, so panels
+    /// follow the cross-fade and the window.
+    pub fn theme(&self, light: bool, window: Vec2) -> PanelTheme {
+        let of = |art: &ArtTextures| {
+            let scheme = art.colours(false);
+            PanelTheme::new(Some((&scheme, art.palette[0])), light, window)
+        };
+        let Some((art, current)) = self.art.and_then(|art| Some((art, art.current?))) else {
+            return PanelTheme::new(None, light, window);
+        };
+        match art.previous.filter(|_| art.fade < 1.0) {
+            Some(previous) => of(previous).lerp(&of(current), art.fade),
+            None => of(current),
+        }
     }
 
     /// The base of a window over `rect`, with its shadow: the covers, strongly tinted, with more
@@ -93,7 +105,7 @@ pub fn side(t: &PanelTheme, rect: Rect) -> Shape {
         sw: radius,
         ..CornerRadius::ZERO
     };
-    RectShape::filled(rect, radius, with_alpha(t.recess, SIDE)).into()
+    RectShape::filled(rect, radius, with_alpha(t.card, SIDE)).into()
 }
 
 /// The strip across the bottom of a window over `rect`, right of its [`side`] and level with it.
@@ -102,7 +114,7 @@ pub fn strip(t: &PanelTheme, rect: Rect) -> Shape {
         se: t.px(WINDOW_RADIUS).round() as u8,
         ..CornerRadius::ZERO
     };
-    RectShape::filled(rect, radius, with_alpha(t.recess, SIDE)).into()
+    RectShape::filled(rect, radius, with_alpha(t.card, SIDE)).into()
 }
 
 /// The cover `art` in the base over `rect`, below its tint, with `opacity` over what is there: its
@@ -209,7 +221,7 @@ mod tests {
     use image::{Rgb, RgbImage};
 
     use super::super::super::panel_theme::BRIGHTEST_TEXEL;
-    use super::super::super::scheme::{contrast, luminance, mix};
+    use super::super::super::scheme::{contrast, luminance, mix, to_hsl, Scheme};
     use super::*;
     use crate::art::{cover_images, upload, ArtImages};
 
@@ -237,7 +249,7 @@ mod tests {
 
     /// The textures that `material` has in the base of a window, from the lowest up.
     fn textures(ctx: &Context, material: &Material, light: bool) -> Vec<TextureId> {
-        let t = PanelTheme::new(material.scheme().as_ref(), light, WINDOW);
+        let t = material.theme(light, WINDOW);
         let rect = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(1184.0, 614.0));
         let Shape::Vec(shapes) = material.base(ctx, &t, rect) else {
             panic!("the base is several shapes");
@@ -263,7 +275,8 @@ mod tests {
                 (Material::new(ArtView::default(), true), "no cover"),
                 (Material::default(), "neutral"),
             ] {
-                assert!(without.scheme().is_none(), "{name}");
+                let neutral = PanelTheme::new(None, light, WINDOW);
+                assert_eq!(without.theme(light, WINDOW), neutral, "{name}");
                 let own = [ramp(&ctx), textures(&ctx, &without, light)[1]];
                 assert_eq!(textures(&ctx, &without, light), own, "{name}");
                 assert!(!own.contains(&red.field.id()), "{name}");
@@ -303,8 +316,9 @@ mod tests {
             shown.scheme().primary,
             artist.primary.lerp_to_gamma(artist.primary, 0.5)
         );
-        let scheme = Material::new(shown, true).scheme();
-        assert_eq!(scheme.map(|s| s.primary), Some(red.scheme.primary));
+        let plain = view(&red, &red, 1.0);
+        let [shown, cover] = [shown, plain].map(|art| Material::new(art, true));
+        assert_eq!(shown.theme(false, WINDOW), cover.theme(false, WINDOW));
         assert_ne!(red.scheme.primary, artist.primary);
     }
 
@@ -341,9 +355,10 @@ mod tests {
     fn texts_are_readable_on_the_side_and_the_strip_of_a_window() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
         for color in [RED, BLUE, [0; 3], [255; 3], [250, 220, 40]] {
-            let scheme = Scheme::from_art(Color32::from_rgb(color[0], color[1], color[2]));
+            let cover = Color32::from_rgb(color[0], color[1], color[2]);
+            let scheme = Scheme::from_art(cover);
             for (light, texels) in [(false, [0, BRIGHTEST_TEXEL]), (true, [0, 255])] {
-                let t = PanelTheme::new(Some(&scheme), light, WINDOW);
+                let t = PanelTheme::new(Some((&scheme, cover)), light, WINDOW);
                 let Shape::Rect(side) = side(&t, rect) else {
                     panic!("the side is one shape");
                 };
@@ -370,6 +385,254 @@ mod tests {
                 }
             }
         }
+    }
+
+    const SKY: [u8; 3] = [90, 150, 200];
+    const SAND: [u8; 3] = [240, 215, 160];
+    const CORAL: [u8; 3] = [235, 120, 100];
+
+    /// A cover of vertical stripes, each as wide as its share.
+    fn striped(ctx: &Context, stripes: &[(u32, [u8; 3])]) -> ArtTextures {
+        let colors = stripes.iter().flat_map(|&(n, c)| vec![c; n as usize]);
+        let colors: Vec<_> = colors.collect();
+        let width = colors.len() as u32;
+        upload(ctx, "song", images(width, width, |x, _| colors[x as usize]))
+    }
+
+    fn theme(art: &ArtTextures, light: bool) -> PanelTheme {
+        Material::new(view(art, art, 1.0), true).theme(light, WINDOW)
+    }
+
+    /// Every colour role of `t`.
+    fn roles(t: &PanelTheme) -> Vec<(&'static str, Color32)> {
+        vec![
+            ("scrim", t.scrim),
+            ("base", t.base),
+            ("foot", t.foot),
+            ("recess", t.recess),
+            ("card", t.card),
+            ("control", t.control),
+            ("selected", t.selected),
+            ("heading", t.heading),
+            ("text", t.text),
+            ("body", t.body),
+            ("muted", t.muted),
+            ("outline", t.outline),
+            ("accent", t.accent),
+            ("top tone", t.accent_tones[0]),
+            ("bottom tone", t.accent_tones[1]),
+            ("on accent", t.on_accent),
+            ("warning", t.warning),
+        ]
+    }
+
+    /// Difference between the largest and the smallest channel.
+    fn chroma(c: Color32) -> u8 {
+        let [r, g, b, _] = c.to_array();
+        r.max(g).max(b) - r.min(g).min(b)
+    }
+
+    fn turn(a: f32, b: f32) -> f32 {
+        let turn = (a - b).abs();
+        turn.min(360.0 - turn)
+    }
+
+    /// Mostly teal with a good deal of orange, whose average is neither.
+    fn two_hues(ctx: &Context) -> ArtTextures {
+        striped(ctx, &[(18, [20, 130, 140]), (14, [230, 120, 40])])
+    }
+
+    #[test]
+    fn levels_and_accent_have_the_hue_of_the_leading_colour() {
+        let ctx = Context::default();
+        let covers = [
+            ("two hues", two_hues(&ctx)),
+            (
+                "bright",
+                striped(&ctx, &[(14, SAND), (12, SKY), (6, CORAL)]),
+            ),
+            (
+                "muted",
+                striped(&ctx, &[(20, [130, 95, 70]), (12, [70, 80, 95])]),
+            ),
+            ("one hue", striped(&ctx, &[(32, [140, 40, 170])])),
+        ];
+        let average = to_hsl(covers[0].1.scheme.primary)[0];
+        let lead = to_hsl(covers[0].1.palette[0])[0];
+        assert!(turn(average, lead) > 30.0, "{average} {lead}");
+        for (name, art) in &covers {
+            let lead = to_hsl(art.palette[0])[0];
+            for light in [false, true] {
+                let t = theme(art, light);
+                assert!(chroma(t.accent) > 40, "{name} {light} {:?}", t.accent);
+                for (role, color) in [
+                    ("base", t.base),
+                    ("foot", t.foot),
+                    ("recess", t.recess),
+                    ("card", t.card),
+                    ("control", t.control),
+                    ("selected", t.selected),
+                    ("accent", t.accent),
+                ] {
+                    // Rounding to 8 bits moves the hue of what is nearly grey.
+                    let near = 1.0 + 60.0 / f32::from(chroma(color).max(1));
+                    let hue = to_hsl(color)[0];
+                    assert!(
+                        turn(hue, lead) <= near,
+                        "{name} {light} {role} {hue} {lead}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grey_covers_stay_grey() {
+        let ctx = Context::default();
+        let grey = striped(&ctx, &[(16, [120; 3]), (16, [60; 3])]);
+        let square = art(&ctx, [80; 3]);
+        let colourful = two_hues(&ctx);
+        for light in [false, true] {
+            for (name, material) in [
+                ("grey", Material::new(view(&grey, &grey, 1.0), true)),
+                ("no art", Material::new(view(&square, &square, 1.0), true)),
+                ("no cover", Material::new(ArtView::default(), true)),
+                (
+                    "colours off",
+                    Material::new(view(&colourful, &colourful, 1.0), false),
+                ),
+            ] {
+                let t = material.theme(light, WINDOW);
+                for (role, color) in roles(&t) {
+                    let grey = role == "warning" || chroma(color) <= 2;
+                    assert!(grey, "{name} {light} {role} {color:?}");
+                }
+            }
+            // A tinge of white is no colour to take the hue from, though its saturation is high.
+            let cream = striped(&ctx, &[(30, [250, 245, 240]), (2, [30; 3])]);
+            assert!(to_hsl(cream.palette[0])[1] > 0.3);
+            let average = (&cream.scheme, Color32::GRAY);
+            let average = PanelTheme::new(Some(average), light, WINDOW);
+            assert_eq!(theme(&cream, light), average);
+        }
+    }
+
+    #[test]
+    fn colours_go_from_one_cover_to_the_next_without_a_jump() {
+        let ctx = Context::default();
+        let [red, cyan, grey, violet, yellow] = [
+            RED,
+            [30, 200, 190],
+            [120; 3],
+            [140, 40, 170],
+            [250, 220, 40],
+        ]
+        .map(|color| art(&ctx, color));
+        let two = two_hues(&ctx);
+        for (i, (from, to)) in [
+            (&red, &cyan),
+            (&violet, &yellow),
+            (&grey, &red),
+            (&yellow, &grey),
+            (&two, &red),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for light in [false, true] {
+                let at = |step: u8| {
+                    let fade = f32::from(step) / 50.0;
+                    Material::new(view(to, from, fade), true).theme(light, WINDOW)
+                };
+                assert_eq!(at(0), theme(from, light));
+                assert_eq!(at(50), theme(to, light));
+                for step in 0..50 {
+                    let (before, after) = (at(step), at(step + 1));
+                    for ((role, a), (_, b)) in roles(&before).into_iter().zip(roles(&after)) {
+                        let far = (0..3).map(|c| a[c].abs_diff(b[c])).max();
+                        assert!(far <= Some(6), "{i} {light} {role} {step} {a:?} {b:?}");
+                    }
+                    // The texts stay readable on the way.
+                    let t = after;
+                    let texel = Color32::from_gray(if light { 0 } else { BRIGHTEST_TEXEL });
+                    let base = mix(t.base, texel, t.tint());
+                    let accent = if light { 4.5 } else { 6.0 };
+                    for surface in [base, t.recess, t.card, t.control, t.lit(t.control, 1.0)] {
+                        for (role, min) in [
+                            (t.heading, 9.0),
+                            (t.text, 7.0),
+                            (t.body, 4.5),
+                            (t.accent, accent),
+                            (t.muted, 3.5),
+                            (t.outline, 3.0),
+                        ] {
+                            // Rounding both colours may cost a little.
+                            let ratio = contrast(role, surface);
+                            assert!(ratio >= 0.99 * min, "{i} {light} {step} {ratio} {min}");
+                        }
+                    }
+                    for tone in t.accent_tones {
+                        assert!(contrast(t.on_accent, tone) >= 4.5, "{i} {light} {step}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Measured with the cover in the base, which makes it lighter than its own level.
+    #[test]
+    fn the_side_the_strip_and_the_cards_stand_out_from_the_page() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        for (name, stripes) in [
+            ("bright", &[(14, SKY), (12, SAND), (6, CORAL)][..]),
+            ("violet", &[(20, [140, 40, 170]), (12, [60, 30, 110])]),
+            ("grey", &[(16, [150; 3]), (16, [60; 3])]),
+        ] {
+            let art = striped(&ctx, stripes);
+            let colors = stripes.iter().flat_map(|&(n, c)| vec![c; n as usize]);
+            let colors: Vec<_> = colors.collect();
+            let field = images(32, 32, |x, _| colors[x as usize]).field.pixels;
+            for light in [false, true] {
+                let t = theme(&art, light);
+                let [side, strip] = [side(&t, rect), strip(&t, rect)].map(|shape| match shape {
+                    Shape::Rect(shape) => shape.fill,
+                    _ => panic!("one shape"),
+                });
+                let brightness = if light { 1.0 } else { dimming(&art) };
+                let strength = if light { strength(&art) } else { 1.0 };
+                // At the top of the page and, for the strip too, at its foot. A card is a step
+                // above both.
+                for (over, foot, min) in [
+                    (side, 0.0, 1.05),
+                    (side, FOOT, 1.05),
+                    (strip, FOOT, 1.05),
+                    (t.card, 0.0, 1.11),
+                    (t.card, FOOT, 1.11),
+                ] {
+                    let ratios = field.iter().map(|&texel| {
+                        let cover = Color32::BLACK.lerp_to_gamma(texel, brightness);
+                        let under = mix(cover, t.base, strength);
+                        let page = mix(t.foot, mix(t.base, under, t.tint()), foot);
+                        contrast(page.blend(over), page)
+                    });
+                    let mean = ratios.sum::<f32>() / field.len() as f32;
+                    assert!(mean >= min, "{name} {light} {over:?} {foot} {mean}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_display_keeps_its_colours_whatever_leads_the_cover() {
+        let ctx = Context::default();
+        let teal = two_hues(&ctx);
+        let mut orange = teal.clone();
+        orange.palette.reverse();
+        let [a, b] = [&teal, &orange].map(|art| view(art, art, 1.0));
+        assert_eq!(a.scheme(), b.scheme());
+        let [a, b] = [a, b].map(|art| Material::new(art, true).theme(false, WINDOW));
+        assert_ne!(a.accent, b.accent);
     }
 
     #[test]

@@ -537,9 +537,10 @@ mod tests {
             Color32::from_rgb(250, 220, 40),
             Color32::from_rgb(120, 110, 100),
         ];
-        let schemes = covers.map(|c| Some(Scheme::from_art(c)));
-        let looks = schemes.into_iter().chain([None]).flat_map(|scheme| {
-            [false, true].map(|light| PanelTheme::new(scheme.as_ref(), light, window))
+        let covers = covers.into_iter().map(|c| Some((Scheme::from_art(c), c)));
+        let looks = covers.chain([None]).flat_map(|cover| {
+            let cover = cover.as_ref().map(|(scheme, lead)| (scheme, *lead));
+            [false, true].map(|light| PanelTheme::new(cover, light, window))
         });
         looks.collect()
     }
