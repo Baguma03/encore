@@ -1,5 +1,6 @@
 mod app;
 mod art;
+mod atlas;
 mod config;
 mod export;
 mod gpu;

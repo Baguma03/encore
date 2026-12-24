@@ -15,6 +15,7 @@ use encore::genius::Page;
 use encore::lyrics::{LyricsState, Singers};
 use log::{info, warn};
 
+use crate::atlas;
 use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting};
 use crate::layout::Layout;
 use crate::player::{Origin, SongInfo};
@@ -423,6 +424,7 @@ impl Worker {
         let (audio, warning) = self.audio_source(req);
         let (w, h) = req.formats[0].size();
         let mut renderer = Renderer::new([w, h])?;
+        renderer.text = atlas::largest_text(&req.text.sizes, req.text.up_next_size);
         info!("export rendering on {}", renderer.adapter_name());
         for (index, &aspect) in req.formats.iter().enumerate() {
             if self.cancelled() {

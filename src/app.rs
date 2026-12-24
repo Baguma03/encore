@@ -7,6 +7,7 @@ use encore::genius::Genius;
 use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState, SongKey};
 
 use crate::art::ArtLoader;
+use crate::atlas::{self, Atlas};
 use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting, Source};
 use crate::export::{self, Aspect, ExportJob, ExportRequest, ExportStatus, Quality};
 use crate::layout::Layout;
@@ -336,6 +337,7 @@ pub struct App {
     display_fonts: DisplayFonts,
     /// The installed fonts with their text sizes, which exports also use.
     text: TextLook,
+    atlas: Atlas,
     export_panel: Option<ExportPanel>,
     /// Formats ticked in the export panel, kept for the session.
     export_formats: Vec<Aspect>,
@@ -411,6 +413,7 @@ impl App {
             lyrics_writing: config.lyrics_writing,
             display_fonts,
             text,
+            atlas: Atlas::default(),
             show_clock: config.clock,
             config,
             player,
@@ -956,6 +959,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let text = atlas::largest_text(&self.text.sizes, self.text.up_next_size);
+        let state = self.player.state();
+        let song = state.current.as_ref().map(|song| song.file.as_str());
+        self.atlas.apply(raw_input, ctx.zoom_factor(), text, song);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 

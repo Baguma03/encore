@@ -17,14 +17,15 @@ use image::{DynamicImage, Rgb, RgbImage};
 use super::scheme::Scheme;
 use super::{install_fonts, ArtView, View};
 use crate::art::{self, ArtTextures, Thumb, ART_FADE};
+use crate::atlas::{self, Atlas};
 use crate::config::{LyricsFlow, LyricsWriting};
 use crate::export::render::Renderer;
 use crate::layout::Layout;
 use crate::player::{Origin, PlayState, PlayerState, SongInfo};
 
 const SIZE: [u32; 2] = [1920, 1080];
-/// Width of the font atlas in [`costs`], what the window asks for.
-const ATLAS_WIDTH: usize = 8192;
+/// Side of the largest texture in [`costs`], which has no graphics device to ask.
+const DEVICE_LIMIT: usize = 8192;
 /// Seconds from one frame to the next after one that asked for the next at once, and after any
 /// other while a song plays.
 const IMMEDIATE_FRAME: f64 = 1.0 / 60.0;
@@ -468,6 +469,12 @@ fn spread(mut times: Vec<f64>) -> String {
     format!("{median:5.0} median {mean:5.0} mean {high:6.0} p99")
 }
 
+/// Median of times in milliseconds.
+fn middle(mut times: Vec<f64>) -> f64 {
+    times.sort_by(f64::total_cmp);
+    times.get(times.len() / 2).copied().unwrap_or(0.0)
+}
+
 fn mib(bytes: usize) -> f64 {
     bytes as f64 / f64::from(1 << 20)
 }
@@ -478,10 +485,16 @@ fn mib(bytes: usize) -> f64 {
 /// the largest font atlas and how often it was cleared. The times leave out the first frames,
 /// which load the fonts. Needs no GPU.
 ///
+/// A second line tells what a song change and a full font atlas cost, in milliseconds of layout
+/// and tessellation: the medians, over the new songs, of their first frame, of their second and
+/// of the slower of the two, with the slowest of all, and how many of the other frames cleared
+/// the atlas and the longest of those.
+///
 /// `ENCORE_BENCH_CASES` names the cases to draw, separated by commas (names in [`CASES`], all by
 /// default), `ENCORE_BENCH_SECONDS` sets how long each plays (60 by default) and
 /// `ENCORE_BENCH_SONGS` how many songs share that time (1 by default), each with a file, a title
-/// and lyrics of its own.
+/// and lyrics of its own. The font atlas has the size it has in the app, which also empties it for
+/// each new song; `ENCORE_BENCH_RESET=off` leaves it as it is then.
 ///
 /// The allocator has the settings of the app, here and in [`memory`].
 #[test]
@@ -489,13 +502,21 @@ fn mib(bytes: usize) -> f64 {
 fn costs() {
     assert!(crate::give_back_large_blocks());
     let playback = Playback::from_env();
+    let reset = std::env::var("ENCORE_BENCH_RESET").map_or(true, |v| v != "off");
     for case in chosen_cases() {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         let mut stage = Stage::new(&ctx, case, playback.length(), false);
         let mut clock = Clock::default();
         let (mut layout, mut tessellation, mut worst) = (Vec::new(), Vec::new(), 0.0f64);
-        let (mut vertices, mut atlas, mut fill, mut clears) = (0, 0, 0.0, 0);
+        let (mut vertices, mut largest, mut clears) = (0, 0, 0);
+        let mut atlas = Atlas::default();
+        // Width and share in use of the font atlas after the last frame.
+        let mut before = (0, 0.0);
+        // Milliseconds of the first and the second frame of each song, and of the others that
+        // cleared the atlas.
+        let (mut starts, mut within) = (Vec::<Vec<f64>>::new(), Vec::new());
+        let mut playing = None;
         while clock.time < playback.seconds {
             let moment = playback.at(clock.time);
             stage.set(moment);
@@ -504,14 +525,18 @@ fn costs() {
                 native_pixels_per_point: Some(1.0),
                 ..Default::default()
             };
-            let input = RawInput {
+            let mut input = RawInput {
                 viewports: std::iter::once((ViewportId::ROOT, viewport)).collect(),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
-                max_texture_side: Some(ATLAS_WIDTH),
+                max_texture_side: Some(DEVICE_LIMIT),
                 time: Some(clock.time),
                 predicted_dt: IMMEDIATE_FRAME as f32,
                 ..Default::default()
             };
+            let text = atlas::largest_text(&Default::default(), 1.0);
+            let song = stage.player.current.as_ref().filter(|_| reset);
+            let song = song.map(|song| song.file.as_str());
+            atlas.apply(&mut input, ctx.zoom_factor(), text, song);
             let started = Instant::now();
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::no_frame().show(ui, |ui| stage.draw(ui, moment.artist));
@@ -533,10 +558,22 @@ fn costs() {
                 }
             }
             let ([w, h], filled) = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio()));
-            atlas = atlas.max(w * h * 4);
-            // Only clearing the atlas makes it emptier.
-            clears += u32::from(filled < fill);
-            fill = filled;
+            largest = largest.max(w * h * 4);
+            // Only clearing the atlas makes it emptier, and one of another width is a new one.
+            let cleared = clock.frames > 0 && (w != before.0 || filled < before.1);
+            clears += u32::from(cleared);
+            before = (w, filled);
+
+            let took = (laid_out + tessellated) / 1e3;
+            if playing.replace(moment.song) != Some(moment.song) {
+                starts.push(Vec::new());
+            }
+            let start = starts.last_mut().expect("a song");
+            if start.len() < 2 {
+                start.push(took);
+            } else if cleared {
+                within.push(took);
+            }
             clock.advance(
                 output.viewport_output[&ViewportId::ROOT]
                     .repaint_delay
@@ -552,7 +589,26 @@ fn costs() {
             spread(tessellation),
             worst / 1e3,
             vertices as u64 / clock.frames,
-            mib(atlas),
+            mib(largest),
+        );
+        // The first song starts with the fonts still to be loaded.
+        let starts: Vec<_> = starts
+            .into_iter()
+            .skip(1)
+            .filter(|s| s.len() == 2)
+            .collect();
+        let slower: Vec<_> = starts.iter().map(|s| s[0].max(s[1])).collect();
+        println!(
+            "{:<24} {} song changes: first frame {:.1} ms, second {:.1} ms, slower of the two \
+             {:.1} ms, at most {:.1} ms | cleared within a song {} times, longest {:.1} ms",
+            "",
+            starts.len(),
+            middle(starts.iter().map(|s| s[0]).collect()),
+            middle(starts.iter().map(|s| s[1]).collect()),
+            middle(slower.clone()),
+            slower.into_iter().fold(0.0, f64::max),
+            within.len(),
+            within.iter().copied().fold(0.0, f64::max),
         );
     }
 }
@@ -662,8 +718,8 @@ fn save(path: &Path, pixels: &[u8]) {
 /// Prints the memory of the process after each case has been drawn off-screen: its proportional
 /// set size, swap and private memory, the largest total a GPU driver lists for it, its threads,
 /// and whether the Gallium driver is loaded. The figures include what earlier cases have left
-/// behind, so compare runs with the same cases. The font atlas is as wide as the GPU allows, as
-/// in an export, which can be wider than in the window.
+/// behind, so compare runs with the same cases. The font atlas has the size it has in an export,
+/// where a new song does not empty it.
 ///
 /// Takes `ENCORE_BENCH_CASES`, `ENCORE_BENCH_SECONDS` and `ENCORE_BENCH_SONGS`, as [`costs`]
 /// does.

@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use egui::{Pos2, RawInput, Rect, Vec2, ViewportId, ViewportIdMap, ViewportInfo};
 use log::info;
 
+use crate::atlas;
 use crate::gpu::{self, Attempt};
 
 /// Gamma-space target, the format egui-wgpu prefers; bytes come out as sRGB RGBA.
@@ -18,6 +19,9 @@ pub struct Renderer {
     ctx: egui::Context,
     egui: egui_wgpu::Renderer,
     size: [u32; 2],
+    /// The largest text size of the frames, which the size of the glyph atlas depends on. It
+    /// stays through [`Self::reset`].
+    pub text: f32,
     target: wgpu::Texture,
     view: wgpu::TextureView,
     readback: wgpu::Buffer,
@@ -38,6 +42,7 @@ impl Renderer {
             ctx: new_context(),
             egui,
             size,
+            text: 1.0,
             target,
             view,
             readback,
@@ -77,6 +82,7 @@ impl Renderer {
     ) -> Result<&[u8], String> {
         let [w, h] = self.size;
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
+        let device = self.device.limits().max_texture_dimension_2d as usize;
         let mut viewports = ViewportIdMap::default();
         viewports.insert(
             ViewportId::ROOT,
@@ -92,7 +98,7 @@ impl Renderer {
             viewport_id: ViewportId::ROOT,
             viewports,
             screen_rect: Some(rect),
-            max_texture_side: Some(self.device.limits().max_texture_dimension_2d as usize),
+            max_texture_side: Some(atlas::side(w.min(h) as f32, self.text, device)),
             time: Some(time),
             predicted_dt: dt,
             ..Default::default()
