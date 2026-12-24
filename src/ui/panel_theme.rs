@@ -1,9 +1,10 @@
-//! Colours of the panels drawn over the layouts (the shortcuts overlay, the clip export panel):
-//! a dark card subtly tinted towards the cover's hue, with the layout's pastel for headings and
-//! the scheme's primary colour as the accent. With album colours off it is the neutral grey
-//! look.
+//! Colours and scale of the panels drawn over the layouts (the shortcuts overlay, the clip export
+//! panel, the lyrics manager, the notifications): a dark card subtly tinted towards the cover's
+//! hue, with the layout's pastel for headings and the scheme's primary colour as the accent. With
+//! album colours off it is the neutral grey look.
 
-use egui::{Color32, Context, Stroke, Visuals};
+use egui::emath::GuiRounding;
+use egui::{Color32, Context, CornerRadius, Stroke, Style, Vec2, Visuals};
 
 use super::scheme::{ensure_contrast, from_hsl, mix, to_hsl, Scheme};
 use super::with_alpha;
@@ -33,6 +34,17 @@ const OUTLINE_CONTRAST: f32 = 3.0;
 /// The accent is a fill under text and a colour of its own, so it stays clearly visible.
 const ACCENT_CONTRAST: f32 = 6.0;
 const ON_ACCENT_CONTRAST: f32 = 4.5;
+/// Text of a control that cannot be used, against the control's fill.
+const DISABLED_CONTRAST: f32 = 3.0;
+
+/// Weight of the heading colour in the fill of a disabled control, the rest being the card: at
+/// rest, and when it is selected or a primary button.
+const DISABLED_WEIGHT: f32 = 0.08;
+const DISABLED_ON_WEIGHT: f32 = 0.18;
+
+/// The window size that the panels' sizes are given for, and the most they grow by.
+const REFERENCE: Vec2 = Vec2::new(1920.0, 1080.0);
+const MAX_SCALE: f32 = 2.0;
 
 const AMBER: Color32 = Color32::from_rgb(240, 190, 100);
 
@@ -64,6 +76,9 @@ pub struct PanelTheme {
     pub on_accent: Color32,
     /// Warnings, such as a range that cannot be exported.
     pub warning: Color32,
+    /// Factor from the sizes of a 1920×1080 window to those of the current one; applied by
+    /// [`PanelTheme::px`].
+    pub scale: f32,
 }
 
 impl PanelTheme {
@@ -81,20 +96,32 @@ impl PanelTheme {
         accent: Color32::WHITE,
         on_accent: Color32::from_rgb(20, 20, 24),
         warning: AMBER,
+        scale: 1.0,
     };
 
     /// The theme for the current, already cross-faded `scheme`, or the plain look when album
-    /// colours are off. Called every frame, so panels follow the song-change cross-fade.
-    pub fn new(scheme: &Scheme, tint: bool) -> Self {
-        if tint {
+    /// colours are off, in a window of size `window`. Called every frame, so panels follow the
+    /// song-change cross-fade and the window.
+    pub fn new(scheme: &Scheme, tint: bool, window: Vec2) -> Self {
+        let look = if tint {
             Self::from_scheme(scheme)
         } else {
             Self::PLAIN
+        };
+        Self {
+            scale: scale_for(window),
+            ..look
         }
     }
 
+    /// `v`, a size in a 1920×1080 window, in the current one, on the grid that egui lays out on:
+    /// controls that fill a line exactly stay on it.
+    pub fn px(&self, v: f32) -> f32 {
+        (v * self.scale).round_ui()
+    }
+
     /// The tinted theme for `scheme`.
-    pub fn from_scheme(scheme: &Scheme) -> Self {
+    fn from_scheme(scheme: &Scheme) -> Self {
         let [h, s, _] = to_hsl(scheme.primary);
         let card = from_hsl([
             h,
@@ -117,6 +144,7 @@ impl PanelTheme {
             accent,
             on_accent: ensure_contrast(scheme.on_primary, accent, ON_ACCENT_CONTRAST),
             warning: ensure_contrast(AMBER, card, BODY_CONTRAST),
+            scale: 1.0,
         }
     }
 
@@ -133,6 +161,22 @@ impl PanelTheme {
     /// A translucent layer of `accent` at `alpha` of 255, for secondary buttons and selections.
     pub fn wash(&self, alpha: u8) -> Color32 {
         with_alpha(self.accent, f32::from(alpha) / 255.0)
+    }
+
+    /// Opaque, neutral fill of a control that cannot be used; `on` when it is selected or a
+    /// primary button.
+    pub fn disabled_fill(&self, on: bool) -> Color32 {
+        let weight = if on {
+            DISABLED_ON_WEIGHT
+        } else {
+            DISABLED_WEIGHT
+        };
+        mix(self.heading, self.card(), weight)
+    }
+
+    /// Text and icons of a control that cannot be used, readable on both of its fills.
+    pub fn disabled_text(&self) -> Color32 {
+        ensure_contrast(self.muted, self.disabled_fill(true), DISABLED_CONTRAST)
     }
 
     /// Sets egui's widget colours, text selection and window colours from the theme, for
@@ -174,16 +218,53 @@ impl PanelTheme {
         w.open = w.hovered;
     }
 
-    /// Runs `add` with the global style themed, then restores it: popups and tooltips take the
-    /// global style, so this themes them along with everything `add` draws, while the rest of
-    /// the frame keeps its own look.
+    /// Scales the sizes that egui takes from its style: the text of tooltips, their frames, the
+    /// room between widgets and the scroll bars.
+    fn scale_style(&self, style: &mut Style) {
+        let px = |v: &mut f32| *v = self.px(*v);
+        for font in style.text_styles.values_mut() {
+            px(&mut font.size);
+        }
+        let spacing = &mut style.spacing;
+        spacing.item_spacing *= self.scale;
+        spacing.interact_size *= self.scale;
+        spacing.menu_margin *= self.scale;
+        px(&mut spacing.tooltip_width);
+        let scroll = &mut spacing.scroll;
+        for v in [
+            &mut scroll.bar_width,
+            &mut scroll.handle_min_length,
+            &mut scroll.bar_inner_margin,
+            &mut scroll.bar_outer_margin,
+            &mut scroll.floating_width,
+            &mut scroll.floating_allocated_width,
+        ] {
+            px(v);
+        }
+        let radius = f32::from(style.visuals.menu_corner_radius.nw);
+        style.visuals.menu_corner_radius = CornerRadius::from(self.px(radius));
+    }
+
+    /// Runs `add` with the global style themed and scaled, then restores it: popups and tooltips
+    /// take the global style, so this themes them along with everything `add` draws, while the
+    /// rest of the frame keeps its own look. `add` must not open another scope, which would
+    /// scale the style again.
     pub fn scope<R>(&self, ctx: &Context, add: impl FnOnce() -> R) -> R {
         let saved = ctx.global_style();
-        ctx.global_style_mut(|style| self.apply(&mut style.visuals));
+        ctx.global_style_mut(|style| {
+            self.apply(&mut style.visuals);
+            self.scale_style(style);
+        });
         let result = add();
         ctx.set_global_style(saved);
         result
     }
+}
+
+/// How much larger than in a 1920×1080 window the panels are in one of size `window`. They never
+/// shrink: a smaller window gives them less room instead.
+fn scale_for(window: Vec2) -> f32 {
+    (window / REFERENCE).min_elem().clamp(1.0, MAX_SCALE)
 }
 
 #[cfg(test)]
@@ -205,7 +286,10 @@ mod tests {
     #[test]
     fn plain_without_album_colours() {
         let scheme = Scheme::from_art(Color32::from_rgb(220, 40, 60));
-        assert_eq!(PanelTheme::new(&scheme, false), PanelTheme::PLAIN);
+        assert_eq!(
+            PanelTheme::new(&scheme, false, REFERENCE),
+            PanelTheme::PLAIN
+        );
         let plain = PanelTheme::PLAIN;
         assert_eq!(plain.layer(16), Color32::from_white_alpha(16));
         assert_eq!(plain.wash(26), Color32::from_white_alpha(26));
@@ -214,7 +298,7 @@ mod tests {
     #[test]
     fn roles_stay_readable_for_any_cover() {
         for cover in COVERS {
-            let t = PanelTheme::new(&Scheme::from_art(cover), true);
+            let t = PanelTheme::new(&Scheme::from_art(cover), true, REFERENCE);
             let card = t.card();
             assert!(contrast(Color32::WHITE, card) >= 12.0, "{cover:?} {card:?}");
             for (role, min) in [
@@ -236,9 +320,67 @@ mod tests {
     }
 
     #[test]
+    fn disabled_controls_stay_readable_for_any_cover() {
+        let tinted = COVERS.map(|c| PanelTheme::new(&Scheme::from_art(c), true, REFERENCE));
+        for t in tinted.into_iter().chain([PanelTheme::PLAIN]) {
+            let text = t.disabled_text();
+            for fill in [t.disabled_fill(false), t.disabled_fill(true), t.card()] {
+                assert!(contrast(text, fill) >= 3.0, "{text:?} on {fill:?}");
+            }
+            // Quieter than what can be used, and a choice still shows.
+            assert!(contrast(text, t.card()) < contrast(t.body, t.card()));
+            assert_ne!(t.disabled_fill(false), t.disabled_fill(true));
+        }
+    }
+
+    #[test]
+    fn sizes_grow_with_the_window_up_to_twice() {
+        for (window, scale) in [
+            ([640.0, 480.0], 1.0),
+            ([1920.0, 1080.0], 1.0),
+            ([2560.0, 1440.0], 4.0 / 3.0),
+            ([7680.0, 4320.0], 2.0),
+            // The tighter side counts.
+            ([3840.0, 1080.0], 1.0),
+            ([1920.0, 2160.0], 1.0),
+        ] {
+            for tint in [true, false] {
+                let t = PanelTheme::new(&Scheme::default(), tint, window.into());
+                assert!((t.scale - scale).abs() < 1e-4, "{window:?} {}", t.scale);
+                assert!((t.px(30.0) - 30.0 * scale).abs() < 1e-3, "{window:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scope_scales_the_style_once() {
+        let ctx = Context::default();
+        let size = || {
+            let style = ctx.global_style();
+            let body = &style.text_styles[&egui::TextStyle::Body];
+            (body.size, style.spacing.tooltip_width)
+        };
+        let before = size();
+        let theme = PanelTheme::new(&Scheme::default(), true, 2.0 * REFERENCE);
+        let twice = (2.0 * before.0, 2.0 * before.1);
+        assert_eq!(theme.scope(&ctx, size), twice);
+        assert_eq!(theme.scope(&ctx, size), twice);
+        assert_eq!(size(), before);
+        assert_eq!(PanelTheme::PLAIN.scope(&ctx, size), before);
+    }
+
+    #[test]
     fn card_takes_a_hint_of_the_cover_hue() {
-        let red = PanelTheme::new(&Scheme::from_art(Color32::from_rgb(220, 40, 60)), true);
-        let blue = PanelTheme::new(&Scheme::from_art(Color32::from_rgb(30, 60, 200)), true);
+        let red = PanelTheme::new(
+            &Scheme::from_art(Color32::from_rgb(220, 40, 60)),
+            true,
+            REFERENCE,
+        );
+        let blue = PanelTheme::new(
+            &Scheme::from_art(Color32::from_rgb(30, 60, 200)),
+            true,
+            REFERENCE,
+        );
         assert!(red.card().r() > red.card().b(), "{:?}", red.card());
         assert!(blue.card().b() > blue.card().r(), "{:?}", blue.card());
         assert!(red.accent.r() > red.accent.b(), "{:?}", red.accent);
@@ -249,12 +391,12 @@ mod tests {
         let a = Scheme::from_art(Color32::RED);
         let b = Scheme::from_art(Color32::BLUE);
         assert_eq!(
-            PanelTheme::new(&a.lerp(&b, 0.0), true),
-            PanelTheme::new(&a, true)
+            PanelTheme::new(&a.lerp(&b, 0.0), true, REFERENCE),
+            PanelTheme::new(&a, true, REFERENCE)
         );
         assert_eq!(
-            PanelTheme::new(&a.lerp(&b, 1.0), true),
-            PanelTheme::new(&b, true)
+            PanelTheme::new(&a.lerp(&b, 1.0), true, REFERENCE),
+            PanelTheme::new(&b, true, REFERENCE)
         );
     }
 
@@ -262,7 +404,7 @@ mod tests {
     fn scope_restores_the_global_style() {
         let ctx = Context::default();
         let before = ctx.global_style();
-        let theme = PanelTheme::new(&Scheme::from_art(Color32::RED), true);
+        let theme = PanelTheme::new(&Scheme::from_art(Color32::RED), true, REFERENCE);
         let inside = theme.scope(&ctx, || ctx.global_style().visuals.hyperlink_color);
         assert_eq!(inside, theme.accent);
         assert_eq!(*ctx.global_style(), *before);

@@ -4,18 +4,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use egui::epaint::{CornerRadius, Shadow};
-use egui::text::{LayoutJob, TextFormat};
+use egui::emath::GuiRounding;
+use egui::epaint::CornerRadius;
+use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, CursorIcon, Frame, Id, Margin, Modal, Painter, Pos2, Rect, Response,
-    RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align, Align2, Color32, CursorIcon, Id, Modal, Pos2, Rect, Response, RichText, ScrollArea,
+    Sense, Ui, Vec2,
 };
 use encore::genius::Page;
 use encore::lyrics::{LyricLine, Lyrics, LyricsState, SongKey};
 
 use super::fonts::TextLook;
+use super::kit::{
+    self, body_font, button, card, chip, control_font, heading, hit, muted, row, row_label,
+    small_font, switch_cell, title_font, Emphasis, ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS,
+    GAP_L, GAP_M, GAP_S,
+};
 use super::panel_theme::PanelTheme;
-use super::{font_bold, font_light, with_alpha, SongLyrics};
+use super::{with_alpha, SongLyrics};
 use crate::art;
 use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting};
 use crate::export::{Aspect, ExportRequest, Quality};
@@ -39,19 +45,34 @@ const LAST_LINE_TAIL: Duration = Duration::from_secs(5);
 const DEFAULT_CLIP: Duration = Duration::from_secs(15);
 pub const EXPORT_FPS: u32 = 30;
 
-const PANEL_WIDTH: f32 = 920.0;
+/// Wide enough for the styles to fit on one line.
+const PANEL_WIDTH: f32 = 1136.0;
+const MIN_WIDTH: f32 = 300.0;
+/// Least room between the dialog's contents and both sides of the window together.
+const WINDOW_ROOM: f32 = 80.0;
 /// Panels narrower than this stack the two columns.
-const TWO_COLUMNS: f32 = 760.0;
-/// Share of the width taken by the clip column.
-const CLIP_SHARE: f32 = 0.54;
-const COLUMN_GAP: f32 = 16.0;
-const CARD_GAP: f32 = 12.0;
-const CARD_PAD: f32 = 16.0;
+const TWO_COLUMNS: f32 = 800.0;
+/// Share of the width taken by the clip column, and the least it needs.
+const CLIP_SHARE: f32 = 0.43;
+const MIN_CLIP_COLUMN: f32 = 368.0;
 const LIST_HEIGHT: f32 = 290.0;
+/// Room at both sides together of the message in place of the list.
+const MESSAGE_ROOM: f32 = 64.0;
+/// Gap between the notes below the output settings.
+const NOTE_GAP: f32 = 4.0;
+/// Room at the sides of a lyric line, and above and below it.
+const LINE_PAD: Vec2 = Vec2::new(12.0, 6.0);
 const TIME_COLUMN: f32 = 48.0;
-/// Width of the labels in front of chip rows.
-const ROW_LABEL: f32 = 64.0;
-pub(super) const PILL_HEIGHT: f32 = 38.0;
+/// Puts a lyric line's time, in smaller type, on the baseline of its text.
+const TIME_NUDGE: f32 = 1.0;
+/// Width of the start and end times.
+const VALUE_WIDTH: f32 = 70.0;
+/// The range slider's height, the middle of its bar, the bar's thickness, and the ends of the
+/// lyric lines' ticks below its middle.
+const SLIDER_HEIGHT: f32 = 34.0;
+const SLIDER_MIDDLE: f32 = 13.0;
+const SLIDER_TRACK: f32 = 4.0;
+const SLIDER_TICKS: [f32; 2] = [8.0, 13.0];
 /// Radius of the range slider's handles, and how close a press must be to grab one.
 const HANDLE_RADIUS: f32 = 8.0;
 const HANDLE_REACH: f32 = 14.0;
@@ -342,6 +363,9 @@ pub struct ExportPanel {
     /// Whether the clip is to have the notes when it can.
     notes_on: bool,
     scroll_to: Option<usize>,
+    /// Height added to the list of lines so that both columns end together, as the settings
+    /// column of the last frame asked for.
+    list_extra: f32,
     /// Colours of the frame being drawn.
     theme: PanelTheme,
 }
@@ -388,6 +412,7 @@ impl ExportPanel {
             notes: SongNotes::Awaited,
             notes_on: true,
             scroll_to: None,
+            list_extra: 0.0,
             theme: PanelTheme::PLAIN,
         };
         if let Some((start, end)) = marks.range(panel.song.duration) {
@@ -577,26 +602,17 @@ impl ExportPanel {
         quality: &mut Quality,
     ) -> PanelResult {
         let t = self.theme;
-        let frame = Frame::new()
-            .fill(t.surface)
-            .stroke(Stroke::new(1.0, t.border))
-            .corner_radius(20)
-            .inner_margin(Margin::same(24))
-            .shadow(Shadow {
-                offset: [0, 12],
-                blur: 48,
-                spread: 0,
-                color: Color32::from_black_alpha(140),
-            });
         let modal = Modal::new(Id::unique("export-panel"))
-            .frame(frame)
+            .frame(kit::window_frame(&t))
             .backdrop_color(with_alpha(t.scrim, BACKDROP))
             .show(ctx, |ui| {
-                let width = PANEL_WIDTH
-                    .min(ctx.content_rect().width() - 80.0)
-                    .max(300.0);
+                let width = t
+                    .px(PANEL_WIDTH)
+                    .min(ctx.content_rect().width() - t.px(WINDOW_ROOM))
+                    .max(t.px(MIN_WIDTH))
+                    .round_ui();
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                ui.spacing_mut().item_spacing = Vec2::new(t.px(GAP_S), 0.0);
                 self.contents(ui, formats, quality)
             });
         if modal.should_close() {
@@ -611,20 +627,25 @@ impl ExportPanel {
         formats: &mut Vec<Aspect>,
         quality: &mut Quality,
     ) -> PanelResult {
+        let t = self.theme;
         self.header(ui);
-        ui.add_space(16.0);
+        ui.add_space(t.px(GAP_L));
         let width = ui.available_width();
-        if width < TWO_COLUMNS {
+        if width < t.px(TWO_COLUMNS) {
+            self.list_extra = 0.0;
             self.clip_card(ui);
-            ui.add_space(CARD_GAP);
+            ui.add_space(t.px(GAP_M));
             return self.settings_column(ui, formats, quality, None);
         }
 
-        let clip_width = ((width - COLUMN_GAP) * CLIP_SHARE).round();
-        let settings_width = width - clip_width - COLUMN_GAP;
+        let gap = t.px(GAP_L);
+        let clip_width = ((width - gap) * CLIP_SHARE)
+            .max(t.px(MIN_CLIP_COLUMN))
+            .round();
+        let settings_width = width - clip_width - gap;
         let mut result = PanelResult::Open;
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+            ui.spacing_mut().item_spacing.x = gap;
             let clip = ui
                 .vertical(|ui| {
                     ui.set_width(clip_width);
@@ -632,21 +653,27 @@ impl ExportPanel {
                 })
                 .response
                 .rect;
-            ui.vertical(|ui| {
-                ui.set_width(settings_width);
-                result = self.settings_column(ui, formats, quality, Some(clip.bottom()));
-            });
+            let bottom = clip.bottom() - self.list_extra;
+            let settings = ui
+                .vertical(|ui| {
+                    ui.set_width(settings_width);
+                    result = self.settings_column(ui, formats, quality, Some(bottom));
+                })
+                .response
+                .rect;
+            self.list_extra = (settings.bottom() - bottom).max(0.0);
         });
         result
     }
 
     /// "Export clip", then the song's title and artist.
     fn header(&self, ui: &mut Ui) {
+        let t = &self.theme;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Export clip")
-                    .font(font_bold(22.0))
-                    .color(self.theme.heading),
+                    .font(title_font(t))
+                    .color(t.heading),
             );
             let name: Vec<&str> = [&self.song.title, &self.song.artist]
                 .into_iter()
@@ -655,7 +682,7 @@ impl ExportPanel {
                 .collect();
             if !name.is_empty() {
                 let text = format!("·  {}", name.join("  ·  "));
-                ui.add(egui::Label::new(muted(&self.theme, &text, 16.0)).truncate());
+                ui.add(egui::Label::new(muted(t, &text, body_font(t))).truncate());
             }
         });
     }
@@ -671,17 +698,19 @@ impl ExportPanel {
     ) -> PanelResult {
         let t = self.theme;
         let mut result = PanelResult::Open;
+        let gap = t.px(GAP_M);
         self.look_card(ui, formats);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         let verdict = Verdict::of(self.start, self.end, self.layout.formats(formats).len());
-        let output_bottom = bottom.map(|b| b - PILL_HEIGHT - CARD_GAP);
+        let output_bottom = bottom.map(|b| b - t.px(ACTION_HEIGHT) - gap);
         self.output_card(ui, formats, quality, verdict, output_bottom);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if pill(ui, &t, "Export", true, verdict.can_export()).clicked() {
+            let can = verdict.can_export();
+            if button(ui, &t, Emphasis::Primary, None, "Export", can).clicked() {
                 result = PanelResult::Export(Box::new(self.request(formats, *quality)));
             }
-            if pill(ui, &t, "Cancel", false, true).clicked() {
+            if button(ui, &t, Emphasis::Secondary, None, "Cancel", true).clicked() {
                 result = PanelResult::Close;
             }
         });
@@ -691,9 +720,8 @@ impl ExportPanel {
     fn clip_card(&mut self, ui: &mut Ui) {
         let t = self.theme;
         card(ui, &t, None, |ui| {
-            section_heading(ui, &t, "CLIP");
+            heading(ui, &t, "Clip");
             self.line_list(ui);
-            ui.add_space(4.0);
             self.range_slider(ui);
             self.range_rows(ui);
         });
@@ -702,9 +730,8 @@ impl ExportPanel {
     fn look_card(&mut self, ui: &mut Ui, formats: &mut Vec<Aspect>) {
         let t = self.theme;
         card(ui, &t, None, |ui| {
-            section_heading(ui, &t, "LOOK");
-            ui.horizontal(|ui| {
-                row_label(ui, &t, "Style");
+            heading(ui, &t, "Look");
+            row(ui, &t, "Style", |ui| {
                 for layout in Layout::all() {
                     if chip(ui, &t, layout.name, self.layout == layout, true).clicked() {
                         self.layout = layout;
@@ -713,8 +740,7 @@ impl ExportPanel {
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                row_label(ui, &t, "Size");
+            row(ui, &t, "Size", |ui| {
                 for aspect in Aspect::ALL {
                     let enabled = self.layout.supports(aspect);
                     let on = if self.layout.sole_aspect().is_some() {
@@ -731,8 +757,7 @@ impl ExportPanel {
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                row_label(ui, &t, "Lyrics");
+            row(ui, &t, "Lyrics", |ui| {
                 let enabled = self.layout.aligns_lyrics;
                 for align in LyricsAlign::ALL {
                     let on = self.lyrics_align == align;
@@ -748,9 +773,9 @@ impl ExportPanel {
                 }
             });
             // A style whose lyrics are written out has their timing in place of the flow.
-            ui.horizontal(|ui| {
-                if self.layout.writes_lyrics {
-                    row_label(ui, &t, "Writing");
+            let writes = self.layout.writes_lyrics;
+            row(ui, &t, if writes { "Writing" } else { "Flow" }, |ui| {
+                if writes {
                     for writing in LyricsWriting::ALL {
                         let on = self.lyrics_writing == writing;
                         if chip(ui, &t, writing.display_name(), on, true).clicked() {
@@ -759,7 +784,6 @@ impl ExportPanel {
                     }
                     return;
                 }
-                row_label(ui, &t, "Flow");
                 let enabled = self.layout.flows_lyrics;
                 for flow in LyricsFlow::ALL {
                     let on = self.lyrics_flow == flow;
@@ -774,9 +798,9 @@ impl ExportPanel {
                     }
                 }
             });
-            let cell = cell_width(ui);
+            let cell = cell_width(ui, &t);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0 * CELL_GAP;
+                ui.spacing_mut().item_spacing.x = 2.0 * t.px(CELL_GAP);
                 if switch_cell(ui, &t, "Motion", self.motion, true, cell).clicked() {
                     self.motion = !self.motion;
                 }
@@ -787,7 +811,7 @@ impl ExportPanel {
                 }
             });
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0 * CELL_GAP;
+                ui.spacing_mut().item_spacing.x = 2.0 * t.px(CELL_GAP);
                 if switch_cell(ui, &t, "Album colours", self.tint, true, cell).clicked() {
                     self.tint = !self.tint;
                 }
@@ -816,15 +840,14 @@ impl ExportPanel {
     ) {
         let t = self.theme;
         card(ui, &t, bottom, |ui| {
-            section_heading(ui, &t, "OUTPUT");
-            let cell = cell_width(ui);
+            heading(ui, &t, "Output");
+            let cell = cell_width(ui, &t);
             ui.horizontal(|ui| {
                 if switch_cell(ui, &t, "Audio", self.with_audio, true, cell).clicked() {
                     self.with_audio = !self.with_audio;
                 }
             });
-            ui.horizontal(|ui| {
-                row_label(ui, &t, "Quality");
+            row(ui, &t, "Quality", |ui| {
                 for q in Quality::ALL {
                     let name = match q {
                         Quality::Share => "Share",
@@ -839,8 +862,8 @@ impl ExportPanel {
                 }
                 let bytes = self.estimate_bytes(formats, *quality);
                 if bytes > 0 {
-                    ui.add_space(4.0);
-                    ui.label(muted(&t, &format!("~{}", fmt_size(bytes)), 14.0));
+                    let size = muted(&t, &format!("~{}", fmt_size(bytes)), body_font(&t));
+                    ui.add(egui::Label::new(size).extend());
                 }
             });
             let mut notes = Vec::new();
@@ -861,16 +884,16 @@ impl ExportPanel {
                 notes.push("No audio file found — the clip will be silent.".to_owned());
             }
             if !notes.is_empty() || verdict.message().is_some() {
-                ui.add_space(-2.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add_space(t.px(GAP_S - GAP_M));
+                ui.spacing_mut().item_spacing.y = t.px(NOTE_GAP);
             }
             for note in notes {
-                ui.label(muted(&t, &note, 13.0));
+                ui.label(muted(&t, &note, small_font(&t)));
             }
             if let Some(msg) = verdict.message() {
                 ui.label(
                     RichText::new(msg)
-                        .font(font_light(13.0))
+                        .font(small_font(&t))
                         .color(with_alpha(t.warning, 0.9)),
                 );
             }
@@ -881,7 +904,8 @@ impl ExportPanel {
     /// message in their place without synced lyrics.
     fn line_list(&mut self, ui: &mut Ui) {
         let t = self.theme;
-        let box_height = LIST_HEIGHT + 8.0;
+        let well = kit::well(&t);
+        let list_height = t.px(LIST_HEIGHT) + self.list_extra;
         let Some(lines) = self.synced() else {
             let text = match &self.lyrics.state {
                 LyricsState::Loading => "Searching lyrics…",
@@ -894,15 +918,16 @@ impl ExportPanel {
                      while listening."
                 }
             };
+            let height = list_height + well.inner_margin.sum().y;
             let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), box_height), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
             let painter = ui.painter();
-            painter.rect_filled(rect, 12, t.layer(5));
+            kit::fill_well(painter, &t, rect);
             let mut job = LayoutJob::simple(
                 text.to_owned(),
-                font_light(14.0),
+                body_font(&t),
                 with_alpha(t.heading, 0.5),
-                rect.width() - 64.0,
+                rect.width() - t.px(MESSAGE_ROOM),
             );
             job.halign = Align::Center;
             let galley = painter.layout_job(job);
@@ -921,28 +946,24 @@ impl ExportPanel {
         let clip = first.zip(last);
         let mut clicked = None;
         let scroll_to = self.scroll_to.take();
-        Frame::new()
-            .fill(t.layer(5))
-            .corner_radius(12)
-            .inner_margin(Margin::same(4))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .max_height(LIST_HEIGHT)
-                    .min_scrolled_height(LIST_HEIGHT)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for (i, line) in lines.iter().enumerate() {
-                            let response = line_row(ui, &t, i, line, clip);
-                            if scroll_to == Some(i) {
-                                response.scroll_to_me(Some(Align::Center));
-                            }
-                            if response.clicked() {
-                                clicked = Some(i);
-                            }
+        well.show(ui, |ui| {
+            ScrollArea::vertical()
+                .max_height(list_height)
+                .min_scrolled_height(list_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, line) in lines.iter().enumerate() {
+                        let response = line_row(ui, &t, i, line, clip);
+                        if scroll_to == Some(i) {
+                            response.scroll_to_me(Some(Align::Center));
                         }
-                    });
-            });
+                        if response.clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+        });
         if let Some(i) = clicked {
             let extend = ui.input(|i| i.modifiers.shift);
             self.pick(i, extend);
@@ -951,8 +972,8 @@ impl ExportPanel {
             Some(s) if s.awaiting_end => "Now click the clip's last line, or the same line again.",
             _ => "Click the first and last lines, or drag the handles.",
         };
-        ui.add_space(-2.0);
-        ui.label(muted(&t, hint, 12.5));
+        ui.add_space(t.px(GAP_S - GAP_M));
+        ui.label(muted(&t, hint, small_font(&t)));
     }
 
     /// A bar over the whole song with a handle at each end of the clip and a tick at every
@@ -960,7 +981,7 @@ impl ExportPanel {
     fn range_slider(&mut self, ui: &mut Ui) {
         let t = self.theme;
         let span = self.span.as_secs_f64().max(1.0);
-        let label_font = font_light(12.0);
+        let label_font = small_font(&t);
         let labels = [super::fmt_time(Duration::ZERO), super::fmt_time(self.span)];
         let label_width = labels
             .iter()
@@ -972,14 +993,16 @@ impl ExportPanel {
             })
             .fold(0.0, f32::max);
         let (rect, response) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 34.0),
+            Vec2::new(ui.available_width(), t.px(SLIDER_HEIGHT)),
             Sense::click_and_drag(),
         );
-        let cy = rect.top() + 13.0;
-        let inset = label_width + 12.0 + HANDLE_RADIUS;
+        let cy = rect.top() + t.px(SLIDER_MIDDLE);
+        let inset = label_width + t.px(GAP_M + HANDLE_RADIUS);
+        let reach = t.px(HANDLE_REACH);
+        let half = t.px(SLIDER_TRACK) / 2.0;
         let bar = Rect::from_x_y_ranges(
             rect.left() + inset..=rect.right() - inset,
-            cy - 2.0..=cy + 2.0,
+            cy - half..=cy + half,
         );
         let x_of = |d: Duration| bar.left() + bar.width() * (d.as_secs_f64() / span) as f32;
         let secs_at = |x: f32| f64::from(((x - bar.left()) / bar.width()).clamp(0.0, 1.0)) * span;
@@ -991,9 +1014,9 @@ impl ExportPanel {
             let drag = match self.drag {
                 Some(drag) => drag,
                 None => {
-                    let grab = pick_grab(p.x, sx, ex, HANDLE_REACH);
+                    let grab = pick_grab(p.x, sx, ex, reach);
                     // A press on the bare track brings the nearer handle to it.
-                    let pointer = match (grab_at(p.x, sx, ex, HANDLE_REACH), grab) {
+                    let pointer = match (grab_at(p.x, sx, ex, reach), grab) {
                         (Some(_), _) => secs_at(p.x),
                         (None, Grab::Start) => self.start.as_secs_f64(),
                         (None, _) => self.end.as_secs_f64(),
@@ -1013,7 +1036,7 @@ impl ExportPanel {
         let (sx, ex) = (x_of(self.start), x_of(self.end));
         let hovered = response
             .hover_pos()
-            .and_then(|p| grab_at(p.x, sx, ex, HANDLE_REACH));
+            .and_then(|p| grab_at(p.x, sx, ex, reach));
         let active = self.drag.map(|d| d.grab).or(hovered);
         if response.hovered() || self.drag.is_some() {
             ui.ctx().set_cursor_icon(match (self.drag, active) {
@@ -1041,7 +1064,7 @@ impl ExportPanel {
             label_font,
             label_color,
         );
-        painter.rect_filled(bar, 2, t.layer(28));
+        painter.rect_filled(bar, half, t.layer(28));
         for line in self.synced().unwrap_or_default() {
             if line.time > self.span {
                 break;
@@ -1050,33 +1073,33 @@ impl ExportPanel {
             let inside = line.time >= self.start && line.time < self.end;
             let color = if inside { t.wash(150) } else { t.layer(60) };
             painter.line_segment(
-                [Pos2::new(x, cy + 8.0), Pos2::new(x, cy + 13.0)],
-                Stroke::new(1.0, color),
+                SLIDER_TICKS.map(|y| Pos2::new(x, cy + t.px(y))),
+                kit::hairline(&t, color),
             );
         }
         let middle = active == Some(Grab::Middle);
         let range = Rect::from_x_y_ranges(sx..=ex.max(sx), bar.y_range())
-            .expand2(Vec2::new(0.0, if middle { 1.0 } else { 0.0 }));
+            .expand2(Vec2::new(0.0, if middle { t.px(1.0) } else { 0.0 }));
         painter.rect_filled(
             range,
-            3,
+            range.height() / 2.0,
             with_alpha(t.accent, if middle { 1.0 } else { 0.85 }),
         );
         for (grab, x) in [(Grab::Start, sx), (Grab::End, ex)] {
             let hot = ui.ctx().animate_bool_with_time(
                 response.id.with(grab_key(grab)),
                 active == Some(grab),
-                0.12,
+                kit::EASE,
             );
             let center = Pos2::new(x, cy);
-            let radius = HANDLE_RADIUS + 1.5 * hot;
+            let radius = t.px(HANDLE_RADIUS + 1.5 * hot);
             painter.circle_filled(
-                center + Vec2::new(0.0, 1.0),
-                radius + 2.5,
+                center + Vec2::new(0.0, t.px(1.0)),
+                radius + t.px(2.5),
                 Color32::from_black_alpha(60),
             );
             painter.circle_filled(center, radius, t.accent);
-            painter.circle_filled(center, 2.5, with_alpha(t.on_accent, 0.6 + 0.4 * hot));
+            painter.circle_filled(center, t.px(2.5), with_alpha(t.on_accent, 0.6 + 0.4 * hot));
         }
     }
 
@@ -1086,23 +1109,29 @@ impl ExportPanel {
         let step = nudge_step(ui.input(|i| i.modifiers.shift)).as_secs_f64();
         for grab in [Grab::Start, Grab::End] {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = t.px(GAP_S);
                 let (label, at) = match grab {
                     Grab::Start => ("Start", self.start),
                     _ => ("End", self.end),
                 };
                 row_label(ui, &t, label);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(70.0, 30.0), Sense::hover());
+                let size = Vec2::new(t.px(VALUE_WIDTH), t.px(CONTROL_HEIGHT));
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 ui.painter().text(
                     rect.left_center(),
                     Align2::LEFT_CENTER,
                     fmt_precise(at),
-                    font_bold(15.0),
+                    control_font(&t),
                     t.heading,
                 );
-                for (text, sign) in [("−", -1.0), ("+", 1.0)] {
+                for (icon, sign) in [
+                    (&kit::paint_minus as kit::PaintIcon, -1.0),
+                    (&kit::paint_plus, 1.0),
+                ] {
                     let hint = "0.5 s · Shift: 5 s";
-                    if nudge(ui, &t, text).on_hover_text(hint).clicked() {
+                    let (id, rect) = ui.allocate_space(Vec2::splat(t.px(CONTROL_HEIGHT)));
+                    let nudge = kit::nudge(ui, &t, rect, id, icon, true);
+                    if nudge.on_hover_text(hint).clicked() {
                         let range = (self.start, self.end);
                         self.set_range(drag_range(range, grab, sign * step, self.span));
                     }
@@ -1110,8 +1139,12 @@ impl ExportPanel {
                 if grab == Grab::End {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let len = self.end.saturating_sub(self.start);
-                        ui.label(value(&t, &fmt_precise(len)));
-                        ui.label(muted(&t, "Length", 14.0));
+                        ui.label(
+                            RichText::new(fmt_precise(len))
+                                .font(control_font(&t))
+                                .color(t.heading),
+                        );
+                        ui.label(muted(&t, "Length", body_font(&t)));
                     });
                 }
             });
@@ -1128,7 +1161,8 @@ fn line_row(
     clip: Option<(usize, usize)>,
 ) -> Response {
     let width = ui.available_width();
-    let pad = Vec2::new(10.0, 6.0);
+    let pad = LINE_PAD * t.scale;
+    let text_left = pad.x + t.px(TIME_COLUMN);
     let selected = clip.filter(|&(a, b)| (a..=b).contains(&i));
     let text = match line.text.trim() {
         "" => "• • •",
@@ -1141,36 +1175,36 @@ fn line_row(
     };
     let galley = ui.painter().layout(
         text.to_owned(),
-        font_light(15.0),
+        body_font(t),
         color,
-        width - TIME_COLUMN - 2.0 * pad.x,
+        width - text_left - pad.x,
     );
     let height = galley.size().y + 2.0 * pad.y;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let (rect, response) = hit(ui, Vec2::new(width, height), true);
     let painter = ui.painter();
+    let radius = CornerRadius::from(t.px(CONTROL_RADIUS));
     if let Some((a, b)) = selected {
-        let r = 10;
+        let (top, bottom) = (i == a, i == b);
         let radius = CornerRadius {
-            nw: if i == a { r } else { 0 },
-            ne: if i == a { r } else { 0 },
-            sw: if i == b { r } else { 0 },
-            se: if i == b { r } else { 0 },
+            nw: if top { radius.nw } else { 0 },
+            ne: if top { radius.ne } else { 0 },
+            sw: if bottom { radius.sw } else { 0 },
+            se: if bottom { radius.se } else { 0 },
         };
         let fill = if response.hovered() { 34 } else { 26 };
         painter.rect_filled(rect, radius, t.wash(fill));
     } else if response.hovered() {
-        painter.rect_filled(rect, 10, t.layer(10));
+        painter.rect_filled(rect, radius, t.layer(10));
     }
     painter.text(
-        Pos2::new(rect.left() + pad.x, rect.top() + pad.y + 2.0),
+        Pos2::new(rect.left() + pad.x, rect.top() + pad.y + t.px(TIME_NUDGE)),
         Align2::LEFT_TOP,
         super::fmt_time(line.time),
-        font_light(12.0),
+        small_font(t),
         with_alpha(t.heading, 0.4),
     );
     painter.galley(
-        Pos2::new(rect.left() + pad.x + TIME_COLUMN, rect.top() + pad.y),
+        Pos2::new(rect.left() + text_left, rect.top() + pad.y),
         galley,
         color,
     );
@@ -1195,232 +1229,14 @@ pub fn fmt_size(bytes: u64) -> String {
     }
 }
 
-pub(super) fn muted(t: &PanelTheme, text: &str, size: f32) -> RichText {
-    RichText::new(text)
-        .font(font_light(size))
-        .color(with_alpha(t.heading, 0.55))
-}
-
-fn value(t: &PanelTheme, text: &str) -> RichText {
-    RichText::new(text).font(font_bold(15.0)).color(t.heading)
-}
-
-/// A section card: a softly lighter rounded box. With `bottom`, it reaches down at least that far.
-pub(super) fn card<R>(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    bottom: Option<f32>,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    Frame::new()
-        .fill(t.layer(7))
-        .stroke(Stroke::new(1.0, t.layer(12)))
-        .corner_radius(14)
-        .inner_margin(Margin::same(CARD_PAD as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(bottom) = bottom {
-                ui.set_min_height(bottom - CARD_PAD - 1.0 - ui.max_rect().top());
-            }
-            ui.spacing_mut().item_spacing.y = 10.0;
-            add(ui)
-        })
-        .inner
-}
-
-/// Small, spaced-out uppercase heading of a card.
-pub(super) fn section_heading(ui: &mut Ui, t: &PanelTheme, text: &str) {
-    let job = LayoutJob::single_section(
-        text.to_owned(),
-        TextFormat {
-            font_id: font_bold(11.5),
-            extra_letter_spacing: 1.5,
-            color: with_alpha(t.heading, 0.45),
-            ..Default::default()
-        },
-    );
-    ui.add(egui::Label::new(job).selectable(false));
-}
-
-/// Muted label of fixed width in front of a row of controls.
-fn row_label(ui: &mut Ui, t: &PanelTheme, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ROW_LABEL, 30.0), Sense::hover());
-    ui.painter().text(
-        rect.left_center(),
-        Align2::LEFT_CENTER,
-        text,
-        font_light(14.0),
-        with_alpha(t.heading, 0.55),
-    );
-}
-
 /// Half the gap between two switch cells.
 const CELL_GAP: f32 = 12.0;
 
 /// Width of a switch cell when two share a row of `ui`.
-fn cell_width(ui: &Ui) -> f32 {
-    (ui.available_width() - 2.0 * CELL_GAP) / 2.0
+fn cell_width(ui: &Ui, t: &PanelTheme) -> f32 {
+    (ui.available_width() - 2.0 * t.px(CELL_GAP)) / 2.0
 }
 
-/// Clickable rect of `size` with a pointing-hand cursor, or hover-only when disabled.
-pub(super) fn hit(ui: &mut Ui, size: Vec2, enabled: bool) -> (Rect, Response) {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    let response = if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    };
-    (rect, response)
-}
-
-/// Side of a [`nudge`] button.
-pub(super) const NUDGE_SIZE: f32 = 26.0;
-
-/// Small square ± button.
-fn nudge(ui: &mut Ui, t: &PanelTheme, text: &str) -> Response {
-    let (rect, response) = hit(ui, Vec2::splat(NUDGE_SIZE), true);
-    paint_nudge(ui.painter(), t, rect, text, response.hovered());
-    response
-}
-
-/// Paints a ± button over `rect`.
-pub(super) fn paint_nudge(
-    painter: &Painter,
-    t: &PanelTheme,
-    rect: Rect,
-    text: &str,
-    hovered: bool,
-) {
-    let fill = if hovered { 36 } else { 20 };
-    painter.rect_filled(rect, 8, t.wash(fill));
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        font_bold(16.0),
-        t.heading,
-    );
-}
-
-/// Toggleable chip for a format or style, at least 64 points wide; dimmed and inert when not
-/// `enabled`.
-pub(super) fn chip(ui: &mut Ui, t: &PanelTheme, text: &str, on: bool, enabled: bool) -> Response {
-    let text_width = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font_bold(14.0), t.heading)
-        .size()
-        .x;
-    let (rect, response) = hit(ui, Vec2::new((text_width + 24.0).max(64.0), 30.0), enabled);
-    let mut painter = ui.painter().clone();
-    if !enabled {
-        painter.multiply_opacity(0.35);
-    }
-    if on {
-        painter.rect_filled(rect, 15, with_alpha(t.accent, 0.92));
-    } else {
-        let fill = if enabled && response.hovered() {
-            22
-        } else {
-            10
-        };
-        painter.rect_filled(rect, 15, t.layer(fill));
-        painter.rect_stroke(
-            rect,
-            15,
-            Stroke::new(1.0, t.layer(30)),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let color = if on {
-        t.on_accent
-    } else {
-        with_alpha(t.heading, 0.8)
-    };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        font_bold(14.0),
-        color,
-    );
-    response
-}
-
-/// A label with an iOS-style on/off switch at the right of a cell `width` wide; the whole cell
-/// is clickable, and the caller flips the setting when it is clicked. Dimmed and inert when not
-/// `enabled`.
-pub(super) fn switch_cell(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    label: &str,
-    on: bool,
-    enabled: bool,
-    width: f32,
-) -> Response {
-    let (rect, response) = hit(ui, Vec2::new(width, 28.0), enabled);
-    let on_t = ui.ctx().animate_bool_with_time(response.id, on, 0.15);
-    let mut painter = ui.painter().clone();
-    if !enabled {
-        painter.multiply_opacity(0.4);
-    }
-    let hover = enabled && response.hovered();
-    painter.text(
-        rect.left_center(),
-        Align2::LEFT_CENTER,
-        label,
-        font_light(15.0),
-        with_alpha(t.heading, if hover { 1.0 } else { 0.9 }),
-    );
-    let track = Rect::from_min_size(
-        Pos2::new(rect.right() - 40.0, rect.center().y - 12.0),
-        Vec2::new(40.0, 24.0),
-    );
-    let off = t.layer(if hover { 56 } else { 40 });
-    let lit = with_alpha(t.accent, 0.9);
-    painter.rect_filled(track, 12, off.lerp_to_gamma(lit, on_t));
-    let x = track.left() + 12.0 + on_t * (track.width() - 24.0);
-    let knob = if on_t > 0.5 { t.on_accent } else { t.heading };
-    painter.circle_filled(Pos2::new(x, track.center().y), 9.0, knob);
-    response
-}
-
-/// Rounded button: `accent` is filled with the theme's accent, otherwise a translucent ghost.
-pub(super) fn pill(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    text: &str,
-    accent: bool,
-    enabled: bool,
-) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font_bold(15.0), t.heading);
-    let size = Vec2::new(galley.size().x + 40.0, PILL_HEIGHT);
-    let (rect, response) = hit(ui, size, enabled);
-    let hovered = enabled && response.hovered();
-    let (fill, color) = if accent {
-        (
-            with_alpha(t.accent, if hovered { 1.0 } else { 0.9 }),
-            t.on_accent,
-        )
-    } else {
-        (t.wash(if hovered { 30 } else { 16 }), t.heading)
-    };
-    let alpha = if enabled { 1.0 } else { 0.35 };
-    let painter = ui.painter();
-    painter.rect_filled(rect, PILL_HEIGHT / 2.0, with_alpha(fill, alpha));
-    painter.galley_with_override_text_color(
-        rect.center() - galley.size() / 2.0,
-        galley,
-        with_alpha(color, alpha),
-    );
-    response
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1693,13 +1509,18 @@ mod tests {
     struct Screen {
         ctx: egui::Context,
         time: f64,
+        window: Vec2,
     }
 
     impl Screen {
         fn new() -> Self {
             let ctx = egui::Context::default();
             crate::ui::install_fonts(&ctx);
-            Self { ctx, time: 0.0 }
+            Self {
+                ctx,
+                time: 0.0,
+                window: Vec2::new(1920.0, 1080.0),
+            }
         }
 
         /// The shapes of the panel once it has come to rest after `events`.
@@ -1713,13 +1534,13 @@ mod tests {
             for events in [events, vec![], vec![], vec![]] {
                 self.time += 0.2;
                 let input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.window)),
                     time: Some(self.time),
                     events,
                     ..Default::default()
                 };
                 let mut output = self.ctx.run_ui(input, |ui| {
-                    let theme = PanelTheme::PLAIN;
+                    let theme = PanelTheme::new(&Default::default(), false, self.window);
                     let (mut formats, mut quality) = (formats.to_vec(), Quality::default());
                     panel.show(ui.ctx(), &theme, &mut formats, &mut quality);
                 });
@@ -1771,6 +1592,64 @@ mod tests {
             };
             self.shapes(panel, formats, vec![egui::Event::PointerMoved(pos)]);
             self.shapes(panel, formats, vec![button(true), button(false)]);
+        }
+    }
+
+    /// The texts of the panel in a window of size `window`, with their places.
+    fn texts(window: Vec2, style: &str) -> Vec<(String, Rect)> {
+        let mut screen = Screen::new();
+        screen.window = window;
+        let mut panel = with_notes(style, SongNotes::Awaited);
+        let shapes = screen.shapes(&mut panel, WIDE, vec![]);
+        let texts = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Text(text) => {
+                Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+            }
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    #[test]
+    fn everything_fits_between_the_sides_of_a_narrow_window() {
+        for width in [640.0, 880.0, 909.0, 1280.0] {
+            for style in Layout::all() {
+                let texts = texts(Vec2::new(width, 998.0), style.id);
+                for (i, (text, rect)) in texts.iter().enumerate() {
+                    let inside = rect.left() >= 40.0 && rect.right() <= width - 40.0;
+                    assert!(inside, "{width} {text} {rect:?}");
+                    let over = texts[..i].iter().find(|(_, r)| r.intersects(*rect));
+                    assert!(over.is_none(), "{width} {text} {over:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn everything_is_on_the_layout_grid_at_every_scale() {
+        let windows = (0..=9).map(|i| Vec2::new(16.0, 9.0) * (120.0 + 14.1 * i as f32));
+        for window in windows.chain([Vec2::new(909.3, 998.7)]) {
+            for style in Layout::all() {
+                // What egui writes over a widget that is off its grid.
+                let texts = texts(window, style.id);
+                let off = texts.iter().find(|(text, _)| text == "Unaligned");
+                assert!(off.is_none(), "{window:?} {off:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_twice_as_large_has_everything_twice_as_large() {
+        let small = texts(Vec2::new(1920.0, 1080.0), "vibrant");
+        let large = texts(Vec2::new(3840.0, 2160.0), "vibrant");
+        assert_eq!(small.len(), large.len());
+        for ((text, a), (_, b)) in small.iter().zip(&large) {
+            // Whole pixels and the hinting of the font leave small differences.
+            assert!(
+                (b.center() - 2.0 * a.center().to_vec2()).to_vec2().length() < 6.0,
+                "{text}"
+            );
+            assert!((b.height() - 2.0 * a.height()).abs() < 3.0, "{text}");
         }
     }
 
@@ -2139,7 +2018,7 @@ mod snapshot {
             artist_colours: false,
             switch: None,
         };
-        let theme = PanelTheme::new(&art.scheme(), tint);
+        let theme = PanelTheme::new(&art.scheme(), tint, Vec2::new(w as f32, h as f32));
         let mut pixels = Vec::new();
         for i in 0..15 {
             let px = r
@@ -2172,7 +2051,7 @@ mod snapshot {
                         shortcuts::draw(&ctx, true, &theme);
                     } else {
                         panel.show(&ctx, &theme, &mut formats, &mut quality);
-                        toasts.show(&ctx, Some(&progress));
+                        toasts.show(&ctx, &theme, Some(&progress));
                     }
                 })
                 .expect("frame");

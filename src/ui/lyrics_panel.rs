@@ -6,13 +6,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::epaint::Shadow;
+use egui::emath::GuiRounding;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_edit::TextEditState;
 use egui::{
-    Align, Align2, Color32, CursorIcon, Event, FontId, Frame, Galley, Id, Key, LayerId, Margin,
-    Modal, Modifiers, Order, Painter, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind,
-    TextEdit, Ui, Vec2,
+    Align, Align2, Color32, Event, FontId, Frame, Galley, Id, Key, LayerId, Modal, Modifiers,
+    Order, Painter, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    Vec2,
 };
 use encore::file_drop;
 use encore::lyrics::lrc::{format_timestamp, parse_lrc};
@@ -26,15 +26,17 @@ use encore::lyrics::{
 };
 use encore::portal::{FilePicker, PickResult};
 
-use super::export_panel::{
-    card, chip, hit, muted, paint_nudge, pill, section_heading, switch_cell, NUDGE_SIZE,
+use super::kit::{
+    self, body_font, button, card, card_inset, chip, control_font, heading, hit, hit_at, mono_font,
+    muted, small_font, switch_cell, title_font, Emphasis, ACTION_HEIGHT, CARD_RADIUS,
+    CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, WINDOW_RADIUS,
 };
 use super::panel_theme::PanelTheme;
 use super::scheme::Ink;
 use super::shortcuts::paint_key_cap;
 use super::toasts::Toast;
-use super::widgets::{ease, lerp, paint_icon, seek_bar, Icon};
-use super::{fmt_time, font_bold, font_light, with_alpha};
+use super::widgets::{ease, lerp, paint_icon, paint_seek_bar, seek_input, Icon};
+use super::{fmt_time, font_bold, with_alpha};
 use crate::player::{Command, SongInfo};
 
 /// File types offered by the file dialog and accepted when dropped on the window.
@@ -42,6 +44,9 @@ const EXTENSIONS: [&str; 2] = ["lrc", "txt"];
 const PATTERNS: [&str; 2] = ["*.lrc", "*.txt"];
 
 const PANEL_WIDTH: f32 = 1040.0;
+const MIN_WIDTH: f32 = 300.0;
+/// Least room between the panel's contents and both sides of the window together.
+const WINDOW_ROOM: f32 = 80.0;
 /// Width of the timing view, which moves to the side so the lyrics behind it stay visible.
 const TIMING_WIDTH: f32 = 500.0;
 /// Width of the sync view, which docks like the timing view.
@@ -50,9 +55,6 @@ const SYNC_WIDTH: f32 = 600.0;
 const TWO_COLUMNS: f32 = 760.0;
 /// Share of the width taken by the results column.
 const RESULTS_SHARE: f32 = 0.47;
-const COLUMN_GAP: f32 = 16.0;
-const CARD_GAP: f32 = 12.0;
-const CARD_PAD: f32 = 16.0;
 /// Gap between the docked timing view and the window edge.
 const DOCK_EDGE: f32 = 48.0;
 const DOCK_TIME: f32 = 0.25;
@@ -63,11 +65,23 @@ const TIMING_BACKDROP: f32 = 30.0 / 255.0;
 const BODY_SHARE: f32 = 0.6;
 const MIN_BODY: f32 = 240.0;
 const MAX_BODY: f32 = 600.0;
+/// Share of that height for the results and for the editor when the columns are stacked.
+const STACKED_SHARE: f32 = 0.45;
+/// Least heights of the results card, of the list in it and of the editor's text box.
+const MIN_RESULTS: f32 = 120.0;
+const MIN_RESULTS_LIST: f32 = 80.0;
+const MIN_EDITOR: f32 = 120.0;
+/// Room at both sides together of the message in an empty results list, and its spinner.
+const MESSAGE_ROOM: f32 = 64.0;
+const SPINNER: f32 = 32.0;
 /// Lyric lines previewed on a result card.
 const PREVIEW_LINES: usize = 2;
-const ENTRY_PAD: f32 = 14.0;
-const ICON_BUTTON: f32 = 30.0;
-const FIELD_HEIGHT: f32 = 46.0;
+/// Gap below each line of text in a card.
+const LINE_GAP: f32 = 3.0;
+/// Side of the icon in front of the current lyrics' title.
+const TITLE_ICON: f32 = 20.0;
+/// Height of the badge that names a result's source.
+const BADGE_HEIGHT: f32 = 20.0;
 
 /// Offset nudges, in milliseconds, with their labels.
 const OFFSET_STEPS: [(i64, &str); 4] = [
@@ -90,22 +104,38 @@ const END_GUARD: Duration = Duration::from_secs(1);
 /// most `SEEK_HOLD`.
 const SEEK_SETTLE: Duration = Duration::from_millis(400);
 const SEEK_HOLD: Duration = Duration::from_secs(1);
-const TRANSPORT_HEIGHT: f32 = 32.0;
 /// Thickness of the transport's seek bar, which thickens on hover.
 const TRANSPORT_TRACK: f32 = 4.0;
+/// Room around the seek bar that takes clicks.
+const TRANSPORT_REACH: Vec2 = Vec2::new(6.0, 16.0);
+const MIN_TRANSPORT_BAR: f32 = 40.0;
 /// Clicking a line's time plays from this long before the line, to hear the lead-in.
 const LEAD_IN: Duration = Duration::from_secs(1);
 /// Step of a line's ± nudges, in milliseconds.
 const LINE_NUDGE_MS: i64 = 100;
 const SYNC_ROW: f32 = 38.0;
+const SYNC_ROW_GAP: f32 = 2.0;
 /// Width of a sync row's time column.
 const TIME_COLUMN: f32 = 96.0;
+/// Size of the playback position above the sync view's list.
+const READOUT: f32 = 34.0;
+/// The timing view's three lyric lines: their box, the middle of the first, the step to the
+/// next and the place of their text.
+const LIVE_HEIGHT: f32 = 112.0;
+const LIVE_FIRST: f32 = 22.0;
+const LIVE_STEP: f32 = 34.0;
+const LIVE_TEXT: f32 = 64.0;
+/// Width of the timing view's offset.
+const OFFSET_WIDTH: f32 = 86.0;
 /// Room above and below the sync view's list for its other parts.
 const SYNC_CHROME: f32 = 432.0;
 const MIN_SYNC_LIST: f32 = 160.0;
 const MAX_SYNC_LIST: f32 = 640.0;
 /// Gap between the sync view's two rows of key caps.
 const SYNC_HINT_GAP: f32 = 4.0;
+/// Height of a row of key caps, and the gap after each cap.
+const HINT_HEIGHT: f32 = 24.0;
+const HINT_CAP_GAP: f32 = 4.0;
 /// Shown in place of a line's time while it has none.
 const NO_TIME: &str = "--:--.--";
 
@@ -115,9 +145,6 @@ const NOTICE_TOAST: Duration = Duration::from_secs(3);
 /// How long the clipboard has to answer a request for the performers, in seconds.
 const PASTE_WAIT: f64 = 2.0;
 const NO_CLIPBOARD_TEXT: &str = "There is no text on the clipboard";
-/// Height of the current lyrics' row with the performers, and of the one that confirms a
-/// removal.
-const CARD_ROW: f32 = 40.0;
 
 // ---------------------------------------------------------------------------------------------
 // State
@@ -1074,21 +1101,16 @@ impl LyricsPanel {
         } else {
             PANEL_WIDTH
         };
-        let width = max_width.min(screen.width() - 80.0).max(300.0);
+        let width = t
+            .px(max_width)
+            .min(screen.width() - t.px(WINDOW_ROOM))
+            .max(t.px(MIN_WIDTH))
+            .round_ui();
         let dock = ease(ctx.animate_bool_with_time(id.with("dock"), docked, DOCK_TIME));
         let side = if env.dock_right { 1.0 } else { -1.0 };
-        let shift = ((screen.width() - width - 48.0) / 2.0 - DOCK_EDGE).max(0.0) * dock * side;
-        let frame = Frame::new()
-            .fill(t.surface)
-            .stroke(Stroke::new(1.0, t.border))
-            .corner_radius(20)
-            .inner_margin(Margin::same(24))
-            .shadow(Shadow {
-                offset: [0, 12],
-                blur: 48,
-                spread: 0,
-                color: Color32::from_black_alpha(140),
-            });
+        let frame = kit::window_frame(&t);
+        let outer = width + frame.inner_margin.sum().x;
+        let shift = ((screen.width() - outer) / 2.0 - t.px(DOCK_EDGE)).max(0.0) * dock * side;
         let area = Modal::default_area(id).anchor(Align2::CENTER_CENTER, Vec2::new(shift, 0.0));
         let modal = Modal::new(id)
             .area(area)
@@ -1096,14 +1118,15 @@ impl LyricsPanel {
             .backdrop_color(with_alpha(t.scrim, lerp(BACKDROP, TIMING_BACKDROP, dock)))
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                ui.spacing_mut().item_spacing = Vec2::new(t.px(GAP_S), 0.0);
                 if syncing {
-                    let list = (screen.height() - SYNC_CHROME).clamp(MIN_SYNC_LIST, MAX_SYNC_LIST);
+                    let list = (screen.height() - t.px(SYNC_CHROME))
+                        .clamp(t.px(MIN_SYNC_LIST), t.px(MAX_SYNC_LIST));
                     self.sync_view(ui, env, shown, list, out);
                 } else if self.draft.timing {
                     self.timing_view(ui, env, shown, out);
                 } else {
-                    let body = (screen.height() * BODY_SHARE).clamp(MIN_BODY, MAX_BODY);
+                    let body = (screen.height() * BODY_SHARE).clamp(t.px(MIN_BODY), t.px(MAX_BODY));
                     self.search_view(ui, env, shown, body, out);
                 }
             });
@@ -1120,30 +1143,32 @@ impl LyricsPanel {
         body: f32,
         out: &mut Output,
     ) {
+        let t = self.theme;
+        let (gap, column_gap) = (t.px(GAP_M), t.px(GAP_L));
         self.header(ui, out);
-        ui.add_space(16.0);
+        ui.add_space(t.px(GAP_L));
         self.search_row(ui);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         let width = ui.available_width();
-        if width < TWO_COLUMNS {
+        if width < t.px(TWO_COLUMNS) {
             self.current_card(ui, env, shown, out);
-            ui.add_space(CARD_GAP);
-            self.results_card(ui, body * 0.45);
-            ui.add_space(CARD_GAP);
-            self.editor_card(ui, env, shown, None, body * 0.45);
+            ui.add_space(gap);
+            self.results_card(ui, body * STACKED_SHARE);
+            ui.add_space(gap);
+            self.editor_card(ui, env, shown, None, body * STACKED_SHARE);
         } else {
-            let results_width = ((width - COLUMN_GAP) * RESULTS_SHARE).round();
-            let editor_width = width - results_width - COLUMN_GAP;
+            let results_width = ((width - column_gap) * RESULTS_SHARE).round();
+            let editor_width = width - results_width - column_gap;
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+                ui.spacing_mut().item_spacing.x = column_gap;
                 let left = ui
                     .vertical(|ui| {
                         ui.set_width(results_width);
                         let top = ui.cursor().top();
                         self.current_card(ui, env, shown, out);
-                        ui.add_space(CARD_GAP);
+                        ui.add_space(gap);
                         let used = ui.cursor().top() - top;
-                        self.results_card(ui, (body - used).max(120.0));
+                        self.results_card(ui, (body - used).max(t.px(MIN_RESULTS)));
                     })
                     .response
                     .rect;
@@ -1153,11 +1178,11 @@ impl LyricsPanel {
                 });
             });
         }
-        ui.add_space(CARD_GAP);
-        transport(ui, &self.theme, env, self.draft.song.duration, false, out);
-        ui.add_space(CARD_GAP);
-        key_hints(ui, &self.theme, PLAYBACK_HINTS);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
+        transport(ui, &t, env, self.draft.song.duration, false, out);
+        ui.add_space(gap);
+        key_hints(ui, &t, PLAYBACK_HINTS);
+        ui.add_space(gap);
         self.footer(ui, env, out);
     }
 
@@ -1167,7 +1192,7 @@ impl LyricsPanel {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Lyrics")
-                    .font(font_bold(22.0))
+                    .font(title_font(&t))
                     .color(t.heading),
             );
             let name: Vec<&str> = [&self.draft.song.title, &self.draft.song.artist]
@@ -1175,19 +1200,18 @@ impl LyricsPanel {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let close_width = ICON_BUTTON + 8.0;
+            let close_width = t.px(CONTROL_HEIGHT + GAP_S);
             if !name.is_empty() {
                 let text = format!("·  {}", name.join("  ·  "));
                 ui.scope(|ui| {
                     ui.set_max_width(ui.available_width() - close_width);
-                    ui.add(egui::Label::new(muted(&t, &text, 16.0)).truncate());
+                    ui.add(egui::Label::new(muted(&t, &text, body_font(&t))).truncate());
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let (rect, response) = hit(ui, Vec2::splat(ICON_BUTTON), true);
-                let response = response.on_hover_text("Close (Esc)");
-                paint_icon_button(ui, &t, Glyph::Close, rect, &response, false);
-                if response.clicked() {
+                let (id, rect) = ui.allocate_space(Vec2::splat(t.px(CONTROL_HEIGHT)));
+                let close = kit::icon_button(ui, &t, rect, id, &kit::paint_cross, false, true);
+                if close.on_hover_text("Close (Esc)").clicked() {
                     out.close = true;
                 }
             });
@@ -1200,42 +1224,17 @@ impl LyricsPanel {
         let hint = self.draft.song_query();
         let mut search = false;
         ui.horizontal(|ui| {
-            let field_width = ui.available_width() - ICON_BUTTON - 16.0;
+            let side = t.px(CONTROL_HEIGHT);
+            let width = ui.available_width() - side - ui.spacing().item_spacing.x;
             let id = Id::unique("lyrics-search-field");
-            let focused = ui.memory(|m| m.has_focus(id));
-            let stroke = if focused {
-                Stroke::new(1.5, with_alpha(t.accent, 0.9))
-            } else {
-                Stroke::new(1.0, t.layer(48))
-            };
-            let output = TextEdit::singleline(&mut self.draft.query)
-                .id(id)
-                .hint_text(
-                    egui::RichText::new(hint)
-                        .font(font_light(16.0))
-                        .color(with_alpha(t.heading, 0.4)),
-                )
-                .font(font_light(16.0))
-                .text_color(t.heading)
-                .desired_width(field_width)
-                .min_size(Vec2::new(field_width, FIELD_HEIGHT))
-                .align(Align2::LEFT_CENTER)
-                .frame(
-                    Frame::new()
-                        .fill(t.layer(5))
-                        .stroke(stroke)
-                        .corner_radius(14)
-                        .inner_margin(Margin::symmetric(16, 0)),
-                )
-                .show(ui);
-            if output.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let field = kit::field(ui, &t, id, &mut self.draft.query, &hint, width);
+            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 search = true;
             }
-            ui.add_space(4.0);
-            let (rect, response) = hit(ui, Vec2::new(ICON_BUTTON + 8.0, FIELD_HEIGHT), true);
-            let response = response.on_hover_text("Use the song's artist and title");
-            paint_icon_button(ui, &t, Glyph::Fill, rect, &response, false);
-            if response.clicked() {
+            let (id, rect) = ui.allocate_space(Vec2::splat(side));
+            let fill = kit::icon_button(ui, &t, rect, id, &Glyph::Fill.painter(), false, true)
+                .on_hover_text("Use the song's artist and title");
+            if fill.clicked() {
                 self.draft.query = self.draft.song_query();
             }
         });
@@ -1249,7 +1248,10 @@ impl LyricsPanel {
     fn current_card(&mut self, ui: &mut Ui, env: &Env<'_>, shown: &Shown, out: &mut Output) {
         let t = self.theme;
         let width = ui.available_width();
-        let inner = width - 2.0 * ENTRY_PAD;
+        let pad = card_inset(&t);
+        let side = t.px(CONTROL_HEIGHT);
+        let (gap, line_gap) = (t.px(GAP_S), t.px(LINE_GAP));
+        let inner = width - 2.0 * pad;
         let text = shown.info.as_ref().map(|i| Arc::clone(&i.text));
         let painter = ui.painter().clone();
 
@@ -1264,13 +1266,14 @@ impl LyricsPanel {
             }
         }
         let icons = if shown.has_override { 3.0 } else { 2.0 };
-        let title_width = inner - 26.0 - icons * (ICON_BUTTON + 4.0);
-        let title = one_line(&painter, &title, font_bold(16.0), t.heading, title_width);
+        let title_left = t.px(TITLE_ICON) + gap;
+        let title_width = inner - title_left - icons * (side + gap);
+        let title = one_line(&painter, &title, control_font(&t), t.heading, title_width);
 
         let lines: Vec<Arc<Galley>> = if self.draft.confirm_delete {
             vec![painter.layout(
                 "Remove the saved lyrics and look the song up again?".into(),
-                font_light(14.0),
+                body_font(&t),
                 t.warning,
                 inner,
             )]
@@ -1284,58 +1287,46 @@ impl LyricsPanel {
             };
             lines
                 .iter()
-                .map(|l| one_line(&painter, l, font_light(14.0), t.body, inner))
+                .map(|l| one_line(&painter, l, body_font(&t), t.body, inner))
                 .collect()
         };
-        let lines_height: f32 = lines.iter().map(|g| g.size().y + 3.0).sum();
+        let lines_height: f32 = lines.iter().map(|g| g.size().y + line_gap).sum();
         // The question about the saved lyrics takes the place of the performers, which have a
         // "Remove" of their own.
         let singers = shown.info.as_ref().and_then(|i| i.singers.as_deref());
         let performers =
             performers_label(&shown.state, singers).filter(|_| !self.draft.confirm_delete);
         let has_row = self.draft.confirm_delete || performers.is_some();
-        let row_height = if has_row { CARD_ROW } else { 0.0 };
-        let height = 2.0 * ENTRY_PAD + ICON_BUTTON + 8.0 + lines_height + row_height;
+        let row_height = if has_row { gap + side } else { 0.0 };
+        let height = 2.0 * pad + side + gap + lines_height + row_height;
 
         let selectable = text.is_some();
         let (rect, response) = hit(ui, Vec2::new(width, height), selectable);
         let selected = self.draft.is_selected(Entry::Current);
         paint_entry(ui, &t, rect, &response, selected);
 
-        let top = rect.top() + ENTRY_PAD;
-        let left = rect.left() + ENTRY_PAD;
-        let icon = Rect::from_min_size(
-            Pos2::new(left, top + ICON_BUTTON / 2.0 - 10.0),
-            Vec2::splat(20.0),
+        let top = rect.top() + pad;
+        let left = rect.left() + pad;
+        let icon = Align2::LEFT_CENTER.anchor_size(
+            Pos2::new(left, top + side / 2.0),
+            Vec2::splat(t.px(TITLE_ICON)),
         );
         paint_glyph(&painter, Glyph::Lines, icon, t.text);
         painter.galley(
-            Pos2::new(left + 28.0, top + (ICON_BUTTON - title.size().y) / 2.0),
+            Pos2::new(left + title_left, top + (side - title.size().y) / 2.0),
             title,
             t.heading,
         );
 
         // Buttons from the right: copy, timing, delete.
-        let mut x = rect.right() - ENTRY_PAD - ICON_BUTTON;
+        let mut x = rect.right() - pad - side;
         let mut button = |ui: &mut Ui, glyph: Glyph, tip: &str, on: bool, enabled: bool| {
-            let r = Rect::from_min_size(Pos2::new(x, top), Vec2::splat(ICON_BUTTON));
-            x -= ICON_BUTTON + 4.0;
-            let sense = if enabled {
-                Sense::click()
-            } else {
-                Sense::hover()
-            };
-            let mut resp = ui.interact(r, Id::unique(("lyrics-current", glyph as u8)), sense);
-            if enabled {
-                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            }
-            let resp = resp.on_hover_text(tip);
-            let mut p = ui.painter().clone();
-            if !enabled {
-                p.multiply_opacity(0.35);
-            }
-            paint_icon_on(&p, &t, glyph, r, enabled && resp.hovered(), on);
-            resp.clicked()
+            let r = Rect::from_min_size(Pos2::new(x, top), Vec2::splat(side));
+            x -= side + gap;
+            let id = Id::unique(("lyrics-current", glyph as u8));
+            kit::icon_button(ui, &t, r, id, &glyph.painter(), on, enabled)
+                .on_hover_text(tip)
+                .clicked()
         };
         if button(ui, Glyph::Copy, "Copy the lyrics", false, selectable) {
             if let Some(text) = &text {
@@ -1361,13 +1352,13 @@ impl LyricsPanel {
             self.draft.confirm_delete = !self.draft.confirm_delete;
         }
 
-        let mut y = top + ICON_BUTTON + 8.0;
+        let mut y = top + side + gap;
         for galley in lines {
             let h = galley.size().y;
             painter.galley(Pos2::new(left, y), galley, t.body);
-            y += h + 3.0;
+            y += h + line_gap;
         }
-        let row = Rect::from_min_size(Pos2::new(left, y + 6.0), Vec2::new(inner, 30.0));
+        let row = Rect::from_min_size(Pos2::new(left, y + gap), Vec2::new(inner, side));
         if let Some(label) = performers {
             self.performers_row(ui, row, &label, singers.is_some(), env, out);
         }
@@ -1416,7 +1407,7 @@ impl LyricsPanel {
                 .max_rect(row)
                 .layout(egui::Layout::right_to_left(Align::Center)),
         );
-        child.spacing_mut().item_spacing.x = 8.0;
+        child.spacing_mut().item_spacing.x = t.px(GAP_S);
         if saved && chip(&mut child, &t, "Remove", false, true).clicked() {
             match env.provider.delete_singers(&self.draft.key) {
                 Ok(()) => {
@@ -1441,9 +1432,7 @@ impl LyricsPanel {
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         }
         child.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-            let text = egui::RichText::new(label)
-                .font(font_light(14.0))
-                .color(t.body);
+            let text = egui::RichText::new(label).font(body_font(&t)).color(t.body);
             // Not selectable, so that a click on the text reaches the card.
             ui.add(egui::Label::new(text).truncate().selectable(false));
         });
@@ -1453,16 +1442,18 @@ impl LyricsPanel {
     fn results_card(&mut self, ui: &mut Ui, height: f32) {
         let t = self.theme;
         card(ui, &t, None, |ui| {
+            let top = ui.cursor().top();
             ui.horizontal(|ui| {
-                section_heading(ui, &t, "RESULTS");
+                heading(ui, &t, "Results");
                 if let Some(outcome) = &self.draft.outcome {
                     let n = outcome.candidates.len();
                     if n > 0 {
-                        ui.label(muted(&t, &n.to_string(), 12.5));
+                        ui.label(muted(&t, &n.to_string(), small_font(&t)));
                     }
                 }
             });
-            let list_height = (height - 2.0 * CARD_PAD - 24.0).max(80.0);
+            let used = ui.cursor().top() - top + 2.0 * card_inset(&t);
+            let list_height = (height - used).max(t.px(MIN_RESULTS_LIST));
             let searching = self.draft.is_searching();
             let outcome = self.draft.outcome.clone();
             let has_entries = self.draft.file.is_some()
@@ -1482,7 +1473,7 @@ impl LyricsPanel {
                 .min_scrolled_height(list_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = t.px(GAP_S);
                     if searching {
                         status_row(ui, &t, "Searching LRCLIB and KuGou…", true);
                     }
@@ -1522,13 +1513,13 @@ impl LyricsPanel {
         outcome: Option<&SearchOutcome>,
     ) {
         let t = self.theme;
-        let painter = ui.painter();
-        painter.rect_filled(rect, 12, t.layer(5));
+        kit::fill_well(ui.painter(), &t, rect);
         let (title, detail) = if searching {
-            let spinner =
-                Rect::from_center_size(rect.center() - Vec2::new(0.0, 22.0), Vec2::splat(32.0));
+            let size = t.px(SPINNER);
+            let above = rect.center() - Vec2::new(0.0, t.px(GAP_S) + size / 2.0);
+            let spinner = Rect::from_center_size(above, Vec2::splat(size));
             egui::Spinner::new()
-                .size(32.0)
+                .size(size)
                 .color(with_alpha(t.accent, 0.9))
                 .paint_at(ui, spinner);
             (String::new(), "Searching LRCLIB and KuGou…".to_owned())
@@ -1562,7 +1553,7 @@ impl LyricsPanel {
             }
         };
         let painter = ui.painter();
-        let width = rect.width() - 64.0;
+        let width = rect.width() - t.px(MESSAGE_ROOM);
         let mut job = LayoutJob {
             wrap: TextWrapping::wrap_at_width(width),
             halign: Align::Center,
@@ -1572,7 +1563,7 @@ impl LyricsPanel {
             job.append(
                 &format!("{title}\n"),
                 0.0,
-                TextFormat::simple(font_bold(17.0), t.heading),
+                TextFormat::simple(control_font(&t), t.heading),
             );
         }
         let detail_color = match outcome {
@@ -1582,11 +1573,11 @@ impl LyricsPanel {
         job.append(
             &detail,
             0.0,
-            TextFormat::simple(font_light(14.0), detail_color),
+            TextFormat::simple(body_font(&t), detail_color),
         );
         let galley = painter.layout_job(job);
         let y = if searching {
-            rect.center().y + 6.0
+            rect.center().y + t.px(GAP_S)
         } else {
             rect.center().y - galley.size().y / 2.0
         };
@@ -1608,7 +1599,8 @@ impl LyricsPanel {
         card(ui, &t, bottom, |ui| {
             let top = ui.cursor().top();
             ui.horizontal(|ui| {
-                section_heading(ui, &t, "EDITOR");
+                ui.set_min_height(t.px(CONTROL_HEIGHT));
+                heading(ui, &t, "Editor");
                 let label = self.draft.selection.as_ref().map_or_else(
                     || "Pick a result or add a file".to_owned(),
                     |s| s.label.clone(),
@@ -1624,55 +1616,53 @@ impl LyricsPanel {
                     if sync.clicked() {
                         self.draft.start_sync();
                     }
-                    ui.add(egui::Label::new(muted(&t, &label, 13.0)).truncate());
+                    ui.add(egui::Label::new(muted(&t, &label, small_font(&t))).truncate());
                 });
             });
-            let status_height = 30.0;
-            let end = bottom.map_or(top + body, |b| b - CARD_PAD - 1.0);
-            let height = (end - ui.cursor().top() - status_height - 10.0).max(120.0);
-            let width = ui.available_width();
-            Frame::new()
-                .fill(t.layer(5))
-                .corner_radius(12)
-                .inner_margin(Margin::same(4))
-                .show(ui, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("lyrics-editor")
-                        .max_height(height - 8.0)
-                        .min_scrolled_height(height - 8.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            TextEdit::multiline(&mut self.draft.editor)
-                                .id(editor_id)
-                                .font(FontId::monospace(13.5))
-                                .text_color(t.text)
-                                .hint_text(
-                                    egui::RichText::new(
-                                        "[00:12.30] Paste or type LRC here, or plain lines",
-                                    )
-                                    .color(with_alpha(t.heading, 0.35)),
+            let status_height = t.px(CONTROL_HEIGHT);
+            let end = bottom.map_or(top + body, |b| b - card_inset(&t));
+            let below = status_height + ui.spacing().item_spacing.y;
+            let height = (end - ui.cursor().top() - below).max(t.px(MIN_EDITOR));
+            let well = kit::well(&t);
+            let size = Vec2::new(ui.available_width(), height) - well.inner_margin.sum();
+            well.show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("lyrics-editor")
+                    .max_height(size.y)
+                    .min_scrolled_height(size.y)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        TextEdit::multiline(&mut self.draft.editor)
+                            .id(editor_id)
+                            .font(mono_font(&t))
+                            .text_color(t.text)
+                            .hint_text(
+                                egui::RichText::new(
+                                    "[00:12.30] Paste or type LRC here, or plain lines",
                                 )
-                                .desired_width(width - 8.0)
-                                .min_size(Vec2::new(width - 8.0, height - 8.0))
-                                .frame(Frame::new().inner_margin(Margin::symmetric(10, 8)))
-                                .show(ui);
-                        });
-                });
+                                .color(with_alpha(t.heading, 0.35)),
+                            )
+                            .desired_width(size.x)
+                            .min_size(size)
+                            .frame(Frame::new().inner_margin(kit::margin(&t, GAP_M, GAP_S)))
+                            .show(ui);
+                    });
+            });
             ui.horizontal(|ui| {
                 ui.set_height(status_height);
                 match editor_summary(&self.draft.editor) {
-                    Some(summary) => ui.label(muted(&t, &summary, 12.5)),
+                    Some(summary) => ui.label(muted(&t, &summary, small_font(&t))),
                     None if self.draft.editor.trim().is_empty() => {
-                        ui.label(muted(&t, "Empty", 12.5))
+                        ui.label(muted(&t, "Empty", small_font(&t)))
                     }
                     None => ui.label(
                         egui::RichText::new("No lyric lines")
-                            .font(font_light(12.5))
+                            .font(small_font(&t))
                             .color(t.warning),
                     ),
                 };
                 if self.draft.edited() {
-                    ui.label(muted(&t, "·  Edited", 12.5));
+                    ui.label(muted(&t, "·  Edited", small_font(&t)));
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let insert = chip(ui, &t, "Insert time", false, env.elapsed.is_some())
@@ -1680,7 +1670,7 @@ impl LyricsPanel {
                     if let (true, Some(elapsed)) = (insert.clicked(), env.elapsed) {
                         self.insert_time(ui.ctx(), editor_id, shown, elapsed);
                     }
-                    position_readout(ui, &t, env.elapsed, 14.0);
+                    position_readout(ui, &t, env.elapsed, mono_font(&t));
                 });
             });
         });
@@ -1710,14 +1700,15 @@ impl LyricsPanel {
     fn footer(&mut self, ui: &mut Ui, env: &Env<'_>, out: &mut Output) {
         let t = self.theme;
         ui.horizontal(|ui| {
-            ui.set_height(egui::Vec2::splat(super::export_panel::PILL_HEIGHT).y);
+            ui.set_height(t.px(ACTION_HEIGHT));
             let pending = self.picker.is_some();
             let label = if pending {
                 "Choosing a file…"
             } else {
                 "Add LRC file"
             };
-            if add_file_button(ui, &t, label, !pending)
+            let icon = Glyph::Plus.painter();
+            if button(ui, &t, Emphasis::Quiet, Some(&icon), label, !pending)
                 .on_hover_text("Pick a .lrc or .txt file, or drop one on the window")
                 .clicked()
             {
@@ -1725,16 +1716,17 @@ impl LyricsPanel {
             }
             let mut save = false;
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, &t, "Save", true, self.draft.can_save())
+                let can = self.draft.can_save();
+                if button(ui, &t, Emphasis::Primary, None, "Save", can)
                     .on_hover_text("Show these lyrics for the song from now on")
                     .clicked()
                 {
                     save = true;
                 }
-                if pill(ui, &t, "Cancel", false, true).clicked() {
+                if button(ui, &t, Emphasis::Secondary, None, "Cancel", true).clicked() {
                     out.close = true;
                 }
-                let search = pill(ui, &t, "Search", false, self.online);
+                let search = button(ui, &t, Emphasis::Secondary, None, "Search", self.online);
                 let search = if self.online {
                     search
                 } else {
@@ -1744,11 +1736,11 @@ impl LyricsPanel {
                     self.search();
                 }
                 if let Some(error) = &self.draft.error {
-                    ui.add_space(8.0);
+                    ui.add_space(t.px(GAP_S));
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(error)
-                                .font(font_light(13.5))
+                                .font(body_font(&t))
                                 .color(t.warning),
                         )
                         .truncate(),
@@ -1791,18 +1783,19 @@ impl LyricsPanel {
         let Some(clock) = self.sync_clock(shown) else {
             return;
         };
+        let gap = t.px(GAP_M);
         self.header(ui, out);
-        ui.add_space(16.0);
+        ui.add_space(t.px(GAP_L));
         self.sync_controls(ui, env, clock);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         self.sync_list(ui, env, clock, list_height, out);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         transport(ui, &t, env, self.draft.song.duration, true, out);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         key_hints(ui, &t, SYNC_LINE_HINTS);
-        ui.add_space(SYNC_HINT_GAP);
+        ui.add_space(t.px(SYNC_HINT_GAP));
         key_hints(ui, &t, SYNC_OTHER_HINTS);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         let Some(sync) = &self.draft.sync else {
             return;
         };
@@ -1829,21 +1822,19 @@ impl LyricsPanel {
         let mut apply = false;
         let mut cancel = false;
         ui.horizontal(|ui| {
-            ui.set_height(super::export_panel::PILL_HEIGHT);
+            ui.set_height(t.px(ACTION_HEIGHT));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                apply = pill(ui, &t, "Apply", true, true)
+                apply = button(ui, &t, Emphasis::Primary, None, "Apply", true)
                     .on_hover_text("Write the times into the editor; Save keeps them")
                     .clicked();
-                cancel = pill(ui, &t, "Cancel", false, true)
+                cancel = button(ui, &t, Emphasis::Secondary, None, "Cancel", true)
                     .on_hover_text("Back to the editor without the times (Esc)")
                     .clicked();
                 if let Some((note, color)) = note {
-                    ui.add_space(8.0);
+                    ui.add_space(t.px(GAP_S));
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(note)
-                                .font(font_light(13.5))
-                                .color(color),
+                            egui::RichText::new(note).font(body_font(&t)).color(color),
                         )
                         .truncate(),
                     );
@@ -1865,7 +1856,7 @@ impl LyricsPanel {
         };
         card(ui, &t, None, |ui| {
             ui.horizontal(|ui| {
-                section_heading(ui, &t, "SYNC");
+                heading(ui, &t, "Sync");
                 let doc = &sync.session.doc;
                 let total = doc.lines.iter().filter(|l| !l.is_gap()).count();
                 let done = doc
@@ -1874,19 +1865,20 @@ impl LyricsPanel {
                     .filter(|l| !l.is_gap() && l.time.is_some())
                     .count();
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(muted(&t, &format!("{done} of {total} lines timed"), 12.5));
+                    let count = format!("{done} of {total} lines timed");
+                    ui.label(muted(&t, &count, small_font(&t)));
                 });
             });
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                position_readout(ui, &t, env.elapsed, 34.0);
-                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = t.px(GAP_S);
+                position_readout(ui, &t, env.elapsed, FontId::monospace(t.px(READOUT)));
+                ui.add_space(t.px(GAP_M - GAP_S));
                 let state = match (env.elapsed, env.playing) {
                     (None, _) => "Not playing",
                     (Some(_), true) => "Playing",
                     (Some(_), false) => "Paused",
                 };
-                ui.label(muted(&t, state, 14.0));
+                ui.label(muted(&t, state, body_font(&t)));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let playing = env.elapsed.is_some();
                     let clear = chip(ui, &t, "Clear", false, sync.session.doc.stamped() > 0)
@@ -1931,7 +1923,7 @@ impl LyricsPanel {
                 .min_scrolled_height(height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = t.px(SYNC_ROW_GAP);
                     let width = ui.available_width();
                     let mut action = None;
                     let count = sync.session.doc.lines.len();
@@ -1983,54 +1975,52 @@ impl LyricsPanel {
 
     fn timing_view(&mut self, ui: &mut Ui, env: &Env<'_>, shown: &Shown, out: &mut Output) {
         let t = self.theme;
+        let gap = t.px(GAP_M);
         self.header(ui, out);
-        ui.add_space(16.0);
+        ui.add_space(t.px(GAP_L));
         self.current_card(ui, env, shown, out);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         let synced = shown.info.as_ref().is_some_and(|i| i.synced);
         let adj = shown.adjustments;
         let mut next = adj;
         card(ui, &t, None, |ui| {
-            section_heading(ui, &t, "TIMING");
+            heading(ui, &t, "Timing");
             live_lines(ui, &t, &shown.state, env.elapsed);
             if !env.lyrics_visible {
                 ui.label(muted(
                     &t,
                     "Lyrics are hidden on the display; press y after closing.",
-                    12.5,
+                    small_font(&t),
                 ));
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            kit::wrapping(ui, &t, |ui| {
                 for &(step, label) in &OFFSET_STEPS[..2] {
                     if chip(ui, &t, label, false, synced).clicked() {
                         next.offset_ms = nudged(adj.offset_ms, step);
                     }
                 }
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(86.0, 30.0), Sense::hover());
+                let size = Vec2::new(t.px(OFFSET_WIDTH), t.px(CONTROL_HEIGHT));
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     fmt_offset(adj.offset_ms),
-                    font_bold(17.0),
-                    if synced {
-                        t.heading
-                    } else {
-                        with_alpha(t.heading, 0.4)
-                    },
+                    control_font(&t),
+                    if synced { t.heading } else { t.disabled_text() },
                 );
                 for &(step, label) in &OFFSET_STEPS[2..] {
                     if chip(ui, &t, label, false, synced).clicked() {
                         next.offset_ms = nudged(adj.offset_ms, step);
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let reset = chip(ui, &t, "Reset", false, adj.offset_ms != 0)
-                        .on_hover_text("Back to the file's own timing");
-                    if reset.clicked() {
-                        next.offset_ms = 0;
-                    }
-                });
+                // At the end of the line, or on the next one when it is full.
+                let spare = ui.available_size_before_wrap().x - kit::chip_width(ui, &t, "Reset");
+                ui.add_space(spare.max(0.0));
+                let reset = chip(ui, &t, "Reset", false, adj.offset_ms != 0)
+                    .on_hover_text("Back to the file's own timing");
+                if reset.clicked() {
+                    next.offset_ms = 0;
+                }
             });
             ui.label(muted(
                 &t,
@@ -2039,9 +2029,8 @@ impl LyricsPanel {
                 } else {
                     "Timing applies to synced lyrics."
                 },
-                12.5,
+                small_font(&t),
             ));
-            ui.add_space(2.0);
             let blocker = stretch_blocker(shown.info.as_deref(), self.draft.song.duration);
             let width = ui.available_width();
             let stretch = switch_cell(
@@ -2065,7 +2054,7 @@ impl LyricsPanel {
             ui.label(muted(
                 &t,
                 "Changes show at once and are kept for this song.",
-                12.5,
+                small_font(&t),
             ));
         });
         if next != adj {
@@ -2073,28 +2062,28 @@ impl LyricsPanel {
                 self.draft.error = Some(format!("Couldn't save the timing: {e}"));
             }
         }
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         transport(ui, &t, env, self.draft.song.duration, false, out);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         key_hints(ui, &t, PLAYBACK_HINTS);
-        ui.add_space(CARD_GAP);
+        ui.add_space(gap);
         ui.horizontal(|ui| {
-            ui.set_height(super::export_panel::PILL_HEIGHT);
+            ui.set_height(t.px(ACTION_HEIGHT));
             if let Some(error) = &self.draft.error {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(error)
-                            .font(font_light(13.5))
+                            .font(body_font(&t))
                             .color(t.warning),
                     )
                     .truncate(),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, &t, "Done", true, true).clicked() {
+                if button(ui, &t, Emphasis::Primary, None, "Done", true).clicked() {
                     out.close = true;
                 }
-                if pill(ui, &t, "Back", false, true).clicked() {
+                if button(ui, &t, Emphasis::Secondary, None, "Back", true).clicked() {
                     self.draft.timing = false;
                 }
             });
@@ -2108,9 +2097,9 @@ impl LyricsPanel {
 /// The previous, active and next lyric lines at the playback position, with their times.
 fn live_lines(ui: &mut Ui, t: &PanelTheme, state: &LyricsState, elapsed: Option<Duration>) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 112.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, t.px(LIVE_HEIGHT)), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 12, t.layer(5));
+    kit::fill_well(painter, t, rect);
     let lines = match state {
         LyricsState::Found(l) => match l.as_ref() {
             Lyrics::Synced(lines) if !lines.is_empty() => Some((l, lines)),
@@ -2128,7 +2117,7 @@ fn live_lines(ui: &mut Ui, t: &PanelTheme, state: &LyricsState, elapsed: Option<
             rect.center(),
             Align2::CENTER_CENTER,
             message,
-            font_light(14.0),
+            body_font(t),
             with_alpha(t.heading, 0.5),
         );
         return;
@@ -2137,22 +2126,23 @@ fn live_lines(ui: &mut Ui, t: &PanelTheme, state: &LyricsState, elapsed: Option<
         return;
     };
     let current = lyrics.current_line(elapsed);
-    let text_left = rect.left() + 64.0;
-    let text_width = rect.right() - 14.0 - text_left;
+    let pad = t.px(GAP_M);
+    let text_left = rect.left() + t.px(LIVE_TEXT);
+    let text_width = rect.right() - pad - text_left;
     let rows: [(Option<usize>, bool); 3] = [
         (current.and_then(|i| i.checked_sub(1)), false),
         (current, true),
         (current.map_or(Some(0), |i| Some(i + 1)), false),
     ];
     for (row, (index, active)) in rows.into_iter().enumerate() {
-        let y = rect.top() + 22.0 + row as f32 * 34.0;
+        let y = rect.top() + t.px(LIVE_FIRST + row as f32 * LIVE_STEP);
         let Some(line) = index.and_then(|i| lines.get(i)) else {
             if active {
                 painter.text(
                     Pos2::new(text_left, y),
                     Align2::LEFT_CENTER,
                     "• • •",
-                    font_bold(16.0),
+                    control_font(t),
                     with_alpha(t.heading, 0.6),
                 );
             }
@@ -2163,15 +2153,15 @@ fn live_lines(ui: &mut Ui, t: &PanelTheme, state: &LyricsState, elapsed: Option<
             text => text,
         };
         let (font, color) = if active {
-            (font_bold(17.0), t.heading)
+            (control_font(t), t.heading)
         } else {
-            (font_light(14.0), with_alpha(t.heading, 0.45))
+            (body_font(t), with_alpha(t.heading, 0.45))
         };
         painter.text(
-            Pos2::new(rect.left() + 14.0, y),
+            Pos2::new(rect.left() + pad, y),
             Align2::LEFT_CENTER,
             fmt_time(line.time),
-            font_light(12.5),
+            small_font(t),
             if active {
                 t.accent
             } else {
@@ -2208,9 +2198,10 @@ fn transport(
         }
     };
     ui.horizontal(|ui| {
-        ui.set_height(TRANSPORT_HEIGHT);
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (rect, response) = hit(ui, Vec2::splat(TRANSPORT_HEIGHT), live);
+        let (side, gap) = (t.px(CONTROL_HEIGHT), t.px(GAP_S));
+        ui.set_height(side);
+        ui.spacing_mut().item_spacing.x = gap;
+        let (rect, response) = hit(ui, Vec2::splat(side), live);
         paint_play_button(ui, t, rect, &response, env.playing, live);
         let label = if env.playing { "Pause" } else { "Play" };
         if response
@@ -2229,11 +2220,11 @@ fn transport(
                     .push(Command::SeekTo(seek_target(e, step, forward, duration)));
             }
         }
-        ui.add_space(8.0);
+        ui.add_space(gap);
 
         // The times' places are taken first and painted after the bar, which decides the
         // position they show while it is dragged.
-        let font = FontId::monospace(13.5);
+        let font = mono_font(t);
         let painter = ui.painter();
         let measure = |text: &str| {
             painter
@@ -2245,14 +2236,13 @@ fn transport(
         let elapsed_width = measure("00:00.00");
         let total_width = measure(&total);
         let (elapsed_rect, _) =
-            ui.allocate_exact_size(Vec2::new(elapsed_width, TRANSPORT_HEIGHT), Sense::hover());
-        ui.add_space(8.0);
-        let bar_width = (ui.available_width() - total_width - 8.0 - 2.0 * 6.0).max(40.0);
-        let (bar_rect, _) =
-            ui.allocate_exact_size(Vec2::new(bar_width, TRANSPORT_HEIGHT), Sense::hover());
-        ui.add_space(8.0);
-        let (total_rect, _) =
-            ui.allocate_exact_size(Vec2::new(total_width, TRANSPORT_HEIGHT), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(elapsed_width, side), Sense::hover());
+        ui.add_space(gap);
+        let bar_width =
+            (ui.available_width() - total_width - 2.0 * gap).max(t.px(MIN_TRANSPORT_BAR));
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_width, side), Sense::hover());
+        ui.add_space(gap);
+        let (total_rect, _) = ui.allocate_exact_size(Vec2::new(total_width, side), Sense::hover());
 
         let length = duration.filter(|d| !d.is_zero());
         let progress = match (env.elapsed, length) {
@@ -2261,21 +2251,22 @@ fn transport(
         };
         let track = Rect::from_center_size(
             bar_rect.center(),
-            Vec2::new(bar_rect.width(), TRANSPORT_TRACK),
+            Vec2::new(bar_rect.width(), t.px(TRANSPORT_TRACK)),
         );
         let ink = Ink {
             text: t.accent,
             soft: t.body,
             track: t.layer(30),
         };
-        let bar = seek_bar(
+        let bar = seek_input(
             ui,
             Id::unique("lyrics-transport-seek"),
             track,
+            TRANSPORT_REACH * t.scale,
             progress,
             live && length.is_some(),
-            &ink,
         );
+        paint_seek_bar(ui.painter(), track, bar.shown, bar.hover, &ink);
         let target = |fraction: f32| length.map(|d| clamp_seek(d.mul_f32(fraction), duration));
         if let Some(to) = bar.seek.and_then(target) {
             out.commands.push(Command::SeekTo(to));
@@ -2316,41 +2307,35 @@ fn paint_play_button(
     playing: bool,
     enabled: bool,
 ) {
-    let mut painter = ui.painter().clone();
-    if !enabled {
-        painter.multiply_opacity(0.35);
-    }
-    let hovered = enabled && response.hovered();
+    let painter = ui.painter();
     let pressed = enabled && response.is_pointer_button_down_on();
     let r = rect.width() / 2.0 * if pressed { 0.92 } else { 1.0 };
-    painter.circle_filled(
-        rect.center(),
-        r,
-        with_alpha(t.accent, if hovered { 1.0 } else { 0.9 }),
-    );
+    let (fill, color) = if enabled {
+        let alpha = if response.hovered() { 1.0 } else { 0.9 };
+        (with_alpha(t.accent, alpha), t.on_accent)
+    } else {
+        (t.disabled_fill(true), t.disabled_text())
+    };
+    painter.circle_filled(rect.center(), r, fill);
     let icon = if playing { Icon::Pause } else { Icon::Play };
     // The play triangle sits a little right of centre to look centred.
-    let nudge = if playing { 0.0 } else { 1.0 };
+    let nudge = if playing { 0.0 } else { t.px(1.0) };
     paint_icon(
-        &painter,
+        painter,
         icon,
         rect.center() + Vec2::new(nudge, 0.0),
         r * 0.85,
-        t.on_accent,
+        color,
     );
 }
 
 /// The playback position as `mm:ss.xx` in monospace, or blanks when the song isn't playing.
-fn position_readout(ui: &mut Ui, t: &PanelTheme, elapsed: Option<Duration>, size: f32) {
+fn position_readout(ui: &mut Ui, t: &PanelTheme, elapsed: Option<Duration>, font: FontId) {
     let (text, color) = match elapsed {
         Some(e) => (fmt_position(e), t.heading),
         None => (NO_TIME.to_owned(), with_alpha(t.heading, 0.35)),
     };
-    ui.label(
-        egui::RichText::new(text)
-            .font(FontId::monospace(size))
-            .color(color),
-    );
+    ui.label(egui::RichText::new(text).font(font).color(color));
 }
 
 /// What a sync row shows.
@@ -2385,53 +2370,44 @@ fn sync_row(
     width: f32,
     live: bool,
 ) -> (Rect, Option<RowAction>) {
-    let (rect, response) = hit(ui, Vec2::new(width, SYNC_ROW), true);
+    let (rect, response) = hit(ui, Vec2::new(width, t.px(SYNC_ROW)), true);
     let response = response.on_hover_text("Stamp this line next");
     let painter = ui.painter().clone();
     let hovered = ui.rect_contains_pointer(rect);
     let mut action = response.clicked().then_some(RowAction::Select);
 
+    let radius = t.px(CONTROL_RADIUS);
     if row.next {
         painter.rect(
             rect,
-            10,
+            radius,
             t.wash(22),
-            Stroke::new(1.5, with_alpha(t.accent, 0.9)),
+            Stroke::new(t.px(1.5), with_alpha(t.accent, 0.9)),
             StrokeKind::Inside,
         );
     } else if hovered {
-        painter.rect_filled(rect, 10, t.layer(10));
+        painter.rect_filled(rect, radius, t.layer(10));
     }
     if row.active {
         let bar = Rect::from_center_size(
-            Pos2::new(rect.left() + 5.0, rect.center().y),
-            Vec2::new(3.0, SYNC_ROW - 16.0),
+            Pos2::new(rect.left() + t.px(5.0), rect.center().y),
+            Vec2::new(t.px(3.0), t.px(SYNC_ROW - 16.0)),
         );
-        painter.rect_filled(bar, 1.5, t.accent);
+        painter.rect_filled(bar, bar.width() / 2.0, t.accent);
     }
 
     // Time: seeks to just before the line.
     let time_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 12.0, rect.top() + 5.0),
-        Vec2::new(TIME_COLUMN - 12.0, SYNC_ROW - 10.0),
+        rect.min + Vec2::new(t.px(GAP_M), (rect.height() - t.px(CONTROL_HEIGHT)) / 2.0),
+        Vec2::new(t.px(TIME_COLUMN - GAP_M), t.px(CONTROL_HEIGHT)),
     );
     let seekable = live && row.time.is_some();
-    let time_sense = if seekable {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let mut time_resp = ui.interact(
-        time_rect,
-        Id::unique(("lyrics-sync-time", row.index)),
-        time_sense,
-    );
+    let time_id = Id::unique(("lyrics-sync-time", row.index));
+    let mut time_resp = hit_at(ui, time_rect, time_id, seekable);
     if seekable {
-        time_resp = time_resp
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Play from 1 s before this line");
+        time_resp = time_resp.on_hover_text("Play from 1 s before this line");
         if time_resp.hovered() {
-            painter.rect_filled(time_rect, 8, t.layer(18));
+            painter.rect_filled(time_rect, radius, t.layer(18));
         }
         if time_resp.clicked() {
             action = Some(RowAction::Seek);
@@ -2454,80 +2430,48 @@ fn sync_row(
         time_rect.center(),
         Align2::CENTER_CENTER,
         time_text,
-        FontId::monospace(14.0),
+        mono_font(t),
         time_color,
     );
 
     // Buttons from the right: stamp now, +, −.
     let controls = hovered || row.next;
-    let mut right = rect.right() - 8.0;
+    let mut right = rect.right() - t.px(GAP_S);
     if controls {
-        let mut button = |id: &str, enabled: bool| {
-            let r = Rect::from_min_size(
-                Pos2::new(right - NUDGE_SIZE, rect.center().y - NUDGE_SIZE / 2.0),
-                Vec2::splat(NUDGE_SIZE),
-            );
-            right -= NUDGE_SIZE + 4.0;
-            let sense = if enabled {
-                Sense::click()
-            } else {
-                Sense::hover()
-            };
-            let mut resp = ui.interact(r, Id::unique((id, row.index)), sense);
-            if enabled {
-                resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            }
-            (r, resp)
+        let side = Vec2::splat(t.px(CONTROL_HEIGHT));
+        let mut button = |id: &str, icon: kit::PaintIcon<'_>, tip: &str, enabled: bool| {
+            let r = Align2::RIGHT_CENTER.anchor_size(Pos2::new(right, rect.center().y), side);
+            right = r.left() - t.px(GAP_S);
+            kit::nudge(ui, t, r, Id::unique((id, row.index)), icon, enabled)
+                .on_hover_text(tip)
+                .clicked()
         };
-        let (r, stamp) = button("sync-stamp", live);
-        let stamp = stamp.on_hover_text("Set to the playback position");
-        let mut p = painter.clone();
-        if !live {
-            p.multiply_opacity(0.35);
-        }
-        p.rect_filled(r, 8, t.wash(if live && stamp.hovered() { 36 } else { 20 }));
-        paint_glyph(
-            &p,
-            Glyph::Timer,
-            Rect::from_center_size(r.center(), Vec2::splat(17.0)),
-            t.heading,
-        );
-        if stamp.clicked() {
+        let timer = Glyph::Timer.painter();
+        if button("sync-stamp", &timer, "Set to the playback position", live) {
             action = Some(RowAction::StampNow);
         }
         let timed = row.time.is_some();
-        for (text, ms) in [("+", LINE_NUDGE_MS), ("−", -LINE_NUDGE_MS)] {
-            let (r, resp) = button(if ms > 0 { "sync-later" } else { "sync-earlier" }, timed);
-            let resp = resp.on_hover_text(if ms > 0 {
-                "0.1 s later"
-            } else {
-                "0.1 s earlier"
-            });
-            let mut p = painter.clone();
-            if !timed {
-                p.multiply_opacity(0.35);
-            }
-            paint_nudge(&p, t, r, text, timed && resp.hovered());
-            if resp.clicked() {
-                action = Some(RowAction::Nudge(ms));
-            }
+        if button("sync-later", &kit::paint_plus, "0.1 s later", timed) {
+            action = Some(RowAction::Nudge(LINE_NUDGE_MS));
         }
-        right -= 6.0;
+        if button("sync-earlier", &kit::paint_minus, "0.1 s earlier", timed) {
+            action = Some(RowAction::Nudge(-LINE_NUDGE_MS));
+        }
     }
 
     // Text.
     let gap = row.text.trim().is_empty();
     let text = if gap { "• • •" } else { row.text };
     let (font, color) = if row.active {
-        (font_bold(15.5), t.accent)
+        (control_font(t), t.accent)
     } else if gap {
-        (font_bold(14.0), with_alpha(t.heading, 0.45))
+        (control_font(t), with_alpha(t.heading, 0.45))
     } else if row.time.is_some() || row.next {
-        (font_light(15.0), t.heading)
+        (body_font(t), t.heading)
     } else {
-        (font_light(15.0), with_alpha(t.heading, 0.6))
+        (body_font(t), with_alpha(t.heading, 0.6))
     };
-    let left = rect.left() + TIME_COLUMN + 10.0;
+    let left = rect.left() + t.px(TIME_COLUMN + GAP_M);
     let galley = one_line(&painter, text, font, color, right - left);
     painter.galley(
         Pos2::new(left, rect.center().y - galley.size().y / 2.0),
@@ -2565,21 +2509,23 @@ const PLAYBACK_HINTS: &Hints = &[
 /// A centred row of outlined key caps with what they do.
 fn key_hints(ui: &mut Ui, t: &PanelTheme, hints: &Hints) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, t.px(HINT_HEIGHT)), Sense::hover());
     let painter = ui.painter();
+    let (group_gap, cap_gap, text_gap) = (t.px(GAP_L), t.px(HINT_CAP_GAP), t.px(2.0));
     // Laid out once to centre the row.
     let measure = |painter: &Painter| {
         let mut x = 0.0;
         for (i, (caps, label)) in hints.iter().enumerate() {
             if i > 0 {
-                x += 18.0;
+                x += group_gap;
             }
             for cap in caps.iter() {
-                x += paint_key_cap(painter, t, cap, Pos2::new(-10_000.0, -10_000.0), 1.0) + 4.0;
+                let off = Pos2::new(-10_000.0, -10_000.0);
+                x += paint_key_cap(painter, t, cap, off, t.scale) + cap_gap;
             }
-            x += 2.0
+            x += text_gap
                 + painter
-                    .layout_no_wrap((*label).to_owned(), font_light(13.0), t.body)
+                    .layout_no_wrap((*label).to_owned(), small_font(t), t.body)
                     .size()
                     .x;
         }
@@ -2590,16 +2536,16 @@ fn key_hints(ui: &mut Ui, t: &PanelTheme, hints: &Hints) {
     let mid = rect.center().y;
     for (i, (caps, label)) in hints.iter().enumerate() {
         if i > 0 {
-            x += 18.0;
+            x += group_gap;
         }
         for cap in caps.iter() {
-            x += paint_key_cap(painter, t, cap, Pos2::new(x, mid), 1.0) + 4.0;
+            x += paint_key_cap(painter, t, cap, Pos2::new(x, mid), t.scale) + cap_gap;
         }
-        x += 2.0;
-        let galley = painter.layout_no_wrap((*label).to_owned(), font_light(13.0), t.body);
+        x += text_gap;
+        let galley = painter.layout_no_wrap((*label).to_owned(), small_font(t), t.body);
         let w = galley.size().x;
         painter.galley(
-            Pos2::new(x, mid - galley.size().y / 2.0 + 1.0),
+            Pos2::new(x, mid - galley.size().y / 2.0 + t.px(1.0)),
             galley,
             t.body,
         );
@@ -2611,22 +2557,23 @@ fn key_hints(ui: &mut Ui, t: &PanelTheme, hints: &Hints) {
 fn status_row(ui: &mut Ui, t: &PanelTheme, text: &str, spinner: bool) {
     ui.horizontal(|ui| {
         if spinner {
-            ui.add(egui::Spinner::new().size(16.0).color(t.accent));
+            ui.add(egui::Spinner::new().size(t.px(GAP_L)).color(t.accent));
         }
-        ui.label(muted(t, text, 13.5));
+        ui.label(muted(t, text, body_font(t)));
     });
 }
 
 /// Provider failures and the instrumental flag above a list of results.
 fn notes(ui: &mut Ui, t: &PanelTheme, outcome: &SearchOutcome) {
     if outcome.instrumental {
-        ui.label(muted(t, "LRCLIB lists this song as an instrumental.", 13.0));
+        let text = "LRCLIB lists this song as an instrumental.";
+        ui.label(muted(t, text, small_font(t)));
     }
     for failure in &outcome.failures {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(format!("{} failed: {}", failure.provider, failure.message))
-                    .font(font_light(13.0))
+                    .font(small_font(t))
                     .color(t.warning),
             )
             .truncate(),
@@ -2690,7 +2637,7 @@ fn file_card(ui: &mut Ui, t: &PanelTheme, file: &Imported, selected: bool) -> Re
         t,
         selected,
         EntryText {
-            badge: "FILE",
+            badge: "File",
             kind,
             tag: None,
             name: file.name.clone(),
@@ -2711,24 +2658,27 @@ struct EntryText {
 
 fn entry_card(ui: &mut Ui, t: &PanelTheme, selected: bool, e: EntryText) -> Response {
     let width = ui.available_width();
-    let inner = width - 2.0 * ENTRY_PAD;
+    let pad = card_inset(t);
+    let (gap, line_gap) = (t.px(GAP_S), t.px(LINE_GAP));
+    let inner = width - 2.0 * pad;
     let painter = ui.painter().clone();
-    let badge = painter.layout_no_wrap(e.badge.into(), font_bold(11.0), t.on_accent);
-    let kind = painter.layout_no_wrap(e.kind.into(), font_light(13.0), t.body);
+    let badge_font = font_bold(small_font(t).size);
+    let badge = painter.layout_no_wrap(e.badge.into(), badge_font, t.on_accent);
+    let kind = painter.layout_no_wrap(e.kind.into(), small_font(t), t.body);
     let tag = e.tag.map(|(text, color)| {
         (
-            painter.layout_no_wrap(text.into(), font_light(13.0), color),
+            painter.layout_no_wrap(text.into(), small_font(t), color),
             color,
         )
     });
     let side = e
         .side
-        .map(|(text, color)| (painter.layout_no_wrap(text, font_light(13.0), color), color));
-    let side_width = side.as_ref().map_or(0.0, |(g, _)| g.size().x + 12.0);
+        .map(|(text, color)| (painter.layout_no_wrap(text, small_font(t), color), color));
+    let side_width = side.as_ref().map_or(0.0, |(g, _)| g.size().x + t.px(GAP_M));
     let name = one_line(
         &painter,
         &e.name,
-        font_bold(15.0),
+        control_font(t),
         t.heading,
         inner - side_width,
     );
@@ -2739,57 +2689,57 @@ fn entry_card(ui: &mut Ui, t: &PanelTheme, selected: bool, e: EntryText) -> Resp
             one_line(
                 &painter,
                 l,
-                font_light(13.5),
+                body_font(t),
                 with_alpha(t.heading, 0.55),
                 inner,
             )
         })
         .collect();
-    let row1 = 20.0;
+    let row1 = t.px(BADGE_HEIGHT);
     let row2 = name.size().y;
-    let lines_height: f32 = lines.iter().map(|g| g.size().y + 2.0).sum();
-    let height = 2.0 * ENTRY_PAD + row1 + 6.0 + row2 + 6.0 + lines_height;
+    let lines_height: f32 = lines.iter().map(|g| g.size().y + line_gap).sum();
+    let height = 2.0 * pad + row1 + gap + row2 + gap + lines_height;
     let (rect, response) = hit(ui, Vec2::new(width, height), true);
     paint_entry(ui, t, rect, &response, selected);
 
-    let left = rect.left() + ENTRY_PAD;
-    let mut y = rect.top() + ENTRY_PAD;
-    let badge_rect =
-        Rect::from_min_size(Pos2::new(left, y), Vec2::new(badge.size().x + 14.0, row1));
+    let left = rect.left() + pad;
+    let mut y = rect.top() + pad;
+    let badge_size = Vec2::new(badge.size().x + 2.0 * gap, row1);
+    let badge_rect = Rect::from_min_size(Pos2::new(left, y), badge_size);
     painter.rect_filled(badge_rect, row1 / 2.0, with_alpha(t.accent, 0.85));
     painter.galley(badge_rect.center() - badge.size() / 2.0, badge, t.on_accent);
     painter.galley(
-        Pos2::new(badge_rect.right() + 10.0, y + (row1 - kind.size().y) / 2.0),
+        Pos2::new(badge_rect.right() + gap, y + (row1 - kind.size().y) / 2.0),
         kind,
         t.body,
     );
     if let Some((tag, color)) = tag {
         painter.galley(
             Pos2::new(
-                rect.right() - ENTRY_PAD - tag.size().x,
+                rect.right() - pad - tag.size().x,
                 y + (row1 - tag.size().y) / 2.0,
             ),
             tag,
             color,
         );
     }
-    y += row1 + 6.0;
+    y += row1 + gap;
     painter.galley(Pos2::new(left, y), name, t.heading);
     if let Some((side, color)) = side {
         painter.galley(
             Pos2::new(
-                rect.right() - ENTRY_PAD - side.size().x,
+                rect.right() - pad - side.size().x,
                 y + (row2 - side.size().y) / 2.0,
             ),
             side,
             color,
         );
     }
-    y += row2 + 6.0;
+    y += row2 + gap;
     for galley in lines {
         let h = galley.size().y;
         painter.galley(Pos2::new(left, y), galley, t.heading);
-        y += h + 2.0;
+        y += h + line_gap;
     }
     response
 }
@@ -2805,11 +2755,11 @@ fn paint_entry(ui: &Ui, t: &PanelTheme, rect: Rect, response: &Response, selecte
         t.layer(if hovered { 14 } else { 7 })
     };
     let stroke = if selected {
-        Stroke::new(1.5, with_alpha(t.accent, 0.9))
+        Stroke::new(t.px(1.5), with_alpha(t.accent, 0.9))
     } else {
-        Stroke::new(1.0, t.layer(12))
+        kit::hairline(t, t.layer(12))
     };
-    painter.rect(rect, 14, fill, stroke, StrokeKind::Inside);
+    painter.rect(rect, t.px(CARD_RADIUS), fill, stroke, StrokeKind::Inside);
 }
 
 /// Text on one line, cut with an ellipsis at `width`.
@@ -2832,57 +2782,31 @@ fn one_line(
     painter.layout_job(job)
 }
 
-/// "Add LRC file" with a plus in a circle, as a borderless button.
-fn add_file_button(ui: &mut Ui, t: &PanelTheme, text: &str, enabled: bool) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font_bold(15.0), t.heading);
-    let size = Vec2::new(galley.size().x + 52.0, super::export_panel::PILL_HEIGHT);
-    let (rect, response) = hit(ui, size, enabled);
-    let mut painter = ui.painter().clone();
-    if !enabled {
-        painter.multiply_opacity(0.5);
-    }
-    if enabled && response.hovered() {
-        painter.rect_filled(rect, rect.height() / 2.0, t.layer(14));
-    }
-    let icon = Rect::from_center_size(
-        Pos2::new(rect.left() + 22.0, rect.center().y),
-        Vec2::splat(22.0),
-    );
-    paint_glyph(&painter, Glyph::Plus, icon, t.text);
-    painter.galley(
-        Pos2::new(icon.right() + 10.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        t.heading,
-    );
-    response
-}
-
 /// Darkens the panel and asks for the file while lyrics files are dragged over the window.
 fn drop_hint(ctx: &egui::Context, t: &PanelTheme, rect: Rect) {
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("lyrics-drop")));
     painter.rect(
         rect,
-        20,
+        t.px(WINDOW_RADIUS),
         with_alpha(t.card(), 0.94),
-        Stroke::new(2.0, with_alpha(t.accent, 0.9)),
+        Stroke::new(t.px(2.0), with_alpha(t.accent, 0.9)),
         StrokeKind::Inside,
     );
-    let icon = Rect::from_center_size(rect.center() - Vec2::new(0.0, 30.0), Vec2::splat(40.0));
+    let below = |y: f32| rect.center() + Vec2::new(0.0, t.px(y));
+    let icon = Rect::from_center_size(below(-30.0), Vec2::splat(t.px(40.0)));
     paint_glyph(&painter, Glyph::Plus, icon, t.accent);
     painter.text(
-        rect.center() + Vec2::new(0.0, 16.0),
+        below(16.0),
         Align2::CENTER_TOP,
         "Drop to add lyrics",
-        font_bold(22.0),
+        title_font(t),
         t.heading,
     );
     painter.text(
-        rect.center() + Vec2::new(0.0, 48.0),
+        below(48.0),
         Align2::CENTER_TOP,
         ".lrc or .txt",
-        font_light(14.0),
+        body_font(t),
         t.muted,
     );
 }
@@ -2892,7 +2816,6 @@ fn drop_hint(ctx: &egui::Context, t: &PanelTheme, rect: Rect) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Glyph {
-    Close,
     /// An arrow pointing down-left onto a line: fill the field from the song.
     Fill,
     Copy,
@@ -2904,35 +2827,11 @@ enum Glyph {
     Plus,
 }
 
-/// An icon button over `rect`: a soft circle on hover, an accent wash when `on`.
-fn paint_icon_button(
-    ui: &Ui,
-    t: &PanelTheme,
-    glyph: Glyph,
-    rect: Rect,
-    response: &Response,
-    on: bool,
-) {
-    paint_icon_on(ui.painter(), t, glyph, rect, response.hovered(), on);
-}
-
-fn paint_icon_on(
-    painter: &Painter,
-    t: &PanelTheme,
-    glyph: Glyph,
-    rect: Rect,
-    hovered: bool,
-    on: bool,
-) {
-    let r = rect.width().min(rect.height()) / 2.0;
-    if on {
-        painter.circle_filled(rect.center(), r, t.wash(if hovered { 60 } else { 44 }));
-    } else if hovered {
-        painter.circle_filled(rect.center(), r, t.layer(22));
+impl Glyph {
+    /// What the kit's buttons draw the icon with.
+    fn painter(self) -> impl Fn(&Painter, Rect, Color32) {
+        move |painter, rect, color| paint_glyph(painter, self, rect, color)
     }
-    let color = if on || hovered { t.heading } else { t.text };
-    let icon = Rect::from_center_size(rect.center(), Vec2::splat(r * 1.15));
-    paint_glyph(painter, glyph, icon, color);
 }
 
 /// Paints an outlined icon filling `rect`.
@@ -2941,10 +2840,6 @@ fn paint_glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
     let p = |x: f32, y: f32| rect.min + Vec2::new(x, y) * u;
     let stroke = Stroke::new((1.6 * u).max(1.0), color);
     match glyph {
-        Glyph::Close => {
-            painter.line_segment([p(5.5, 5.5), p(14.5, 14.5)], stroke);
-            painter.line_segment([p(5.5, 14.5), p(14.5, 5.5)], stroke);
-        }
         Glyph::Fill => {
             painter.line_segment([p(4.0, 17.0), p(16.0, 17.0)], stroke);
             painter.line_segment([p(5.5, 13.5), p(14.5, 4.5)], stroke);
@@ -3528,6 +3423,8 @@ mod tests {
         provider: LyricsProvider,
         toasts: super::super::toasts::Toasts,
         dir: std::path::PathBuf,
+        /// The playback position, while the song is playing.
+        elapsed: Option<Duration>,
     }
 
     /// What a frame drew and asked for.
@@ -3575,6 +3472,7 @@ mod tests {
                 provider,
                 toasts: Default::default(),
                 dir,
+                elapsed: None,
             };
             // The first frame only measures the panel.
             bench.frame(0.0, vec![]);
@@ -3582,8 +3480,14 @@ mod tests {
         }
 
         fn frame(&mut self, time: f64, events: Vec<Event>) -> Drawn {
+            self.frame_in(Vec2::new(1400.0, 1000.0), time, events)
+        }
+
+        /// A frame in a window of size `window`.
+        fn frame_in(&mut self, window: Vec2, time: f64, events: Vec<Event>) -> Drawn {
+            let theme = PanelTheme::new(&Default::default(), false, window);
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
                 time: Some(time),
                 events,
                 ..Default::default()
@@ -3591,17 +3495,17 @@ mod tests {
             let mut output = self.ctx.run_ui(input, |ui| {
                 let env = Env {
                     provider: &self.provider,
-                    elapsed: None,
+                    elapsed: self.elapsed,
                     dock_right: false,
                     lyrics_visible: true,
                     playing: false,
                 };
                 let ctx = ui.ctx().clone();
-                let out = self.panel.show(&ctx, &PanelTheme::PLAIN, &env);
+                let out = self.panel.show(&ctx, &theme, &env);
                 for toast in out.toasts {
                     self.toasts.push(toast);
                 }
-                self.toasts.show(&ctx, None);
+                self.toasts.show(&ctx, &theme, None);
             });
             output.textures_delta.clear();
             let root = &output.viewport_output[&egui::ViewportId::ROOT];
@@ -3785,6 +3689,80 @@ mod tests {
         assert!(b.panel.draft.is_selected(Entry::File));
         b.click(2.0, "Signed by the song's artist");
         assert!(b.panel.draft.is_selected(Entry::Current));
+    }
+
+    #[test]
+    fn a_window_twice_as_large_has_everything_twice_as_large() {
+        for view in ["editor", "timing", "sync"] {
+            let texts = |window: Vec2| {
+                let mut b = Bench::new("scale");
+                b.elapsed = Some(Duration::from_millis(2500));
+                match view {
+                    "timing" => b.panel.draft.timing = true,
+                    "sync" => b.panel.draft.start_sync(),
+                    _ => {}
+                }
+                for i in 0..5 {
+                    b.frame_in(window, f64::from(i), vec![]);
+                }
+                b.frame_in(window, 9.0, vec![]).texts
+            };
+            let small = texts(Vec2::new(1920.0, 1080.0));
+            let large = texts(Vec2::new(3840.0, 2160.0));
+            assert_eq!(small.len(), large.len(), "{view}");
+            for ((text, a), (_, b)) in small.iter().zip(&large) {
+                // Laid out off the screen first, only for its size.
+                if a.left() < 0.0 {
+                    continue;
+                }
+                // Whole pixels and the hinting of the font leave small differences.
+                let off = b.center() - 2.0 * a.center().to_vec2();
+                assert!(off.to_vec2().length() < 6.0, "{view} {text} {off:?}");
+                let taller = b.height() - 2.0 * a.height();
+                let lines = text.lines().count().max(1) as f32;
+                assert!(taller.abs() < 3.0 * lines, "{view} {text} {taller}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_timing_steps_and_reset_share_a_line_at_every_scale() {
+        for step in 0..=27 {
+            let window = Vec2::new(16.0, 9.0) * (120.0 + 4.7 * step as f32);
+            let mut b = Bench::new("steps");
+            b.panel.draft.timing = true;
+            for i in 0..5 {
+                b.frame_in(window, f64::from(i), vec![]);
+            }
+            let texts = b.frame_in(window, 9.0, vec![]).texts;
+            let line = |text: &str| {
+                let found = texts.iter().find(|(t, r)| t == text && r.left() >= 0.0);
+                found.expect(text).1.center().y
+            };
+            assert!((line("Reset") - line("+0.5 s")).abs() < 1.0, "{window:?}");
+        }
+    }
+
+    #[test]
+    fn everything_is_on_the_layout_grid_at_every_scale() {
+        let windows = (0..=9).map(|i| Vec2::new(16.0, 9.0) * (120.0 + 14.1 * i as f32));
+        for window in windows.chain([Vec2::new(909.3, 998.7)]) {
+            for view in ["editor", "timing", "sync"] {
+                let mut b = Bench::new("grid");
+                b.elapsed = Some(Duration::from_millis(2500));
+                match view {
+                    "timing" => b.panel.draft.timing = true,
+                    "sync" => b.panel.draft.start_sync(),
+                    _ => {}
+                }
+                for i in 0..3 {
+                    // What egui writes over a widget that is off its grid.
+                    let texts = b.frame_in(window, f64::from(i), vec![]).texts;
+                    let off = texts.iter().find(|(text, _)| text == "Unaligned");
+                    assert!(off.is_none(), "{view} {window:?} {off:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -4091,7 +4069,7 @@ mod snapshot {
             artist_colours: false,
             switch: None,
         };
-        let theme = PanelTheme::new(&art.scheme(), true);
+        let theme = PanelTheme::new(&art.scheme(), true, Vec2::new(w as f32, h as f32));
         let mut toasts = Toasts::default();
         let mut pixels = Vec::new();
         for i in 0..20 {
@@ -4143,7 +4121,7 @@ mod snapshot {
                             .unwrap_or(Rect::NOTHING);
                         drop_hint(&ctx, &theme, rect);
                     }
-                    toasts.show(&ctx, None);
+                    toasts.show(&ctx, &theme, None);
                 })
                 .expect("frame");
             pixels = px.to_vec();

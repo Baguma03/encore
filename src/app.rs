@@ -808,9 +808,11 @@ impl App {
         }
     }
 
-    /// Colours of the panels, following the album colours and their cross-fade.
-    fn panel_theme(&self) -> PanelTheme {
-        PanelTheme::new(&self.art_view().scheme(), self.tint)
+    /// Colours and scale of the panels, following the album colours with their cross-fade and
+    /// the size of the window.
+    fn panel_theme(&self, ctx: &egui::Context) -> PanelTheme {
+        let window = ctx.content_rect().size();
+        PanelTheme::new(&self.art_view().scheme(), self.tint, window)
     }
 
     /// Everything the layout draws but the notes, which depend on the rest.
@@ -984,7 +986,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::no_frame().show(ui, |ui| self.draw_layout(ui, &state, &lyrics));
         // Clicking the overlay closes it.
-        let theme = self.panel_theme();
+        let theme = self.panel_theme(&ctx);
         if ui::shortcuts::draw(&ctx, self.show_shortcuts, &theme) {
             self.show_shortcuts = false;
         }
@@ -997,7 +999,7 @@ impl eframe::App for App {
         self.show_lyrics_panel(&ctx, &theme, &state);
         self.poll_exports(&ctx);
         let progress = self.export_progress();
-        if self.toasts.show(&ctx, progress.as_ref()) {
+        if self.toasts.show(&ctx, &theme, progress.as_ref()) {
             if let Some(job) = &self.export_job {
                 job.cancel();
             }

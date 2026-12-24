@@ -8,6 +8,7 @@ pub mod flowing_lyrics;
 pub mod fonts;
 pub mod handwritten;
 pub mod icons;
+pub mod kit;
 pub mod lyrics_column;
 pub mod lyrics_panel;
 pub mod notes;
