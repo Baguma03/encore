@@ -3,9 +3,12 @@
 //! in [`DOODLES`]. The same time gives the same shapes, so they follow the playback position like
 //! the writing.
 
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use egui::emath::Rot2;
 use egui::{Color32, Id, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, Vec2};
@@ -363,9 +366,16 @@ pub(super) fn showing(
     Some((stay, smooth(showing.level)))
 }
 
+/// Name of the slot with the [`Shapes`] of the last drawing.
+const KEPT_SHAPES: &str = "handwritten-drawing-shapes";
+
 /// Paints the drawing of a stay for the playback position in the middle of `area`, at opacity
 /// `alpha`. `unit` is the window's shorter side. It is left out where there is no room for it.
 pub(super) fn paint(painter: &Painter, area: Rect, unit: f32, view: &View, stay: Stay, alpha: f32) {
+    // Only the shapes this drawing uses go back, so those of another one are dropped.
+    let slot = Id::unique(KEPT_SHAPES);
+    let taken = painter.ctx().data_mut(|d| d.remove_temp(slot));
+    let shapes = Shapes::after(taken.unwrap_or_default());
     let doodle = &DOODLES[stay.doodle];
     let now = view.player.elapsed().as_secs_f64();
     let Some(((seconds, share), shown)) = stay.at(now, view.motion) else {
@@ -380,6 +390,7 @@ pub(super) fn paint(painter: &Painter, area: Rect, unit: f32, view: &View, stay:
     let page = page_colour(view);
     let pen = Pen {
         painter,
+        shapes: &shapes,
         origin: area.center() - doodle.bounds.center().to_vec2() * scale,
         turn: Rot2::IDENTITY,
         scale,
@@ -398,6 +409,10 @@ pub(super) fn paint(painter: &Painter, area: Rect, unit: f32, view: &View, stay:
         cover: cover(view),
     };
     (doodle.paint)(&pen, seconds, share, &colours);
+    let used = shapes.used.into_inner();
+    if !used.is_empty() {
+        painter.ctx().data_mut(|d| d.insert_temp(slot, used));
+    }
 }
 
 /// The cover of the song on the page. Until it has loaded, the current art is that of the song
@@ -565,6 +580,131 @@ impl Path {
         }
         spots
     }
+
+    /// The first `drawn` of a line along the path, `width` wide with round ends and edges `soft`
+    /// to each side. No part of it lies over another.
+    fn stroked(&self, seed: u32, frame: u32, width: f32, drawn: f32, soft: f32) -> Geometry {
+        let mut spots = self.trace(seed, frame);
+        let whole = spots.last().map_or(0.0, |s| s.way);
+        cut(&mut spots, whole * drawn);
+        if spots.len() < 2 {
+            return Geometry::default();
+        }
+        let half = width / 2.0;
+        let (inner, outer) = ((half - soft).max(0.0), half.max(soft) + soft);
+        let mut corners = Vec::with_capacity(4 * (spots.len() + CAP_STEPS as usize + 1));
+        for (spot, [left, right]) in spots.iter().zip(room_beside(&spots, outer)) {
+            let beside = |aside: f32| spot.at + spot.along.rot90() * aside;
+            corners.extend([
+                (beside(-outer.min(left)), false),
+                (beside(-inner.min(left)), true),
+                (beside(inner.min(right)), true),
+                (beside(outer.min(right)), false),
+            ]);
+        }
+        let mut triangles = Mesh::default();
+        add_grid(&mut triangles, 0, spots.len() as u32 - 1, 3);
+
+        // The ends of a line that closes grow flat as they meet.
+        let reach = match self.closed {
+            true => whole * (1.0 - drawn.min(1.0)) / 2.0,
+            false => f32::INFINITY,
+        };
+        if reach > 0.0 {
+            let (first, last) = (spots[0], spots[spots.len() - 1]);
+            for (at, out) in [(first.at, -first.along), (last.at, last.along)] {
+                let base = corners.len() as u32;
+                corners.extend(cap(at, out, [inner, outer], reach));
+                add_grid(&mut triangles, base, CAP_STEPS, 1);
+                for i in 1..CAP_STEPS {
+                    triangles.add_triangle(base, base + 2 * i, base + 2 * i + 2);
+                }
+            }
+        }
+        Geometry {
+            corners,
+            indices: triangles.indices,
+        }
+    }
+
+    /// What fills the path, which must not cross itself, with an edge `soft` to each side. `place`
+    /// gives the places on the page. The second value tells whether the triangles depend on them,
+    /// as they do where some of the outline is not visible from its middle.
+    fn filled(
+        &self,
+        seed: u32,
+        frame: u32,
+        soft: f32,
+        place: impl Fn(Vec2) -> Pos2,
+    ) -> (Geometry, bool) {
+        let mut spots = self.trace(seed, frame);
+        if self.closed {
+            // The start again.
+            spots.pop();
+        } else if let [first, .., last] = &mut spots[..] {
+            // Corners with the straight line that closes it.
+            let back = (first.at - last.at).normalized();
+            first.along = (first.along + back).normalized();
+            last.along = (last.along + back).normalized();
+        }
+        if spots.len() < 3 {
+            return (Geometry::default(), false);
+        }
+        let count = spots.len();
+        let middle = spots.iter().fold(Vec2::ZERO, |sum, s| sum + s.at) / count as f32;
+        // Positive when the curve runs around with its left side out.
+        let around = |i: usize| {
+            let (a, b) = (spots[i].at - middle, spots[(i + 1) % count].at - middle);
+            a.x * b.y - a.y * b.x
+        };
+        let out = (0..count).map(around).sum::<f32>().signum();
+        let mut corners = Vec::with_capacity(2 * count + 3);
+        for spot in spots.iter().chain(&spots[..1]) {
+            let aside = spot.along.rot90() * out * soft;
+            corners.extend([(spot.at - aside, true), (spot.at + aside, false)]);
+        }
+        let mut triangles = Mesh::default();
+        add_grid(&mut triangles, 0, count as u32, 1);
+        // Whether all of the outline is visible from the middle.
+        let is_seen = (0..count).all(|i| around(i) * out > 0.0);
+        if is_seen {
+            let centre = corners.len() as u32;
+            corners.push((middle, true));
+            for i in 0..count as u32 {
+                triangles.add_triangle(centre, 2 * i, 2 * i + 2);
+            }
+        } else {
+            let inked = corners.iter().step_by(2).take(count);
+            let outline: Vec<_> = inked.map(|(at, _)| place(*at)).collect();
+            for corners in triangulate(&outline) {
+                let [a, b, c] = corners.map(|i| 2 * i as u32);
+                triangles.add_triangle(a, b, c);
+            }
+        }
+        let geometry = Geometry {
+            corners,
+            indices: triangles.indices,
+        };
+        (geometry, !is_seen)
+    }
+}
+
+/// The corners of the round end of a line that ends at `at` in the direction `out`, reaching no
+/// further than `reach`.
+fn cap(
+    at: Vec2,
+    out: Vec2,
+    [inner, outer]: [f32; 2],
+    reach: f32,
+) -> impl Iterator<Item = (Vec2, bool)> {
+    (0..=CAP_STEPS).flat_map(move |i| {
+        let round = Vec2::angled(PI * i as f32 / CAP_STEPS as f32);
+        [(inner, true), (outer, false)].map(|(radius, is_inked)| {
+            let aside = out.rot90() * round.x * radius;
+            let ahead = out * round.y * radius.min(reach);
+            (at + aside + ahead, is_inked)
+        })
+    })
 }
 
 /// Parts a circle or a piece of one is drawn in.
@@ -622,11 +762,64 @@ impl Line {
     }
 }
 
+/// The triangles of a line or a filling in units of the drawing, without a place or a colour.
+#[derive(Default)]
+struct Geometry {
+    /// Each with whether it is inked or clear.
+    corners: Vec<(Vec2, bool)>,
+    indices: Vec<u32>,
+}
+
+/// Geometry by a hash of everything it depends on.
+type Kept = HashMap<u64, Arc<Geometry>>;
+
+/// The geometry of a drawing. Between two trembles most of it stays the same from one frame to
+/// the next, wherever the pen has moved.
+#[derive(Default)]
+struct Shapes {
+    /// What the last frame has left and this one has not used so far.
+    before: RefCell<Kept>,
+    /// What this frame has used.
+    used: RefCell<Kept>,
+}
+
+impl Shapes {
+    /// Those of a frame after one that used `before`.
+    fn after(before: Kept) -> Self {
+        Self {
+            before: RefCell::new(before),
+            used: RefCell::default(),
+        }
+    }
+
+    fn find(&self, key: u64) -> Option<Arc<Geometry>> {
+        if let Some(geometry) = self.used.borrow().get(&key) {
+            return Some(Arc::clone(geometry));
+        }
+        let geometry = self.before.borrow_mut().remove(&key)?;
+        Some(self.keep(key, geometry))
+    }
+
+    fn keep(&self, key: u64, geometry: Arc<Geometry>) -> Arc<Geometry> {
+        let mut used = self.used.borrow_mut();
+        used.insert(key, Arc::clone(&geometry));
+        geometry
+    }
+}
+
+/// What a [`Geometry`] is of.
+#[derive(Hash)]
+enum Part {
+    Line,
+    Filling,
+}
+
 /// Draws at a place, size, lean and opacity. Every shape is a mesh of its own, with edges one
 /// pixel soft.
 #[derive(Clone, Copy)]
 struct Pen<'a> {
     painter: &'a Painter,
+    shapes: &'a Shapes,
     origin: Pos2,
     turn: Rot2,
     /// Points a unit of the drawing takes.
@@ -672,70 +865,57 @@ impl Pen<'_> {
         0.5 / (self.painter.pixels_per_point() * self.scale)
     }
 
+    /// A hash of what every geometry of this `part` along `path` depends on.
+    fn key(&self, part: Part, path: &Path, seed: u32) -> DefaultHasher {
+        let mut key = DefaultHasher::new();
+        (part, path.closed, path.points.len()).hash(&mut key);
+        for at in &path.points {
+            hash_bits(&mut key, [at.x, at.y]);
+        }
+        (seed, self.frame).hash(&mut key);
+        hash_bits(&mut key, [self.half_pixel()]);
+        key
+    }
+
+    /// The mesh of a geometry at the pen's place. None where there is nothing to paint.
+    fn mesh(&self, geometry: &Geometry, colour: Color32) -> Option<Mesh> {
+        if geometry.corners.is_empty() {
+            return None;
+        }
+        let mut mesh = Mesh {
+            indices: geometry.indices.clone(),
+            ..Mesh::default()
+        };
+        mesh.reserve_vertices(geometry.corners.len());
+        for (at, is_inked) in &geometry.corners {
+            let colour = if *is_inked {
+                colour
+            } else {
+                Color32::TRANSPARENT
+            };
+            mesh.colored_vertex(self.place(*at), colour);
+        }
+        Some(mesh)
+    }
+
     /// Draws a line along `path` with round ends. No part of it lies over another, so it has one
     /// opacity all along.
     fn line(&self, path: &Path, line: Line) {
-        let mut spots = path.trace(line.seed, self.frame);
-        let whole = spots.last().map_or(0.0, |s| s.way);
-        cut(&mut spots, whole * line.drawn);
-        let (half, soft) = (line.width / 2.0, self.half_pixel());
+        let soft = self.half_pixel();
         // Lines thinner than a pixel are fainter instead.
-        let ink = self.alpha * line.alpha * (half / soft).min(1.0);
-        if line.drawn <= 0.0 || ink < FAINTEST || spots.len() < 2 {
+        let ink = self.alpha * line.alpha * (line.width / 2.0 / soft).min(1.0);
+        if line.drawn <= 0.0 || ink < FAINTEST {
             return;
         }
-        let colour = self.tone(line.colour, ink);
-        let (inner, outer) = ((half - soft).max(0.0), half.max(soft) + soft);
-        let mut mesh = Mesh::default();
-        for (spot, [left, right]) in spots.iter().zip(room_beside(&spots, outer)) {
-            let mut add = |aside: f32, colour: Color32| {
-                let at = spot.at + spot.along.rot90() * aside;
-                mesh.colored_vertex(self.place(at), colour);
-            };
-            add(-outer.min(left), Color32::TRANSPARENT);
-            add(-inner.min(left), colour);
-            add(inner.min(right), colour);
-            add(outer.min(right), Color32::TRANSPARENT);
-        }
-        add_grid(&mut mesh, 0, spots.len() as u32 - 1, 3);
-
-        // The ends of a line that closes grow flat as they meet.
-        let reach = match path.closed {
-            true => whole * (1.0 - line.drawn.min(1.0)) / 2.0,
-            false => f32::INFINITY,
-        };
-        if reach > 0.0 {
-            let (first, last) = (spots[0], spots[spots.len() - 1]);
-            for (at, out) in [(first.at, -first.along), (last.at, last.along)] {
-                self.add_cap(&mut mesh, at, out, [inner, outer], reach, colour);
-            }
-        }
-        self.painter.add(mesh);
-    }
-
-    /// Adds the round end of a line that ends at `at` in the direction `out`, reaching no
-    /// further than `reach`.
-    fn add_cap(
-        &self,
-        mesh: &mut Mesh,
-        at: Vec2,
-        out: Vec2,
-        [inner, outer]: [f32; 2],
-        reach: f32,
-        colour: Color32,
-    ) {
-        let base = mesh.vertices.len() as u32;
-        for i in 0..=CAP_STEPS {
-            let round = Vec2::angled(PI * i as f32 / CAP_STEPS as f32);
-            for (radius, colour) in [(inner, colour), (outer, Color32::TRANSPARENT)] {
-                let aside = out.rot90() * round.x * radius;
-                let ahead = out * round.y * radius.min(reach);
-                mesh.colored_vertex(self.place(at + aside + ahead), colour);
-            }
-        }
-        add_grid(mesh, base, CAP_STEPS, 1);
-        for i in 1..CAP_STEPS {
-            mesh.add_triangle(base, base + 2 * i, base + 2 * i + 2);
+        let mut key = self.key(Part::Line, path, line.seed);
+        hash_bits(&mut key, [line.width, line.drawn]);
+        let key = key.finish();
+        let geometry = self.shapes.find(key).unwrap_or_else(|| {
+            let geometry = path.stroked(line.seed, self.frame, line.width, line.drawn, soft);
+            self.shapes.keep(key, Arc::new(geometry))
+        });
+        if let Some(mesh) = self.mesh(&geometry, self.tone(line.colour, ink)) {
+            self.painter.add(mesh);
         }
     }
 
@@ -774,50 +954,27 @@ impl Pen<'_> {
 
     /// The mesh that fills `path` with `colour`.
     fn filling(&self, path: &Path, colour: Color32, seed: u32) -> Option<Mesh> {
-        let mut spots = path.trace(seed, self.frame);
-        if path.closed {
-            // The start again.
-            spots.pop();
-        } else if let [first, .., last] = &mut spots[..] {
-            // Corners with the straight line that closes it.
-            let back = (first.at - last.at).normalized();
-            first.along = (first.along + back).normalized();
-            last.along = (last.along + back).normalized();
-        }
-        if spots.len() < 3 || self.alpha < FAINTEST {
+        if self.alpha < FAINTEST {
             return None;
         }
-        let count = spots.len();
-        let middle = spots.iter().fold(Vec2::ZERO, |sum, s| sum + s.at) / count as f32;
-        // Positive when the curve runs around with its left side out.
-        let around = |i: usize| {
-            let (a, b) = (spots[i].at - middle, spots[(i + 1) % count].at - middle);
-            a.x * b.y - a.y * b.x
-        };
-        let out = (0..count).map(around).sum::<f32>().signum();
-        let soft = self.half_pixel();
-        let mut mesh = Mesh::default();
-        for spot in spots.iter().chain(&spots[..1]) {
-            let aside = spot.along.rot90() * out * soft;
-            mesh.colored_vertex(self.place(spot.at - aside), colour);
-            mesh.colored_vertex(self.place(spot.at + aside), Color32::TRANSPARENT);
-        }
-        add_grid(&mut mesh, 0, count as u32, 1);
-        if (0..count).all(|i| around(i) * out > 0.0) {
-            // All of the outline is visible from the middle.
-            let centre = mesh.vertices.len() as u32;
-            mesh.colored_vertex(self.place(middle), colour);
-            for i in 0..count as u32 {
-                mesh.add_triangle(centre, 2 * i, 2 * i + 2);
-            }
-        } else {
-            let outline: Vec<_> = mesh.vertices.iter().step_by(2).map(|v| v.pos).collect();
-            for corners in triangulate(&outline[..count]) {
-                let [a, b, c] = corners.map(|i| 2 * i as u32);
-                mesh.add_triangle(a, b, c);
-            }
-        }
-        Some(mesh)
+        // Whether the triangles depend on the pen's place is known only once they are made, so
+        // both keys are tried.
+        let key = self.key(Part::Filling, path, seed);
+        let mut key_here = key.clone();
+        // Its cosine and its sine, which is all a turn consists of.
+        let (origin, turn) = (self.origin, self.turn * Vec2::X);
+        let place = [origin.x, origin.y, turn.x, turn.y, self.scale];
+        hash_bits(&mut key_here, place);
+        let (key, key_here) = (key.finish(), key_here.finish());
+        let kept = self.shapes.find(key);
+        let kept = kept.or_else(|| self.shapes.find(key_here));
+        let geometry = kept.unwrap_or_else(|| {
+            let soft = self.half_pixel();
+            let (geometry, is_of_here) = path.filled(seed, self.frame, soft, |at| self.place(at));
+            let key = if is_of_here { key_here } else { key };
+            self.shapes.keep(key, Arc::new(geometry))
+        });
+        self.mesh(&geometry, colour)
     }
 
     /// Draws the line around a closed `path` over a filling of the same colour.
@@ -850,6 +1007,10 @@ impl Pen<'_> {
             self.line(&Path::curve(flag.map(Vec2::from).into()), line);
         }
     }
+}
+
+fn hash_bits<const N: usize>(hasher: &mut impl Hasher, values: [f32; N]) {
+    values.map(f32::to_bits).hash(hasher);
 }
 
 /// Triangles between the corners of an outline that does not cross itself, which together fill it.
@@ -1158,7 +1319,7 @@ fn whale(pen: &Pen, t: f32, colours: &Colours) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::player::Origin;
+    use crate::player::{Origin, PlayState, PlayerState};
 
     fn song(n: usize) -> SongInfo {
         SongInfo {
@@ -1172,27 +1333,86 @@ mod tests {
         }
     }
 
+    /// How a pen draws, and how many pixels a point has.
+    #[derive(Clone, Copy)]
+    struct Look {
+        pixels: f32,
+        origin: Pos2,
+        turn: Rot2,
+        scale: f32,
+        alpha: f32,
+        page: Color32,
+        strength: f32,
+        frame: u32,
+    }
+
+    const PLAIN: Look = Look {
+        pixels: 1.0,
+        origin: Pos2::ZERO,
+        turn: Rot2::IDENTITY,
+        scale: 1.0,
+        alpha: 1.0,
+        page: COLOURS.page,
+        strength: 1.0,
+        frame: 0,
+    };
+
     /// The meshes `draw` paints with a pen of this `scale`.
     fn drawn(scale: f32, frame: u32, draw: impl Fn(&Pen)) -> Vec<Mesh> {
+        let look = Look {
+            scale,
+            frame,
+            ..PLAIN
+        };
+        drawn_after(&mut Kept::default(), look, draw)
+    }
+
+    /// The meshes `draw` paints after a frame that has left `kept`, where what this one used is
+    /// left in turn.
+    fn drawn_after(kept: &mut Kept, look: Look, draw: impl Fn(&Pen)) -> Vec<Mesh> {
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(Default::default(), |ui| {
+        let mut input = egui::RawInput::default();
+        let screen = input.viewports.entry(input.viewport_id).or_default();
+        screen.native_pixels_per_point = Some(look.pixels);
+        let shapes = Shapes::after(std::mem::take(kept));
+        let mut output = ctx.run_ui(input, |ui| {
+            assert_eq!(ui.painter().pixels_per_point(), look.pixels);
             draw(&Pen {
                 painter: ui.painter(),
-                origin: Pos2::ZERO,
-                turn: Rot2::IDENTITY,
-                scale,
-                alpha: 1.0,
-                page: COLOURS.page,
-                strength: 1.0,
-                frame,
+                shapes: &shapes,
+                origin: look.origin,
+                turn: look.turn,
+                scale: look.scale,
+                alpha: look.alpha,
+                page: look.page,
+                strength: look.strength,
+                frame: look.frame,
             });
         });
         output.textures_delta.clear();
+        *kept = shapes.used.into_inner();
+        meshes(output.shapes)
+    }
+
+    fn meshes(shapes: Vec<egui::epaint::ClippedShape>) -> Vec<Mesh> {
         let mesh = |shape: egui::epaint::ClippedShape| match shape.shape {
             Shape::Mesh(mesh) => Some(mesh.as_ref().clone()),
             _ => None,
         };
-        output.shapes.into_iter().filter_map(mesh).collect()
+        shapes.into_iter().filter_map(mesh).collect()
+    }
+
+    /// Everything about the meshes, with numbers as their bits.
+    fn to_the_bit(meshes: &[Mesh]) -> Vec<(egui::TextureId, Vec<[u32; 5]>, Vec<u32>)> {
+        let bits = |v: &egui::epaint::Vertex| {
+            let [x, y, u, w] = [v.pos.x, v.pos.y, v.uv.x, v.uv.y].map(f32::to_bits);
+            [x, y, u, w, u32::from_ne_bytes(v.color.to_array())]
+        };
+        let all = meshes.iter().map(|mesh| {
+            let vertices = mesh.vertices.iter().map(bits).collect();
+            (mesh.texture_id, vertices, mesh.indices.clone())
+        });
+        all.collect()
     }
 
     const COLOURS: Colours<'static> = Colours {
@@ -2092,5 +2312,383 @@ mod tests {
         for area in [Vec2::new(200.0, 900.0), Vec2::new(900.0, -5.0), Vec2::ZERO] {
             assert_eq!(fit(size, area, 1080.0), None);
         }
+    }
+
+    #[test]
+    fn kept_shapes_look_as_if_made_anew() {
+        let cover = cover([80, 60]);
+        let looks = [
+            PLAIN,
+            Look {
+                origin: Pos2::new(217.3, -41.9),
+                ..PLAIN
+            },
+            Look {
+                turn: Rot2::from_angle(0.7),
+                ..PLAIN
+            },
+            Look {
+                scale: 0.83,
+                ..PLAIN
+            },
+            Look {
+                alpha: 0.4,
+                strength: QUIET,
+                ..PLAIN
+            },
+        ];
+        // Each frame draws from what the one before it left, also where that was another drawing.
+        let mut kept = Kept::default();
+        for doodle in DOODLES {
+            for cover in [None, Some(&cover)] {
+                let colours = Colours { cover, ..COLOURS };
+                // The drawing draws itself in the first two runs. Each goes over two trembles.
+                for from in [0.05, 1.1, 7.0, 31.0] {
+                    for i in 0..24 {
+                        let t = from + i as f32 / 60.0;
+                        let paint = |pen: &Pen| (doodle.paint)(pen, t, t / 40.0, &colours);
+                        // Mostly the first look, and all of them one after another now and then.
+                        let count = if i % 7 == 3 { looks.len() } else { 1 };
+                        for (n, look) in looks.iter().enumerate().take(count) {
+                            let look = Look {
+                                frame: (t * TREMBLES) as u32,
+                                ..*look
+                            };
+                            let shown = drawn_after(&mut kept, look, paint);
+                            let anew = drawn_after(&mut Kept::default(), look, paint);
+                            assert!(to_the_bit(&shown) == to_the_bit(&anew), "look {n} at {t}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The only geometry kept.
+    fn only(kept: &Kept) -> &Arc<Geometry> {
+        assert_eq!(kept.len(), 1);
+        kept.values().next().expect("geometry")
+    }
+
+    /// A line or a filling as it is drawn in a frame.
+    #[derive(Clone)]
+    struct Shot {
+        look: Look,
+        points: Vec<Vec2>,
+        closed: bool,
+        line: Line,
+        draw: fn(&Pen, &Path, Line),
+    }
+
+    impl Shot {
+        /// The shot after a change.
+        fn with(&self, change: impl Fn(&mut Self)) -> Self {
+            let mut shot = self.clone();
+            change(&mut shot);
+            shot
+        }
+
+        /// Paints it after a frame that has left `kept`.
+        fn paint(&self, kept: &mut Kept) -> Vec<Mesh> {
+            let path = Path {
+                points: self.points.clone(),
+                closed: self.closed,
+            };
+            drawn_after(kept, self.look, |pen| (self.draw)(pen, &path, self.line))
+        }
+
+        /// Whether it is painted with the geometry of `before`, which it follows. Either way it
+        /// must look as it does by itself.
+        fn reuses(&self, before: &Self) -> bool {
+            let mut kept = Kept::default();
+            before.paint(&mut kept);
+            let geometry = Arc::clone(only(&kept));
+            let shown = self.paint(&mut kept);
+            assert_eq!(shown.len(), 1);
+            assert!(to_the_bit(&shown) == to_the_bit(&self.paint(&mut Kept::default())));
+            Arc::ptr_eq(&geometry, only(&kept))
+        }
+
+        /// Shots that differ from it in one of the things every geometry depends on.
+        fn others(&self) -> Vec<(&'static str, Self)> {
+            vec![
+                ("across", self.with(|s| s.points[1].x += 0.01)),
+                ("down", self.with(|s| s.points[1].y += 0.01)),
+                ("fewer points", self.with(|s| s.points.truncate(7))),
+                ("closed", self.with(|s| s.closed = !s.closed)),
+                ("seed", self.with(|s| s.line.seed += 1)),
+                ("frame", self.with(|s| s.look.frame += 1)),
+                ("scale", self.with(|s| s.look.scale = 1.01)),
+                ("pixels", self.with(|s| s.look.pixels = 1.5)),
+            ]
+        }
+
+        /// Shots at another place, with pixels as large as before in units of the drawing.
+        fn moved(&self) -> Vec<(&'static str, Self)> {
+            vec![
+                ("across", self.with(|s| s.look.origin.x += 217.3)),
+                ("down", self.with(|s| s.look.origin.y -= 41.9)),
+                ("turn", self.with(|s| s.look.turn = Rot2::from_angle(0.7))),
+                (
+                    "scale",
+                    self.with(|s| (s.look.scale, s.look.pixels) = (0.5, 2.0)),
+                ),
+            ]
+        }
+
+        /// The shot in another ink, page and opacity.
+        fn recoloured(&self) -> Self {
+            self.with(|s| {
+                s.line.colour = Color32::GREEN;
+                (s.look.page, s.look.alpha, s.look.strength) = (Color32::GRAY, 0.4, QUIET);
+            })
+        }
+    }
+
+    #[test]
+    fn a_line_is_kept_until_something_it_depends_on_changes() {
+        let line = Shot {
+            look: PLAIN,
+            points: Path::arc(Vec2::ZERO, 60.0, 0.0, 4.0).points,
+            closed: false,
+            line: Line {
+                drawn: 0.8,
+                ..Line::new(6.0, INK, 3)
+            },
+            draw: |pen, path, line| pen.line(path, line),
+        };
+        assert!(line.reuses(&line) && line.recoloured().reuses(&line));
+        assert!(line.with(|s| s.line.alpha = 0.5).reuses(&line));
+        for (what, moved) in line.moved() {
+            assert!(moved.reuses(&line), "{what}");
+        }
+        let mut others = line.others();
+        others.push(("width", line.with(|s| s.line.width = 6.1)));
+        others.push(("drawn", line.with(|s| s.line.drawn = 0.81)));
+        for (what, other) in others {
+            assert!(!other.reuses(&line), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_filling_is_kept_until_something_it_depends_on_changes() {
+        // All of the outline of the first one is visible from its middle, unlike the second's.
+        for (path, is_seen) in [(Path::circle(Vec2::ZERO, 60.0), true), (tail(20.0), false)] {
+            let filling = Shot {
+                look: PLAIN,
+                points: path.points,
+                closed: path.closed,
+                line: Line::new(6.0, INK, 3),
+                draw: |pen, path, line| pen.fill(path, line.colour, line.seed),
+            };
+            assert!(filling.reuses(&filling) && filling.recoloured().reuses(&filling));
+            for (what, other) in filling.others() {
+                assert!(!other.reuses(&filling), "{what}, {is_seen}");
+            }
+            // The triangles of the second one are cut from places on the page.
+            for (what, moved) in filling.moved() {
+                assert_eq!(moved.reuses(&filling), is_seen, "{what}");
+            }
+            // Turns with the same cosine, and with the same sine.
+            for angles in [[0.7, -0.7], [PI / 2.0 + 1e-3, PI / 2.0 - 1e-3]] {
+                let turned = |angle| filling.with(|s| s.look.turn = Rot2::from_angle(angle));
+                let [first, second] = angles.map(turned);
+                assert_eq!(second.reuses(&first), is_seen, "{angles:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_and_a_filling_of_a_path_are_kept_apart() {
+        let circle = Path::circle(Vec2::ZERO, 60.0);
+        let line = Line::new(6.0, INK, 3);
+        let mut kept = Kept::default();
+        for _ in 0..2 {
+            let solid = drawn_after(&mut kept, PLAIN, |pen| pen.solid(&circle, line));
+            assert_eq!(kept.len(), 2);
+            let filling = drawn(1.0, 0, |pen| pen.fill(&circle, INK, 3));
+            let line = drawn(1.0, 0, |pen| pen.line(&circle, line));
+            assert!(to_the_bit(&solid) == to_the_bit(&[filling, line].concat()));
+            // The outer half of the corners is clear, for the soft edges.
+            for mesh in &solid {
+                let clear = mesh.vertices.iter().filter(|v| v.color.a() == 0);
+                assert_eq!(clear.count(), mesh.vertices.len() / 2);
+            }
+        }
+        drawn(1.0, 0, |pen| {
+            let [line, filling] = [Part::Line, Part::Filling].map(|p| pen.key(p, &circle, 3));
+            assert_ne!(line.finish(), filling.finish());
+        });
+    }
+
+    #[test]
+    fn a_picture_leaves_nothing_of_itself_in_what_is_kept() {
+        let covers = [cover([160, 80]), cover([60, 90])];
+        let circle = Path::circle(Vec2::ZERO, 50.0);
+        let faint = Look {
+            strength: QUIET,
+            ..PLAIN
+        };
+        let picture = |pen: &Pen, cover| pen.picture(Vec2::ZERO, 50.0, cover, 1);
+        let mut kept = Kept::default();
+        for _ in 0..2 {
+            let shown = drawn_after(&mut kept, faint, |pen| {
+                covers.iter().for_each(|cover| picture(pen, cover));
+                pen.fill(&circle, Color32::YELLOW, 1);
+            });
+            assert_eq!((shown.len(), kept.len()), (5, 1));
+            let alone = |draw: &dyn Fn(&Pen)| drawn_after(&mut Kept::default(), faint, draw);
+            let mut anew: Vec<_> = covers
+                .iter()
+                .flat_map(|cover| alone(&|pen| picture(pen, cover)))
+                .collect();
+            anew.extend(alone(&|pen| pen.fill(&circle, Color32::YELLOW, 1)));
+            assert!(to_the_bit(&shown) == to_the_bit(&anew));
+            // The page beneath the cover has no texture.
+            for mesh in [&shown[0], &shown[2], &shown[4]] {
+                assert_eq!(mesh.texture_id, egui::TextureId::default());
+                let is_plain = |v: &egui::epaint::Vertex| v.uv == egui::epaint::WHITE_UV;
+                assert!(mesh.vertices.iter().all(is_plain));
+            }
+        }
+    }
+
+    #[test]
+    fn a_shape_that_would_not_be_seen_is_not_made() {
+        let circle = Path::circle(Vec2::ZERO, 60.0);
+        let of = |width: f32, alpha: f32, drawn: f32| Line {
+            alpha,
+            drawn,
+            ..Line::new(width, INK, 3)
+        };
+        // How many shapes are painted and kept by a pen of this opacity.
+        let count = |alpha: f32, draw: &dyn Fn(&Pen)| {
+            let mut kept = Kept::default();
+            let shapes = drawn_after(&mut kept, Look { alpha, ..PLAIN }, draw);
+            (shapes.len(), kept.len())
+        };
+        let line = |pen: f32, line: Line| count(pen, &|pen| pen.line(&circle, line));
+        let below = FAINTEST.next_down();
+        for drawn in [0.0, -0.0, -0.5] {
+            assert_eq!(line(1.0, of(6.0, 1.0, drawn)), (0, 0), "{drawn}");
+        }
+        assert_eq!(line(1.0, of(6.0, 1.0, 1e-3)), (1, 1));
+        // By the pen, by the line, and by a width of a part of a pixel.
+        for (faintest, is_painted) in [(below, 0), (FAINTEST, 1)] {
+            let expected = (is_painted, is_painted);
+            assert_eq!(line(faintest, of(6.0, 1.0, 1.0)), expected);
+            assert_eq!(line(1.0, of(6.0, faintest, 1.0)), expected);
+            assert_eq!(line(1.0, of(faintest, 1.0, 1.0)), expected);
+            let fill = |pen: &Pen| pen.fill(&circle, INK, 3);
+            assert_eq!(count(faintest, &fill), expected);
+        }
+        // Nor is anything painted of a path that leads nowhere.
+        for points in [vec![], vec![Vec2::ZERO], vec![Vec2::ZERO; 2]] {
+            for closed in [false, true] {
+                let points = points.clone();
+                let path = Path { points, closed };
+                let paint = |pen: &Pen| pen.solid(&path, of(6.0, 1.0, 1.0));
+                assert_eq!(count(1.0, &paint).0, 0);
+            }
+        }
+    }
+
+    /// The meshes of the drawings that are painted in one frame, each for a time in its stay of
+    /// 40 seconds and in an area, and what is kept after it.
+    fn painted(ctx: &egui::Context, drawings: &[(usize, f64, Rect)]) -> (Vec<Mesh>, Kept) {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for (doodle, now, area) in drawings {
+                let now = std::time::Duration::from_secs_f64(*now);
+                let player = PlayerState::snapshot(song(1), now, PlayState::Paused);
+                let stay = Stay::before(40.0 + APPEARS + CLEAR, *doodle).expect("stay");
+                paint(ui.painter(), *area, 1080.0, &view(&player), stay, 1.0);
+            }
+        });
+        output.textures_delta.clear();
+        (meshes(output.shapes), kept_in(ctx))
+    }
+
+    /// What the last drawing has left.
+    fn kept_in(ctx: &egui::Context) -> Kept {
+        let kept = ctx.data(|d| d.get_temp(Id::unique(KEPT_SHAPES)));
+        kept.unwrap_or_default()
+    }
+
+    fn view(player: &PlayerState) -> View<'_> {
+        View {
+            player,
+            art: Default::default(),
+            next_cover: None,
+            show_clock: false,
+            lyrics_enabled: true,
+            lyrics: encore::lyrics::LyricsState::Loading,
+            singers: None,
+            notes: None,
+            notes_missing: false,
+            now: Default::default(),
+            capture: false,
+            motion: true,
+            artist_bg: false,
+            tint: true,
+            skip_buttons: false,
+            lyrics_align: crate::config::LyricsAlign::Left,
+            lyrics_flow: crate::config::LyricsFlow::Stacked,
+            lyrics_writing: crate::config::LyricsWriting::Ahead,
+            sizes: crate::ui::TextSizes::default(),
+            up_next_size: 1.0,
+        }
+    }
+
+    const AREA: Rect = Rect::from_min_max(Pos2::new(40.0, 30.0), Pos2::new(1100.0, 1010.0));
+
+    #[test]
+    fn shapes_are_kept_from_one_frame_to_the_next_only() {
+        let ctx = egui::Context::default();
+        let keys = |kept: &Kept| {
+            let mut keys: Vec<_> = kept.keys().copied().collect();
+            keys.sort_unstable();
+            keys
+        };
+        for i in 0..120 {
+            // One after another, each for two trembles and a little of a third.
+            let (doodle, t) = ((i / 22) % DOODLES.len(), 7.0 + i as f64 / 60.0);
+            let place = AREA.translate(Vec2::new(i as f32 * 0.3, 0.0));
+            let before = kept_in(&ctx);
+            let (shown, kept) = painted(&ctx, &[(doodle, t, place)]);
+            let (anew, used) = painted(&egui::Context::default(), &[(doodle, t, place)]);
+            assert!(to_the_bit(&shown) == to_the_bit(&anew), "frame {i}");
+            assert_eq!(keys(&kept), keys(&used), "frame {i}");
+            for (key, geometry) in &kept {
+                if let Some(before) = before.get(key) {
+                    assert!(Arc::ptr_eq(before, geometry), "frame {i}");
+                }
+            }
+            // The next frame of the same tremble.
+            if i % 22 > 0 && ((t - APPEARS) * 6.0).fract() > 0.2 {
+                let taken_over = kept.keys().filter(|key| before.contains_key(key));
+                assert!(taken_over.count() * 2 > kept.len(), "frame {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawing_that_is_left_out_or_follows_another_leaves_the_right_shapes() {
+        let ctx = egui::Context::default();
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::splat(50.0));
+        let (whale, balloon) = ((2, 7.0, AREA), (1, 7.0, AREA));
+        let alone = |drawing| painted(&egui::Context::default(), &[drawing]);
+        // Its time has not come, or there is no room for it.
+        for left_out in [(2, 0.1, AREA), (2, 7.0, tiny)] {
+            assert!(!painted(&ctx, &[whale]).1.is_empty());
+            let (shown, kept) = painted(&ctx, &[left_out]);
+            assert!(shown.is_empty() && kept.is_empty());
+            let (shown, _) = painted(&ctx, &[whale]);
+            assert!(to_the_bit(&shown) == to_the_bit(&alone(whale).0));
+        }
+        // Two in one frame.
+        let (shown, kept) = painted(&ctx, &[whale, balloon]);
+        let both = [alone(whale).0, alone(balloon).0].concat();
+        assert!(to_the_bit(&shown) == to_the_bit(&both));
+        assert_eq!(kept.len(), alone(balloon).1.len());
     }
 }
