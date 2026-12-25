@@ -409,7 +409,7 @@ mod tests {
     /// The app window when Encore's own has the size `screen`.
     fn app_window(screen: Vec2) -> Placement {
         let t = PanelTheme::new(None, false, screen);
-        placement(whole(screen), t.scale)
+        placement(whole(screen), t.scale, None)
     }
 
     /// Toasts in an egui context without a screen.

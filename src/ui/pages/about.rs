@@ -1,14 +1,20 @@
 //! The About page: the version, and the facts that explain what Encore shows and where it gets it
 //! from.
 
-use egui::{Label, RichText, Ui, Vec2};
+use egui::{Label, RichText, Sense, Ui, Vec2};
 use encore::lyrics::{Lyrics, LyricsState};
 
 use super::Env;
 use crate::config::{Config, Source};
 use crate::player::PlayState;
-use crate::ui::kit::{card, fact, heading, lead_font, lead_line_font, GAP_L, GAP_M, GAP_S, GAP_XL};
+use crate::ui::kit::{
+    card, colour_logo_size, fact, heading, lead_font, lead_line_font, paint_colour_logo, GAP_L,
+    GAP_M, GAP_S, GAP_XL,
+};
 use crate::ui::panel_theme::PanelTheme;
+
+/// Height of the logo, about that of the name and the version beside it.
+const LOGO: f32 = 64.0;
 
 /// A heading and the facts below it, each a label and its value.
 struct Group {
@@ -111,14 +117,22 @@ fn groups(env: &Env<'_>, window: Vec2, fps: f32) -> [Group; 3] {
     .map(|(title, facts)| Group { title, facts })
 }
 
-/// What the page is about, as large as a song and its artist on the Home page.
+/// The logo, with the name and the version beside it.
 fn name(ui: &mut Ui, t: &PanelTheme) {
-    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-    let name = RichText::new("Encore").font(lead_font(t)).color(t.heading);
-    ui.add(Label::new(name).selectable(false));
-    ui.add_space(t.px(GAP_S));
-    let version = RichText::new(version).font(lead_line_font(t));
-    ui.label(version.color(t.body));
+    let size = colour_logo_size(t.px(LOGO));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = t.px(GAP_L);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        paint_colour_logo(ui.painter(), t, rect);
+        ui.vertical(|ui| {
+            let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+            let name = RichText::new("Encore").font(lead_font(t)).color(t.heading);
+            ui.add(Label::new(name).selectable(false));
+            ui.add_space(t.px(GAP_S));
+            let version = RichText::new(version).font(lead_line_font(t));
+            ui.label(version.color(t.body));
+        });
+    });
     ui.add_space(t.px(GAP_XL));
 }
 

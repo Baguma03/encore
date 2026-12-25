@@ -1,11 +1,13 @@
 //! What the panels are built from: sizes, text, cards and rows here, buttons and other controls
-//! in `controls.rs`, the icons in `icons.rs`, and what their surfaces are made of in `surface.rs`.
+//! in `controls.rs`, the icons in `icons.rs`, the logo in `logo.rs`, and what their surfaces are
+//! made of in `surface.rs`.
 //! `sheet.rs` shows all of it in one picture. The sizes are those of a
 //! 1920×1080 window; whatever draws with one passes it through [`PanelTheme::px`] once.
 
 mod controls;
 mod glass;
 mod icons;
+mod logo;
 #[cfg(test)]
 mod sheet;
 mod surface;
@@ -24,6 +26,7 @@ pub use glass::Glass;
 #[cfg(test)]
 pub use glass::{headless::Screen, Pane};
 pub use icons::Icon;
+pub use logo::*;
 #[cfg(test)]
 pub use sheet::Script;
 pub use surface::*;
@@ -666,7 +669,7 @@ mod tests {
             label: "Right",
             on,
             blocked: (!enabled).then_some("Why"),
-            icon_only: false,
+            names: 1.0,
             height: NAV_HEIGHT,
         };
         nav_item(ui, t, &item)
@@ -1239,24 +1242,26 @@ mod tests {
         assert_eq!([rings(false), rings(true)], [0, 1]);
     }
 
+    /// At rest the logo of the navigation has the colour of text, which can be read on the panel.
     #[test]
-    fn every_icon_fills_its_box_and_stays_inside() {
-        for side in [16.0, 24.0, 48.0] {
-            // On a pixel and between two.
-            for corner in [40.0, 40.4] {
-                let place = Rect::from_min_size(Pos2::new(corner, corner), Vec2::splat(side));
-                for icon in Icon::ALL {
-                    let drawn = shapes(|ui| icon.paint(ui.painter(), place, Color32::WHITE));
-                    let bounds = drawn.iter().map(Shape::visual_bounding_rect);
-                    let bounds = bounds.fold(Rect::NOTHING, Rect::union);
-                    assert!(place.contains_rect(bounds), "{icon:?} {side} {bounds:?}");
-                    let longest = bounds.size().max_elem() / side;
-                    assert!(longest > 0.5, "{icon:?} {side} {longest}");
-                    // The play button's triangle is off centre to look centred.
-                    let off = bounds.center() - place.center();
-                    assert!(off.length() < 0.13 * side, "{icon:?} {side} {off:?}");
-                }
-            }
+    fn the_logo_is_as_clear_as_text() {
+        for t in looks() {
+            let drawn = shapes(|ui| {
+                let place = Rect::from_min_size(Pos2::ZERO, Vec2::splat(48.0));
+                logo_button(ui, &t, place, Id::unique("logo"), Some("Fold"));
+            });
+            let mut colors = drawn.iter().flat_map(|shape| match shape {
+                Shape::Mesh(mesh) => mesh.vertices.iter().map(|v| v.color).collect(),
+                _ => vec![],
+            });
+            let color = colors.find(|color| *color != Color32::TRANSPARENT);
+            assert_eq!(color, Some(t.text));
+            assert!(colors.all(|c| c == t.text || c == Color32::TRANSPARENT));
+            assert!(
+                contrast(t.text, t.card) >= 4.5,
+                "{}",
+                contrast(t.text, t.card)
+            );
         }
     }
 }

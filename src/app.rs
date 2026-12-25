@@ -699,7 +699,7 @@ impl App {
 
     /// Draws the app window and returns what is chosen in it.
     fn show_window(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         theme: &PanelTheme,
         state: &PlayerState,
@@ -708,6 +708,8 @@ impl App {
         volume: Option<u8>,
     ) -> Option<Choice> {
         let around = self.played.around(state);
+        let art = art_view(&self.art, &self.colour_source);
+        let material = Material::new(art, self.settings.tint).over(self.glass.pane());
         let env = pages::Env {
             config: &self.config,
             player: state,
@@ -717,7 +719,7 @@ impl App {
             font: self.settings.text.font.name(),
             fullscreen: self.fullscreen,
             art_file: self.art.current().map(|art| art.song_file.as_str()),
-            art: self.art_view(),
+            art,
             around: &around,
             covers: self.art.covers(),
         };
@@ -726,8 +728,7 @@ impl App {
             volume,
             cover: self.art.current(),
         };
-        self.window
-            .show(ctx, theme, &self.material(), &env, &playing)
+        self.window.show(ctx, theme, &material, &env, &playing)
     }
 }
 

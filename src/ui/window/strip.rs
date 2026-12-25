@@ -31,9 +31,9 @@ const BESIDE: f32 = 32.0;
 /// Side of what takes the clicks on a button.
 const BUTTON: f32 = 44.0;
 /// Sides of the icons' boxes: of play and pause, of previous and next, and of the others.
-const PLAY_ICON: f32 = 32.0;
-const SKIP_ICON: f32 = 27.0;
-const MODE_ICON: f32 = 24.0;
+const PLAY_ICON: f32 = 24.0;
+const SKIP_ICON: f32 = 21.0;
+const MODE_ICON: f32 = 22.0;
 
 /// Room above and below the song's tile.
 const TILE_INSET: f32 = 7.0;
@@ -357,7 +357,7 @@ fn volume_button(
         icon: if percent == Some(0) {
             Icon::Muted
         } else {
-            Icon::Audio
+            Icon::Volume
         },
         side: MODE_ICON,
         on: false,

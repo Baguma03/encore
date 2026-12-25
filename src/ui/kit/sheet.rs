@@ -12,7 +12,7 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 2670];
+const SIZE: [u32; 2] = [1480, 2790];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
@@ -58,8 +58,8 @@ fn nav(ui: &mut Ui, t: &PanelTheme, showing: bool, on: bool) -> Response {
         label: "Shortcuts",
         on: showing,
         blocked: (!on).then_some("Why"),
-        icon_only: false,
-        height: NAV_HEIGHT,
+        names: 1.0,
+        height: t.px(NAV_HEIGHT),
     };
     nav_item(ui, t, &item)
 }
@@ -248,6 +248,22 @@ fn icons(ui: &mut Ui, t: &PanelTheme) {
     }
 }
 
+/// The logo as a button and larger, in one colour and in two.
+fn logos(ui: &mut Ui, t: &PanelTheme) {
+    ui.horizontal(|ui| {
+        for side in [26.0, 48.0] {
+            let place = Vec2::splat(t.px(side));
+            let (rect, _) = ui.allocate_exact_size(place, Sense::hover());
+            paint_logo(ui.painter(), rect, t.text);
+        }
+        for height in [26.0, 64.0] {
+            let size = colour_logo_size(t.px(height));
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            paint_colour_logo(ui.painter(), t, rect);
+        }
+    });
+}
+
 /// Settings as a page has them: controls at the right, below the label and wrapped, and one that
 /// cannot be used.
 fn sample(ui: &mut Ui, t: &PanelTheme, density: Density) {
@@ -398,6 +414,7 @@ fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &
         }
     });
     nothing(ui, t);
+    card(ui, t, None, |ui| logos(ui, t));
 }
 
 /// Hands the queued events to egui, which the renderer has no way to.

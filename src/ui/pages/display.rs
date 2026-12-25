@@ -240,3 +240,28 @@ pub fn show(
         look.or(others.into_iter().flatten().next())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, FontEntry};
+    use crate::ui::fonts::{DisplayFonts, TextLook};
+    use crate::ui::pages::Page;
+
+    /// The navigation, the controls and this page have no icon in common.
+    #[test]
+    fn no_icon_stands_for_two_things() {
+        let fonts = DisplayFonts::new(&[FontEntry::plain("Figtree")], 0, None, || {});
+        let config = Config::from_lookup(|_| None);
+        let settings = Settings::new(&config, fonts, TextLook::default());
+        let mut icons = Page::ALL.map(Page::icon).to_vec();
+        icons.extend(toggles(&settings).map(|toggle| toggle.setting.icon));
+        icons.extend([Icon::Theme, Icon::Cursor]);
+        icons.extend([Icon::Fullscreen, Icon::LeaveFullscreen, Icon::Quit]);
+        icons.extend([Icon::Play, Icon::Pause, Icon::Previous, Icon::Next]);
+        icons.extend([Icon::Shuffle, Icon::Repeat, Icon::Volume, Icon::Muted]);
+        for (i, icon) in icons.iter().enumerate() {
+            assert!(!icons[..i].contains(icon), "{icon:?}");
+        }
+    }
+}

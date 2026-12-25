@@ -15,8 +15,8 @@ use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
 use super::super::{font_light, with_alpha};
 use super::surface::crop;
 use super::{
-    body_font, control_font, fill_accent, margin, raised, shadow, wrapping, Icon, ACTION_HEIGHT,
-    CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
+    body_font, control_font, fill_accent, margin, paint_logo, raised, shadow, wrapping, Icon,
+    ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
 };
 use crate::art::{ArtTextures, NO_COVER};
 
@@ -35,7 +35,13 @@ pub const ICON: f32 = 18.0;
 const MIN_CHIP: f32 = 64.0;
 /// Height of an entry of a sidebar, and in a low one.
 pub const NAV_HEIGHT: f32 = 40.0;
-pub const NAV_LOW: f32 = 36.0;
+pub const NAV_LOW: f32 = 32.0;
+/// Side of the icon of an entry, and from the entry's left edge to the middle of the icon: that is
+/// the middle of an entry that has the icon alone.
+const NAV_ICON: f32 = 20.0;
+pub const NAV_MIDDLE: f32 = 20.0;
+/// Side of the logo's box.
+const LOGO: f32 = 26.0;
 const SWITCH: Vec2 = Vec2::new(40.0, 24.0);
 /// Room between the edge of a track and the segment or knob in it.
 const INSET: f32 = 3.0;
@@ -54,7 +60,7 @@ const CAP_GAP: f32 = 4.0;
 const CAP_OUTLINE: f32 = 0.45;
 /// Side of the icon on a play button, relative to the button's, and the size of the button while
 /// it is pressed.
-const PLAY_ICON: f32 = 0.525;
+const PLAY_ICON: f32 = 0.42;
 const PLAY_PRESSED: f32 = 0.92;
 /// Thickness of a seek bar, which thickens under the pointer, and the room around it that takes
 /// clicks.
@@ -438,9 +444,9 @@ pub struct NavItem<'a> {
     pub on: bool,
     /// Why the entry cannot be used, or `None` when it can.
     pub blocked: Option<&'a str>,
-    /// Only the icon shows; the label is a tooltip.
-    pub icon_only: bool,
-    /// [`NAV_HEIGHT`] or [`NAV_LOW`].
+    /// Opacity of the label. At 0, with the icon alone, it is a tooltip instead.
+    pub names: f32,
+    /// [`NAV_HEIGHT`] or [`NAV_LOW`], scaled.
     pub height: f32,
 }
 
@@ -448,7 +454,7 @@ pub struct NavItem<'a> {
 /// under the pointer.
 pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
     let enabled = item.blocked.is_none();
-    let size = Vec2::new(ui.available_width(), t.px(item.height));
+    let size = Vec2::new(ui.available_width(), item.height);
     let (rect, response) = hit(ui, size, enabled);
     let touch = touch(ui, &response, enabled);
     let on_t = ui
@@ -468,23 +474,40 @@ pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
     } else {
         t.disabled_text()
     };
-    if item.icon_only {
-        item.icon.paint(painter, icon_place(t, rect), color);
-    } else {
-        let left = rect.left_center() + Vec2::new(t.px(GAP_M), 0.0);
-        let side = Vec2::splat(t.px(ICON));
-        let icon = Align2::LEFT_CENTER.anchor_size(left, side);
-        item.icon.paint(painter, icon, color);
+    let middle = rect.left_center() + Vec2::new(t.px(NAV_MIDDLE), 0.0);
+    let icon = Rect::from_center_size(middle, Vec2::splat(t.px(NAV_ICON)));
+    item.icon.paint(painter, icon, color);
+    if item.names > 0.0 {
         let at = icon.right_center() + Vec2::new(t.px(GAP_M), 0.0);
-        let font = control_font(t);
+        let color = color.gamma_multiply(item.names);
+        let font = if item.on {
+            control_font(t)
+        } else {
+            body_font(t)
+        };
         painter.text(at, Align2::LEFT_CENTER, item.label, font, color);
     }
     ring_focus(ui, t, &response, rect, radius);
-    match (item.icon_only, item.blocked) {
+    match (item.names <= 0.0, item.blocked) {
         (false, None) => response,
         (false, Some(why)) => response.on_hover_text(why),
         (true, None) => response.on_hover_text(item.label),
         (true, Some(why)) => response.on_hover_text(format!("{}\n{why}", item.label)),
+    }
+}
+
+/// The logo in the middle of `rect`, in one colour and without a fill in any state. A click on it does
+/// what `does` says; without that it is a mark alone.
+pub fn logo_button(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, does: Option<&str>) -> Response {
+    let response = hit_at(ui, rect, id, does.is_some());
+    let touch = touch(ui, &response, does.is_some());
+    let color = t.text.lerp_to_gamma(t.heading, touch.hover);
+    let place = Rect::from_center_size(rect.center(), Vec2::splat(t.px(LOGO)));
+    paint_logo(ui.painter(), place, color);
+    ring_focus(ui, t, &response, rect, t.px(CONTROL_RADIUS));
+    match does {
+        Some(does) => response.on_hover_text(does),
+        None => response,
     }
 }
 

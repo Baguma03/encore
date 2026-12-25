@@ -23,6 +23,7 @@ use super::pages::{about, display, home, shortcuts, Env, Page};
 use super::panel_theme::PanelTheme;
 use super::widgets::ease;
 use super::with_alpha;
+use sidebar::{Click, Fold};
 use strip::Ask;
 
 /// The largest size of the panels together, and the height it can grow to where there is no room
@@ -31,6 +32,8 @@ const SIZE: Vec2 = Vec2::new(1240.0, 800.0);
 const TALL: f32 = 1100.0;
 /// Width of Encore's window below which the sidebar has icons alone and the height can grow.
 const NARROW: f32 = 980.0;
+/// Least width of a page beside the unfolded sidebar. With less the sidebar stays folded.
+const LEAST_PAGE: f32 = 480.0;
 /// Least room between the panels and the edges of Encore's own window.
 const EDGE: f32 = 24.0;
 /// Width of a page, its padding included, from which on it has two columns.
@@ -43,6 +46,8 @@ const SCRIM: f32 = 0.44;
 const ID: &str = "app-window";
 /// Seconds that the window takes to fade in or out.
 const FADE: f32 = 0.15;
+/// Seconds that the sidebar takes to fold or unfold.
+const FOLD: f32 = 0.2;
 
 /// Where the panels of the window are.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,12 +57,26 @@ pub struct Placement {
     pub controls: Rect,
     /// The sidebar has icons alone.
     pub sidebar_icons: bool,
+    /// The sidebar has room to unfold.
+    pub folds: bool,
 }
 
 /// Where the panels are on `screen`, the whole of Encore's window, with their sizes scaled by
 /// `scale`: together in the middle of it, the sidebar and the page side by side, and the controls
-/// in the middle below the page.
-pub fn placement(screen: Rect, scale: f32) -> Placement {
+/// in the middle below the page. The sidebar is folded to its icons as `folded` says, or without a
+/// choice where Encore's window is narrow. What it leaves goes to the page.
+pub fn placement(screen: Rect, scale: f32, folded: Option<bool>) -> Placement {
+    let narrow = screen.width() < NARROW * scale;
+    let unfolded = placement_at(screen, scale, 1.0);
+    if !unfolded.folds || folded.unwrap_or(narrow) {
+        placement_at(screen, scale, 0.0)
+    } else {
+        unfolded
+    }
+}
+
+/// The [`placement`] with the sidebar unfolded by the share `open` of the way.
+fn placement_at(screen: Rect, scale: f32, open: f32) -> Placement {
     let px = |v: f32| (v * scale).round();
     let narrow = screen.width() < NARROW * scale;
     let height = if narrow { TALL } else { SIZE.y };
@@ -68,11 +87,7 @@ pub fn placement(screen: Rect, scale: f32) -> Placement {
     let all = Rect::from_min_size(corner, size);
 
     let gap = px(GAP_M);
-    let width = px(if narrow {
-        sidebar::ICONS_WIDTH
-    } else {
-        sidebar::WIDTH
-    });
+    let width = px(sidebar::ICONS_WIDTH + open * (sidebar::WIDTH - sidebar::ICONS_WIDTH));
     let foot = (all.bottom() - px(BAR_HEIGHT)).max(all.top());
     let end = (foot - gap).max(all.top());
     let sidebar = all
@@ -88,7 +103,8 @@ pub fn placement(screen: Rect, scale: f32) -> Placement {
         sidebar,
         page,
         controls: controls.with_max_y(all.bottom()),
-        sidebar_icons: narrow,
+        sidebar_icons: open <= 0.0,
+        folds: size.x - px(sidebar::WIDTH) - gap >= LEAST_PAGE * scale,
     }
 }
 
@@ -113,6 +129,8 @@ pub struct AppWindow {
     open: bool,
     /// The page that shows, or that showed last while the window is closed.
     page: Page,
+    /// Whether the sidebar is folded to its icons, once that has been chosen.
+    folded: Option<bool>,
 }
 
 impl Default for AppWindow {
@@ -120,6 +138,7 @@ impl Default for AppWindow {
         Self {
             open: false,
             page: Page::Home,
+            folded: None,
         }
     }
 }
@@ -132,18 +151,31 @@ impl AppWindow {
 
     /// Where the window is, or `None` while it is closed.
     pub fn place(&self, ctx: &Context, t: &PanelTheme) -> Option<Placement> {
-        self.open.then(|| placement(ctx.content_rect(), t.scale))
+        self.open.then(|| self.placed(ctx, t).0)
+    }
+
+    /// Where the panels are in this frame, and the share of the way that the sidebar is unfolded.
+    fn placed(&self, ctx: &Context, t: &PanelTheme) -> (Placement, f32) {
+        let screen = ctx.content_rect();
+        let open = !placement(screen, t.scale, self.folded).sidebar_icons;
+        let open = ctx.animate_bool_with_time(Id::unique(ID).with("fold"), open, FOLD);
+        let open = ease(open);
+        (placement_at(screen, t.scale, open), open)
     }
 
     /// The side in pixels of the largest cover beside the current one on the Home page, or `None`
-    /// while nothing of the window is to be seen.
+    /// while nothing of the window is to be seen. It is the same with the sidebar folded and
+    /// unfolded, so that no cover is loaded again for that.
     pub fn cover_side(&self, ctx: &Context, t: &PanelTheme) -> Option<u32> {
-        let page = self
-            .shows(ctx)
-            .then(|| placement(ctx.content_rect(), t.scale).page)?;
-        let room = page.size() - Vec2::splat(2.0 * t.px(GAP_XL));
-        let side = home::side_cover(t, room, columns(t, Page::Home, page));
-        Some((side * ctx.pixels_per_point()).ceil() as u32)
+        if !self.shows(ctx) {
+            return None;
+        }
+        let side = [true, false].map(|folded| {
+            let page = placement(ctx.content_rect(), t.scale, Some(folded)).page;
+            let room = page.size() - Vec2::splat(2.0 * t.px(GAP_XL));
+            home::side_cover(t, room, columns(t, Page::Home, page))
+        });
+        Some((side[0].max(side[1]) * ctx.pixels_per_point()).ceil() as u32)
     }
 
     /// Whether any of the window is to be seen, while it fades out as well.
@@ -170,7 +202,7 @@ impl AppWindow {
     /// of `material`, and returns what is chosen in it. While it is open no click reaches the
     /// layout.
     pub fn show(
-        &self,
+        &mut self,
         ctx: &Context,
         t: &PanelTheme,
         material: &Material<'_>,
@@ -184,11 +216,12 @@ impl AppWindow {
         }
         let id = Id::unique(ID);
         let shown = ease(ctx.animate_bool_with_time(id, self.open, FADE));
+        // Followed while the window is closed as well, so that it opens as it stays.
+        let (place, open) = self.placed(ctx, t);
         if shown <= 0.0 {
             home::forget(ctx);
             return None;
         }
-        let place = placement(ctx.content_rect(), t.scale);
         let all = place.all();
         let area = Area::new(id)
             .kind(UiKind::Modal)
@@ -203,7 +236,7 @@ impl AppWindow {
             .area(area)
             .frame(Frame::NONE)
             .backdrop_color(with_alpha(t.scrim, shown * SCRIM));
-        let choice = t.scope(ctx, || {
+        let click = t.scope(ctx, || {
             let modal = modal.show(ctx, |ui| {
                 ui.multiply_opacity(shown);
                 ui.allocate_exact_size(all.size(), Sense::hover());
@@ -214,14 +247,22 @@ impl AppWindow {
                 ];
                 let bases = panels.map(|(rect, radius)| material.base(ctx, t, rect, radius));
                 ui.painter().extend(shadows_first(bases));
-                contents(ui, t, material, &place, self.page, env, playing)
+                contents(ui, t, material, &place, open, self.page, env, playing)
             });
             if modal.backdrop_response.clicked() {
-                return Some(Choice::Close);
+                return Some(Click::Choice(Choice::Close));
             }
             modal.inner
         });
-        choice.filter(|choice| self.open && !(slider && *choice == Choice::Close))
+        match click.filter(|_| self.open)? {
+            Click::Choice(choice) => Some(choice).filter(|c| !(slider && *c == Choice::Close)),
+            Click::Fold => {
+                let now = placement(ctx.content_rect(), t.scale, self.folded);
+                self.folded = Some(!now.sidebar_icons);
+                ctx.request_repaint();
+                None
+            }
+        }
     }
 }
 
@@ -262,22 +303,36 @@ fn columns(t: &PanelTheme, page: Page, rect: Rect) -> usize {
     }
 }
 
+/// Draws what is on the panels at `place`, with the sidebar unfolded by the share `open` of the way,
+/// and returns what is clicked.
+#[allow(clippy::too_many_arguments)]
 fn contents(
     ui: &mut Ui,
     t: &PanelTheme,
     material: &Material<'_>,
     place: &Placement,
+    open: f32,
     page: Page,
     env: &Env<'_>,
     playing: &Playing<'_>,
-) -> Option<Choice> {
+) -> Option<Click> {
     let mut closed = false;
     for (i, rect) in place.beside_controls().into_iter().enumerate() {
         let id = ui.scope_id().with(("beside", i));
         closed |= ui.interact(rect, id, Sense::click()).clicked();
     }
     let mut ui_side = part(ui, "sidebar", place.sidebar);
-    let choice = sidebar::show(&mut ui_side, t, page, place.sidebar_icons, env);
+    let does = if open > 0.5 {
+        "Show icons only"
+    } else {
+        "Show names"
+    };
+    let fold = Fold {
+        // Gone before the edge of the panel gets to them.
+        names: (2.0 * open - 1.0).max(0.0),
+        does: place.folds.then_some(does),
+    };
+    let click = sidebar::show(&mut ui_side, t, page, fold, env);
     let mut ui_strip = part(ui, "strip", place.controls);
     let ask = strip::show(&mut ui_strip, t, env.player, playing);
 
@@ -312,13 +367,13 @@ fn contents(
                     Page::Lyrics | Page::Export => {}
                 });
         });
-    choice
-        .or(chosen)
+    let choice = chosen
         .or(ask.map(|ask| match ask {
             Ask::Playback(command) => Choice::Playback(command),
             Ask::Volume(percent) => Choice::Volume(percent),
         }))
-        .or(closed.then_some(Choice::Close))
+        .or(closed.then_some(Choice::Close));
+    click.or(choice.map(Click::Choice))
 }
 
 #[cfg(test)]
@@ -389,7 +444,9 @@ mod snapshot {
     /// on or off, where repeat alone is on by default, and `_TITLE=long` gives the songs long
     /// titles and artists. `_VOLUME=<percent>` sets the volume, 40 by default, or `none` for a
     /// player without one, and `_BAR=song` puts the pointer on the song in the controls,
-    /// `_BAR=play` on their play button and `_BAR=volume` opens the volume's slider. With the
+    /// `_BAR=play` on their play button and `_BAR=volume` opens the volume's slider.
+    /// `_NAV=folded|open` folds the navigation to its icons or not, and `_FOLDING=<frames>` changes
+    /// that so many frames of 1/30 s before the picture. With the
     /// window closed `_MENU=rest` shows the menu button, and `_MENU=hovered` with the pointer on
     /// it.
     #[test]
@@ -400,6 +457,9 @@ mod snapshot {
             .map_or_else(|| std::env::temp_dir().join("window.png"), Into::into);
         let page = env("PAGE").unwrap_or_else(|| "about".into());
         let mut window = AppWindow::default();
+        let folded = env("NAV").map(|nav| nav == "folded");
+        window.folded = folded;
+        let folding: Option<i32> = env("FOLDING").map(|n| n.parse().expect("frames"));
         let page = (page != "none").then(|| page_named(&page));
         let mut toasts = Toasts::default();
         let ttl = Duration::from_secs(8);
@@ -543,7 +603,8 @@ mod snapshot {
         let size = Vec2::new(w as f32, h as f32);
         let theme = material.theme(light, size);
         let side = {
-            let page = placement(Rect::from_min_size(Pos2::ZERO, size), theme.scale).page;
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let page = placement(screen, theme.scale, folded).page;
             let room = page.size() - Vec2::splat(2.0 * theme.px(GAP_XL));
             home::side_cover(&theme, room, columns(&theme, Page::Home, page)).ceil() as u32
         };
@@ -582,7 +643,8 @@ mod snapshot {
         });
         // Where the pointer goes on the controls, and whether it clicks there.
         let bar = env("BAR").map(|part| {
-            let bar = placement(Rect::from_min_size(Pos2::ZERO, size), theme.scale).controls;
+            let bar =
+                placement(Rect::from_min_size(Pos2::ZERO, size), theme.scale, folded).controls;
             let end = theme.px(46.0);
             match part.as_str() {
                 "song" => (bar.center(), false),
@@ -597,6 +659,9 @@ mod snapshot {
             if let Some(page) = page.filter(|_| i == 1) {
                 steer(&mut window, chosen(Choice::Page(page)));
                 assert_eq!(window.page(), Some(page), "not a page of the window");
+            }
+            if folding.is_some_and(|frames| i == 19 - frames) {
+                window.folded = window.folded.map(|folded| !folded);
             }
             if let Some(to) = pointer.filter(|_| i < 2) {
                 let at = to - Vec2::splat((1 - i) as f32);
@@ -673,7 +738,7 @@ mod tests {
     use crate::layout::Layout;
     use crate::player::{Command, Neighbours, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
-    use crate::ui::kit::{Pane, GAP_L, NAV_HEIGHT};
+    use crate::ui::kit::{Pane, GAP_L, NAV_HEIGHT, NAV_MIDDLE};
     use crate::ui::pages::shortcuts::Group;
     use crate::ui::panel_theme::is_light;
     use crate::ui::toasts::{Clicked, Progress, Toast, Toasts};
@@ -713,13 +778,13 @@ mod tests {
     fn the_panels_are_together_in_the_middle() {
         for (screen, size, icons) in SCREENS {
             let screen = Vec2::from(screen);
-            let place = placement(whole(screen), theme(screen).scale);
+            let place = placement(whole(screen), theme(screen).scale, None);
             assert_eq!(place.all().size(), Vec2::from(size), "{screen}");
             assert_eq!(place.sidebar_icons, icons, "{screen}");
         }
         for screen in every_screen() {
             let scale = theme(screen).scale;
-            let all = placement(whole(screen), scale).all();
+            let all = placement(whole(screen), scale, None).all();
             let off = all.center() - whole(screen).center();
             assert!(off.abs().max_elem() <= 0.5, "{screen} {off}");
             let inside = whole(screen).shrink(EDGE * scale);
@@ -731,7 +796,7 @@ mod tests {
     fn the_panels_keep_their_gap_and_are_aligned() {
         for screen in every_screen() {
             let scale = theme(screen).scale;
-            let place = placement(whole(screen), scale);
+            let place = placement(whole(screen), scale, None);
             let Placement {
                 sidebar,
                 page,
@@ -763,7 +828,7 @@ mod tests {
 
     #[test]
     fn the_window_grows_taller_only_where_encore_is_narrow() {
-        let size = |w, h| placement(whole(Vec2::new(w, h)), 1.0).all().size();
+        let size = |w, h| placement(whole(Vec2::new(w, h)), 1.0, None).all().size();
         assert_eq!(size(979.0, 1400.0), Vec2::new(931.0, 1100.0));
         assert_eq!(size(980.0, 1400.0), Vec2::new(932.0, 800.0));
         assert_eq!(size(20.0, 20.0), Vec2::ZERO);
@@ -843,6 +908,8 @@ mod tests {
         solid: Vec<(Rect, Rect)>,
         /// Whether each filled box is a shadow, in the order in which they are drawn.
         shadows: Vec<bool>,
+        /// The icons and logos, with the area that they are cut off at.
+        marks: Vec<(Rect, Rect)>,
         /// Pictures that boxes are filled with.
         pictures: Vec<TextureId>,
         /// Those over a box that is still fading, or not, with the part that shows.
@@ -890,6 +957,7 @@ mod tests {
                 Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() => {
                     self.pictures.push(mesh.texture_id);
                 }
+                Shape::Mesh(mesh) => self.marks.push((mesh.calc_bounds(), clip)),
                 _ => {}
             }
         }
@@ -926,6 +994,14 @@ mod tests {
             // The first frame only measures the window.
             bench.frame(vec![]);
             bench
+        }
+
+        /// As [`Self::new`], with the sidebar folded or not, at rest.
+        fn folded(screen: impl Into<Vec2>, page: Page, folded: bool) -> Self {
+            let mut b = Self::new(screen, page);
+            b.window.folded = Some(folded);
+            settle(&mut b);
+            b
         }
 
         fn parts(&self) -> Placement {
@@ -1042,18 +1118,30 @@ mod tests {
             hit
         }
 
+        /// The rows of the sidebar.
+        fn rows(&self) -> sidebar::Rows {
+            let t = theme(self.screen);
+            sidebar::Rows::of(&t, self.parts().sidebar.height() - 2.0 * t.px(GAP_M))
+        }
+
+        /// The middle of the logo.
+        fn logo(&self) -> Pos2 {
+            let t = theme(self.screen);
+            let corner = self.parts().sidebar.min + Vec2::splat(t.px(GAP_M));
+            corner + Vec2::new(t.px(NAV_MIDDLE), self.rows().logo / 2.0)
+        }
+
         /// The middle of the entry at `index` of the sidebar, counted from its bottom when
         /// `from_bottom`.
         fn entry(&self, index: usize, from_bottom: bool) -> Pos2 {
             let t = theme(self.screen);
             let sidebar = self.parts().sidebar;
-            let room = sidebar.height() - 2.0 * t.px(GAP_M);
-            let [height, gap] = sidebar::entries(&t, room).map(|v| t.px(v));
-            let off = t.px(GAP_M) + height / 2.0 + index as f32 * (height + gap);
+            let rows = self.rows();
+            let off = t.px(GAP_M) + rows.entry / 2.0 + index as f32 * (rows.entry + rows.gap);
             let y = if from_bottom {
                 sidebar.bottom() - off
             } else {
-                sidebar.top() + off
+                sidebar.top() + rows.logo + rows.logo_gap + off
             };
             Pos2::new(sidebar.center().x, y)
         }
@@ -1171,11 +1259,160 @@ mod tests {
         for (screen, ..) in SCREENS {
             let b = Bench::new(screen, Page::About);
             let t = theme(b.screen);
-            let room = b.parts().sidebar.height() - 2.0 * t.px(GAP_M);
-            let [height, gap] = sidebar::entries(&t, room);
-            assert_eq!(height == NAV_HEIGHT, screen[1] > 480.0, "{screen:?}");
-            let apart = b.entry(1, true).y - b.entry(5, false).y - t.px(height);
-            assert!(apart > 1.9 * t.px(gap), "{screen:?} {apart}");
+            let rows = b.rows();
+            let full = rows.entry == t.px(NAV_HEIGHT);
+            assert_eq!(full, screen[1] > 480.0, "{screen:?}");
+            let apart = b.entry(1, true).y - b.entry(5, false).y - rows.entry;
+            assert!(apart > 1.9 * rows.gap, "{screen:?} {apart}");
+        }
+    }
+
+    /// What the sidebar has of icons and names, at rest.
+    fn navigation(b: &mut Bench) -> (Vec<Rect>, Vec<String>) {
+        let sidebar = b.parts().sidebar;
+        let drawn = b.frame(vec![]);
+        let marks = drawn.marks.iter().filter(|(_, clip)| *clip == sidebar);
+        let texts = drawn.texts.iter().filter(|t| t.clip == sidebar);
+        (
+            marks.map(|(rect, _)| *rect).collect(),
+            texts.map(|t| t.text.clone()).collect(),
+        )
+    }
+
+    #[test]
+    fn a_click_on_the_logo_folds_the_sidebar_and_unfolds_it() {
+        for (screen, size, icons) in SCREENS {
+            let mut b = Bench::new(screen, Page::About);
+            let before = b.parts();
+            // At 640 a page beside the names would be too narrow.
+            let folds = screen[0] > 640.0;
+            assert_eq!(before.folds, folds, "{screen:?}");
+            for click in 1..=3 {
+                let logo = b.logo();
+                assert_eq!(b.click(logo), None, "{screen:?}");
+                settle(&mut b);
+                let now = b.parts();
+                let folded = icons != (folds && click % 2 == 1);
+                assert_eq!(now.sidebar_icons, folded, "{screen:?} {click}");
+                assert_eq!(now.all().size(), Vec2::from(size), "{screen:?}");
+                assert_eq!(now.all(), before.all(), "{screen:?}");
+                assert_eq!(now.page.right(), before.page.right(), "{screen:?}");
+                let (marks, names) = navigation(&mut b);
+                assert_eq!(marks.len(), 9, "{screen:?}");
+                assert_eq!(names.len(), if folded { 0 } else { 8 }, "{screen:?}");
+            }
+            assert_eq!(b.through, 0);
+        }
+    }
+
+    #[test]
+    fn the_sidebar_unfolds_only_beside_a_page_wide_enough() {
+        let mut both = [0, 0];
+        for screen in every_screen() {
+            let t = theme(screen);
+            let of = |folded| placement(whole(screen), t.scale, Some(folded));
+            let (folded, open) = (of(true), of(false));
+            assert!(folded.sidebar_icons, "{screen}");
+            assert_eq!(open.sidebar_icons, !open.folds, "{screen}");
+            assert_eq!(folded.folds, open.folds, "{screen}");
+            let beside = folded.all().width() - t.px(200.0 + 12.0);
+            if (beside - t.px(480.0)).abs() > 2.0 {
+                assert_eq!(open.folds, beside > t.px(480.0), "{screen}");
+            }
+            both[usize::from(open.folds)] += 1;
+        }
+        assert!(both.iter().all(|n| *n > 5), "{both:?}");
+    }
+
+    #[test]
+    fn the_choice_to_fold_holds_on_every_page_and_after_closing() {
+        for (screen, _, icons) in SCREENS.into_iter().skip(1) {
+            let mut b = Bench::new(screen, Page::About);
+            let logo = b.logo();
+            b.click(logo);
+            for page in PAGES {
+                b.window.open(page);
+                settle(&mut b);
+                assert_eq!(b.parts().sidebar_icons, !icons, "{screen:?} {page:?}");
+            }
+            b.window.close();
+            settle(&mut b);
+            b.window.toggle();
+            // From its first frame on.
+            assert_eq!(b.parts().sidebar_icons, !icons, "{screen:?}");
+            // It wins over the width of Encore's window.
+            for other in [[909.0, 998.0], [1920.0, 1080.0]] {
+                b.screen = other.into();
+                settle(&mut b);
+                assert_eq!(b.parts().sidebar_icons, !icons, "{screen:?} {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_icons_and_the_logo_stay_on_one_line_as_the_sidebar_folds() {
+        for (screen, ..) in SCREENS.into_iter().skip(1) {
+            let of = |folded| navigation(&mut Bench::folded(screen, Page::About, folded)).0;
+            let (folded, open) = (of(true), of(false));
+            assert_eq!(folded, open, "{screen:?}");
+            let b = Bench::folded(screen, Page::About, true);
+            let t = theme(b.screen);
+            let middle = b.parts().sidebar.center().x;
+            assert_eq!(folded.len(), 9);
+            for (i, mark) in folded.iter().enumerate() {
+                let off = (mark.center().x - middle).abs();
+                assert!(off <= t.px(1.0), "{screen:?} {i} {off}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_sidebar_folds_evenly_and_comes_to_rest() {
+        let mut b = Bench::folded([1920.0, 1080.0], Page::About, false);
+        let before = b.parts();
+        let (icons, _) = navigation(&mut b);
+        b.window.folded = Some(true);
+        let mut widths = vec![];
+        for _ in 0..12 {
+            let place = b.parts();
+            assert_eq!(place.all(), before.all());
+            assert_eq!(place.page.left() - place.sidebar.right(), 12.0);
+            widths.push(place.sidebar.width());
+            // A name goes before the edge gets to it.
+            let drawn = b.frame(vec![]);
+            let sidebar = b.parts().sidebar;
+            for name in drawn.texts.iter().filter(|t| t.clip == sidebar) {
+                assert!(name.rect.right() < sidebar.right(), "{}", name.text);
+            }
+            let marks = drawn.marks.iter().filter(|(_, clip)| *clip == sidebar);
+            assert_eq!(marks.map(|(rect, _)| *rect).collect::<Vec<_>>(), icons);
+        }
+        assert!(widths.is_sorted_by(|a, b| a >= b), "{widths:?}");
+        assert_eq!((widths[0], widths[11]), (200.0, 64.0));
+        let between = widths.iter().filter(|w| (65.0..199.0).contains(*w));
+        assert!(between.count() >= 2, "{widths:?}");
+        let rest = b.frame(vec![]);
+        assert!(rest.repaint > Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_logo_says_what_a_click_does() {
+        for (screen, folded, says) in [
+            ([1920.0, 1080.0], false, Some("Show icons only")),
+            ([1920.0, 1080.0], true, Some("Show names")),
+            ([640.0, 480.0], true, None),
+        ] {
+            let mut b = Bench::folded(screen, Page::About, folded);
+            let logo = b.logo();
+            b.frame(vec![Event::PointerMoved(logo)]);
+            let mut shown = vec![];
+            for _ in 0..30 {
+                shown.extend(b.frame(vec![]).texts.into_iter().map(|t| t.text));
+            }
+            for text in ["Show icons only", "Show names"] {
+                let there = shown.iter().any(|t| t == text);
+                assert_eq!(there, says == Some(text), "{screen:?} {text}");
+            }
         }
     }
 
@@ -1537,14 +1774,20 @@ mod tests {
     #[test]
     fn about_fits_its_area_at_every_size() {
         for (screen, ..) in SCREENS {
-            assert_page_fits(&mut Bench::new(screen, Page::About), "Online lyrics");
+            for folded in [true, false] {
+                let mut b = Bench::folded(screen, Page::About, folded);
+                assert_page_fits(&mut b, "Online lyrics");
+            }
         }
     }
 
     #[test]
     fn shortcuts_fit_their_area_at_every_size() {
         for (screen, ..) in SCREENS {
-            assert_page_fits(&mut Bench::new(screen, Page::Shortcuts), "Quit");
+            for folded in [true, false] {
+                let mut b = Bench::folded(screen, Page::Shortcuts, folded);
+                assert_page_fits(&mut b, "Quit");
+            }
         }
     }
 
@@ -1596,8 +1839,11 @@ mod tests {
     fn home_fits_its_area_at_every_size() {
         for (screen, ..) in SCREENS {
             for title in ["Lanterns Over Water", &endless()] {
-                for beside in [[2, 2], [2, 0], [0, 1], [0, 0]] {
-                    let mut b = Bench::new(screen, Page::Home);
+                let both = [[2, 2], [2, 0], [0, 1], [0, 0]]
+                    .into_iter()
+                    .flat_map(|beside| [(beside, true), (beside, false)]);
+                for (beside, folded) in both {
+                    let mut b = Bench::folded(screen, Page::Home, folded);
                     play(&mut b, title, beside);
                     assert_page_fits(&mut b, "Artist 10");
                     // All of it shows at once.
@@ -1672,9 +1918,11 @@ mod tests {
     #[test]
     fn display_fits_its_area_at_every_size() {
         for (screen, ..) in SCREENS {
-            let mut b = Bench::new(screen, Page::Display);
-            b.settings.fonts = fonts(&["Figtree", "/nonexistent/A Font With a Name So Long That No Chip Can Take It All In-Regular.ttf", "/nonexistent/B.ttf"]);
-            assert_page_fits(&mut b, "Mouse cursor");
+            for folded in [true, false] {
+                let mut b = Bench::folded(screen, Page::Display, folded);
+                b.settings.fonts = fonts(&["Figtree", "/nonexistent/A Font With a Name So Long That No Chip Can Take It All In-Regular.ttf", "/nonexistent/B.ttf"]);
+                assert_page_fits(&mut b, "Mouse cursor");
+            }
         }
     }
 
@@ -2312,11 +2560,19 @@ mod tests {
         for (screen, ..) in SCREENS {
             let mut b = Bench::new(screen, Page::Home);
             let t = theme(b.screen);
-            let side = b.window.cover_side(&b.ctx, &t).expect("a size") as f32;
-            // Beside the middle a card has its cover and the room at both sides of that.
-            let cards = cards(&b);
-            let card = cards[cards.len() / 2 + 1].1;
-            assert!((side + 2.0 * t.px(GAP_M) - card.width() / 0.753).abs() < 2.0);
+            // Beside the middle a card has its cover and the room at both sides of that. The size
+            // is that of the larger card, so that folding the sidebar loads nothing.
+            let sides = [true, false].map(|folded| {
+                b.window.folded = Some(folded);
+                settle(&mut b);
+                let cards = cards(&b);
+                let card = cards[cards.len() / 2 + 1].1;
+                let side = b.window.cover_side(&b.ctx, &t).expect("a size") as f32;
+                (side, card.width() / 0.753 - 2.0 * t.px(GAP_M))
+            });
+            assert_eq!(sides[0].0, sides[1].0, "{screen:?}");
+            let largest = sides[0].1.max(sides[1].1);
+            assert!((sides[0].0 - largest).abs() < 2.0, "{screen:?} {sides:?}");
             b.window.close();
             settle(&mut b);
             assert_eq!(b.window.cover_side(&b.ctx, &t), None);
