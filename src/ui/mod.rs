@@ -1,4 +1,6 @@
 pub mod backdrop;
+#[cfg(test)]
+mod bench;
 pub mod blend;
 pub mod classic;
 pub mod doodles;
@@ -137,8 +139,9 @@ pub struct View<'a> {
     pub notes_missing: bool,
     /// Wall-clock time shown by the clock.
     pub now: chrono::DateTime<chrono::Local>,
-    /// Off-screen rendering for exports: no clock, no hover effects and no interaction, and
-    /// grain over a blurred-art backdrop against banding in the encoded video.
+    /// Off-screen rendering for exports: no clock, no hover effects and no interaction, grain
+    /// over a blurred-art backdrop against banding in the encoded video, and growing lyric lines
+    /// laid out at every size instead of scaled.
     pub capture: bool,
     /// Animated backdrop: the art drifts and turns behind the Classic and Vibrant layouts.
     pub motion: bool,

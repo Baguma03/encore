@@ -65,7 +65,7 @@ const REMARKS: [&str; 3] = ["repeat", "unknown", "spoken"];
 /// Who sings which lines of a song's synced lyrics.
 ///
 /// Lines are counted as [`sung`] lists them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Singers {
     /// [`fingerprint`] of the lyrics.
     lyrics: u64,
@@ -75,7 +75,7 @@ pub struct Singers {
 }
 
 /// Lines in a row with the same performer.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 struct Run {
     /// The first line; the run lasts until the next one starts.
     line: usize,
@@ -671,6 +671,37 @@ mod tests {
             title: "Song".into(),
             album: String::new(),
             duration: None,
+        }
+    }
+
+    #[test]
+    fn lists_of_performers_have_the_same_hash_only_when_equal() {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let list = |lyrics: u64, runs: &[(usize, Option<&str>)]| {
+            let run = |&(line, name): &(usize, Option<&str>)| Run {
+                line,
+                name: name.map(str::to_owned),
+            };
+            Singers {
+                lyrics,
+                runs: runs.iter().map(run).collect(),
+            }
+        };
+        let hash = |s: &Singers| BuildHasherDefault::<DefaultHasher>::default().hash_one(s);
+        let lists = [
+            list(1, &[(0, Some("Ana")), (4, Some("Bo"))]),
+            list(2, &[(0, Some("Ana")), (4, Some("Bo"))]),
+            list(1, &[(0, Some("Ana")), (5, Some("Bo"))]),
+            list(1, &[(0, Some("Ana")), (4, Some("Cy"))]),
+            list(1, &[(0, Some("Ana")), (4, None)]),
+            list(1, &[(0, Some("Ana")), (4, Some(""))]),
+            list(1, &[(0, Some("An")), (4, Some("aBo"))]),
+            list(1, &[(0, Some("Ana"))]),
+        ];
+        for (i, a) in lists.iter().enumerate() {
+            for (j, b) in lists.iter().enumerate() {
+                assert_eq!(hash(a) == hash(&b.clone()), i == j, "{a:?} {b:?}");
+            }
         }
     }
 

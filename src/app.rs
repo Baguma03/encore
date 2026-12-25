@@ -11,6 +11,7 @@ use encore::genius::Genius;
 use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState, SongKey};
 
 use crate::art::ArtLoader;
+use crate::atlas::{self, Atlas};
 use crate::config::Config;
 use crate::export::{self, Aspect, ExportJob, ExportRequest, ExportStatus, Quality};
 use crate::layout::Layout;
@@ -150,6 +151,7 @@ pub struct App {
     /// Whether the album colours come from the artist image, following the artist background of
     /// the current layout, with the cross-fade after it changes.
     colour_source: ColourSource,
+    atlas: Atlas,
     export_panel: Option<ExportPanel>,
     /// Formats ticked in the export panel, kept for the session.
     export_formats: Vec<Aspect>,
@@ -221,6 +223,7 @@ impl App {
         Self {
             colour_source: ColourSource::new(settings.artist_bg()),
             settings,
+            atlas: Atlas::default(),
             config,
             player,
             art,
@@ -700,6 +703,11 @@ impl App {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.keys.hook(ctx, raw_input);
+        let text = &self.settings.text;
+        let text = atlas::largest_text(&text.sizes, text.up_next_size);
+        let state = self.player.state();
+        let song = state.current.as_ref().map(|song| song.file.as_str());
+        self.atlas.apply(raw_input, ctx.zoom_factor(), text, song);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

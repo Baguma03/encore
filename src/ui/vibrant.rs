@@ -3,6 +3,7 @@
 //! centred title beneath it, and synced lyrics beside it. Tall and square windows stack the art above the lyrics.
 
 use std::f32::consts::TAU;
+use std::sync::OnceLock;
 
 use egui::epaint::Mesh;
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Sense, Shape, Vec2};
@@ -648,31 +649,68 @@ fn paint_bilinear(painter: &Painter, rect: Rect, corners: [Color32; 4], alpha: f
     painter.add(Shape::mesh(mesh));
 }
 
+/// Vertices around each ring of a blob, and rings from its centre to its edge.
+const BLOB_SEGMENTS: u32 = 72;
+const BLOB_RINGS: u32 = 24;
+
+/// The parts of a blob's mesh that are the same for every blob.
+struct BlobShape {
+    /// Direction from the centre to each vertex of a ring.
+    directions: Vec<Vec2>,
+    /// Triangles over the centre vertex followed by the rings from the inside out.
+    indices: Vec<u32>,
+}
+
+impl BlobShape {
+    fn new() -> Self {
+        let directions = (0..BLOB_SEGMENTS)
+            .map(|seg| Vec2::angled(TAU * seg as f32 / BLOB_SEGMENTS as f32))
+            .collect();
+        let at = |ring: u32, seg: u32| 1 + (ring - 1) * BLOB_SEGMENTS + seg % BLOB_SEGMENTS;
+        let mut indices = Vec::new();
+        for seg in 0..BLOB_SEGMENTS {
+            indices.extend([0, at(1, seg), at(1, seg + 1)]);
+            for ring in 1..BLOB_RINGS {
+                indices.extend([at(ring, seg), at(ring + 1, seg), at(ring + 1, seg + 1)]);
+                indices.extend([at(ring, seg), at(ring + 1, seg + 1), at(ring, seg + 1)]);
+            }
+        }
+        Self {
+            directions,
+            indices,
+        }
+    }
+
+    fn get() -> &'static Self {
+        static SHAPE: OnceLock<BlobShape> = OnceLock::new();
+        SHAPE.get_or_init(Self::new)
+    }
+}
+
 /// Radial blob of `color` at opacity `alpha` in the centre, falling smoothly to nothing at
 /// `radius`.
 fn paint_soft_blob(painter: &Painter, center: Pos2, radius: f32, color: Color32, alpha: f32) {
-    const SEGMENTS: u32 = 72;
-    const RINGS: u32 = 24;
-    let mut mesh = Mesh::default();
+    painter.add(Shape::mesh(soft_blob(center, radius, color, alpha)));
+}
+
+/// The mesh of [`paint_soft_blob`].
+fn soft_blob(center: Pos2, radius: f32, color: Color32, alpha: f32) -> Mesh {
+    let shape = BlobShape::get();
+    let mut mesh = Mesh {
+        indices: shape.indices.clone(),
+        ..Mesh::default()
+    };
+    mesh.reserve_vertices(1 + (BLOB_RINGS * BLOB_SEGMENTS) as usize);
     mesh.colored_vertex(center, with_alpha(color, alpha));
-    for ring in 1..=RINGS {
-        let r = ring as f32 / RINGS as f32;
+    for ring in 1..=BLOB_RINGS {
+        let r = ring as f32 / BLOB_RINGS as f32;
         let falloff = (1.0 - r * r).powi(2);
         let ring_color = with_alpha(color, alpha * falloff);
-        for seg in 0..SEGMENTS {
-            let dir = Vec2::angled(TAU * seg as f32 / SEGMENTS as f32);
+        for &dir in &shape.directions {
             mesh.colored_vertex(center + dir * radius * r, ring_color);
         }
     }
-    let at = |ring: u32, seg: u32| 1 + (ring - 1) * SEGMENTS + seg % SEGMENTS;
-    for seg in 0..SEGMENTS {
-        mesh.add_triangle(0, at(1, seg), at(1, seg + 1));
-        for ring in 1..RINGS {
-            mesh.add_triangle(at(ring, seg), at(ring + 1, seg), at(ring + 1, seg + 1));
-            mesh.add_triangle(at(ring, seg), at(ring + 1, seg + 1), at(ring, seg + 1));
-        }
-    }
-    painter.add(Shape::mesh(mesh));
+    mesh
 }
 
 #[cfg(test)]
@@ -703,5 +741,61 @@ mod tests {
         assert!(line_alpha(2) > line_alpha(5));
         assert!(line_alpha(-1) > line_alpha(-3));
         assert!(line_alpha(100) > 0.0);
+    }
+
+    /// The mesh of a blob from plain loops, every value computed where it is needed.
+    fn plain_blob(center: Pos2, radius: f32, color: Color32, alpha: f32) -> Mesh {
+        const SEGMENTS: u32 = 72;
+        const RINGS: u32 = 24;
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(center, with_alpha(color, alpha));
+        for ring in 1..=RINGS {
+            let r = ring as f32 / RINGS as f32;
+            let falloff = (1.0 - r * r).powi(2);
+            let ring_color = with_alpha(color, alpha * falloff);
+            for seg in 0..SEGMENTS {
+                let dir = Vec2::angled(TAU * seg as f32 / SEGMENTS as f32);
+                mesh.colored_vertex(center + dir * radius * r, ring_color);
+            }
+        }
+        let at = |ring: u32, seg: u32| 1 + (ring - 1) * SEGMENTS + seg % SEGMENTS;
+        for seg in 0..SEGMENTS {
+            mesh.add_triangle(0, at(1, seg), at(1, seg + 1));
+            for ring in 1..RINGS {
+                mesh.add_triangle(at(ring, seg), at(ring + 1, seg), at(ring + 1, seg + 1));
+                mesh.add_triangle(at(ring, seg), at(ring + 1, seg + 1), at(ring, seg + 1));
+            }
+        }
+        mesh
+    }
+
+    #[test]
+    fn blobs_match_the_plain_loops_bit_for_bit() {
+        let bits = |mesh: &Mesh| -> Vec<_> {
+            mesh.vertices
+                .iter()
+                .map(|v| {
+                    let floats = [v.pos.x, v.pos.y, v.uv.x, v.uv.y].map(f32::to_bits);
+                    (floats, v.color)
+                })
+                .collect()
+        };
+        let color = Color32::from_rgb(214, 74, 128);
+        for center in [
+            Pos2::ZERO,
+            Pos2::new(422.4, 270.7),
+            Pos2::new(-183.3, 2291.9),
+        ] {
+            for radius in [0.0, 37.3, 1190.4] {
+                for alpha in [0.0, 0.14, 0.6, 1.0] {
+                    let blob = soft_blob(center, radius, color, alpha);
+                    let plain = plain_blob(center, radius, color, alpha);
+                    let case = format!("{center:?}, radius {radius}, opacity {alpha}");
+                    assert!(bits(&blob) == bits(&plain), "vertices at {case}");
+                    assert!(blob.indices == plain.indices, "indices at {case}");
+                    assert_eq!(blob.texture_id, plain.texture_id);
+                }
+            }
+        }
     }
 }

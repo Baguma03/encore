@@ -27,7 +27,10 @@ const ART_DOWNLOAD_MAX: u64 = 20 * 1024 * 1024;
 const THUMB_MAX: u32 = 192;
 /// Longer side of the small copy of a cover.
 const SMALL_COVER: u32 = 96;
-const ARTIST_BG_MAX: u32 = 2560;
+/// Longer side of the artist image, and the largest side of any picture loaded as a texture.
+/// The narrow glyph atlas is kept at least this large (`src/atlas.rs`), as egui panics on a
+/// picture larger than its texture limit.
+pub(crate) const ARTIST_BG_MAX: u32 = 2560;
 const BACKDROP_SMALL: u32 = 64;
 const BACKDROP_LARGE: u32 = 256;
 const BACKDROP_BLUR_SIGMA: f32 = 7.0;
@@ -216,10 +219,67 @@ pub struct ArtLoader {
     /// Online artist image lookups; `None` when they are turned off.
     artists: Option<ArtistFetcher>,
     requested_thumb: RefCell<Option<ArtKey>>,
-    current: Option<ArtTextures>,
-    previous: Option<ArtTextures>,
-    changed_at: Option<Instant>,
+    art: CrossFade<ArtTextures>,
     thumb: Option<Thumb>,
+}
+
+/// What is shown, with what it replaced kept while the cross-fade between them runs.
+struct CrossFade<T> {
+    current: Option<T>,
+    previous: Option<T>,
+    changed_at: Option<Instant>,
+}
+
+impl<T> CrossFade<T> {
+    fn new() -> Self {
+        Self {
+            current: None,
+            previous: None,
+            changed_at: None,
+        }
+    }
+
+    /// Shows `next` from `now` on, fading from what was shown until then.
+    fn show(&mut self, next: T, now: Instant) {
+        self.previous = self.current.replace(next);
+        self.changed_at = Some(now);
+    }
+
+    /// Drops the previous one once the cross-fade is over.
+    fn settle(&mut self, now: Instant) {
+        if self
+            .changed_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= ART_FADE)
+        {
+            self.previous = None;
+        }
+    }
+
+    /// Opacity of the current one over the previous; 1.0 without a previous one.
+    fn fade(&self, now: Instant) -> f32 {
+        match self.changed_at {
+            Some(at) if self.previous.is_some() => {
+                let elapsed = now.saturating_duration_since(at);
+                (elapsed.as_secs_f32() / ART_FADE.as_secs_f32()).min(1.0)
+            }
+            _ => 1.0,
+        }
+    }
+}
+
+/// The most recent request of each kind, which is all that matters after rapid skips, in the
+/// order they are served: a song's art comes before the next thumbnail, whose cover replaces the
+/// bytes kept for it.
+fn latest_of_each(requests: impl Iterator<Item = Request>) -> impl Iterator<Item = Request> {
+    let (mut art, mut thumb, mut artist) = (None, None, None);
+    for req in requests {
+        match req {
+            Request::Art(_) => art = Some(req),
+            Request::Thumb(_) => thumb = Some(req),
+            Request::Artist(..) => artist = Some(req),
+        }
+    }
+    [art, artist, thumb].into_iter().flatten()
 }
 
 impl ArtLoader {
@@ -232,21 +292,12 @@ impl ArtLoader {
         let (req_tx, req_rx) = mpsc::channel::<Request>();
         let (res_tx, res_rx) = mpsc::channel();
 
-        let worker = Worker::new(cfg);
+        let mut worker = Worker::new(cfg);
         let spawned = thread::Builder::new()
             .name("art-loader".into())
             .spawn(move || {
                 while let Ok(req) = req_rx.recv() {
-                    // Only the most recent request of each kind matters after rapid skips.
-                    let (mut art, mut thumb, mut artist) = (None, None, None);
-                    for req in std::iter::once(req).chain(req_rx.try_iter()) {
-                        match req {
-                            Request::Art(_) => art = Some(req),
-                            Request::Thumb(_) => thumb = Some(req),
-                            Request::Artist(..) => artist = Some(req),
-                        }
-                    }
-                    for req in [art, artist, thumb].into_iter().flatten() {
+                    for req in latest_of_each(std::iter::once(req).chain(req_rx.try_iter())) {
                         let loaded = match req {
                             Request::Art(song) => {
                                 let images = worker.load(&song);
@@ -279,9 +330,7 @@ impl ArtLoader {
             requested_artist: RefCell::new(String::new()),
             artists,
             requested_thumb: RefCell::new(None),
-            current: None,
-            previous: None,
-            changed_at: None,
+            art: CrossFade::new(),
             thumb: None,
         }
     }
@@ -308,6 +357,7 @@ impl ArtLoader {
             return;
         };
         let has_image = self
+            .art
             .current
             .as_ref()
             .is_some_and(|art| art.song_file == song.file && art.artist_bg.is_some());
@@ -332,6 +382,7 @@ impl ArtLoader {
 
     /// Uploads finished images as textures. Returns true if the current art changed.
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+        self.art.settle(Instant::now());
         let mut changed = false;
         for (artist, fetched) in self.artists.iter().flat_map(ArtistFetcher::poll) {
             let requested = self.requested.borrow();
@@ -352,8 +403,7 @@ impl ArtLoader {
                         continue;
                     }
                     let textures = upload(ctx, &key.0, *images);
-                    self.previous = self.current.replace(textures);
-                    self.changed_at = Some(Instant::now());
+                    self.art.show(textures, Instant::now());
                     changed = true;
                 }
                 Loaded::Thumb(key, image) => {
@@ -362,7 +412,7 @@ impl ArtLoader {
                     }
                 }
                 Loaded::Artist(key, Some(artist)) => {
-                    let Some(current) = self.current.as_ref().filter(|art| {
+                    let Some(current) = self.art.current.as_ref().filter(|art| {
                         self.requested.borrow().as_ref() == Some(&key)
                             && art.song_file == key.0
                             && art.artist_bg.is_none()
@@ -379,8 +429,7 @@ impl ArtLoader {
                     ));
                     textures.artist_brightness = artist.brightness;
                     textures.artist_scheme = Some(artist.scheme);
-                    self.previous = self.current.replace(textures);
-                    self.changed_at = Some(Instant::now());
+                    self.art.show(textures, Instant::now());
                     changed = true;
                 }
                 Loaded::Artist(_, None) => {}
@@ -390,22 +439,17 @@ impl ArtLoader {
     }
 
     pub fn current(&self) -> Option<&ArtTextures> {
-        self.current.as_ref()
+        self.art.current.as_ref()
     }
 
-    /// The art shown before the current one, kept for cross-fading.
+    /// The art shown before the current one, kept while the cross-fade from it runs.
     pub fn previous(&self) -> Option<&ArtTextures> {
-        self.previous.as_ref()
+        self.art.previous.as_ref()
     }
 
     /// Opacity of the current art during the cross-fade from the previous one.
     pub fn fade(&self) -> f32 {
-        match self.changed_at {
-            Some(at) if self.previous.is_some() => {
-                (at.elapsed().as_secs_f32() / ART_FADE.as_secs_f32()).min(1.0)
-            }
-            _ => 1.0,
-        }
+        self.art.fade(Instant::now())
     }
 
     /// Cover thumbnail of the song last passed to [`Self::request_next`], once loaded.
@@ -478,57 +522,100 @@ pub fn cover_images(cover: DynamicImage, artist: Option<ArtistImage>) -> ArtImag
         artist_brightness: artist.as_ref().map_or(0.5, |a| a.brightness),
         artist_scheme: artist.as_ref().map(|a| a.scheme),
         artist_bg: artist.map(|a| a.image),
-        backdrop: to_color_image(&backdrop(&small)),
-        motion: to_color_image(&motion(&small)),
-        field: to_color_image(&field),
+        backdrop: to_color_image(backdrop(&small).into()),
+        motion: to_color_image(motion(&small).into()),
+        field: to_color_image(field.into()),
         field_tone,
         dominant: dominant_color(&small),
         brightness: brightness(&small),
         scheme: Scheme::from_art(average_color(&small)),
         palette: palette(&imageops::thumbnail(&small, PALETTE_SAMPLE, PALETTE_SAMPLE)),
-        small: to_color_image(&cover.thumbnail(SMALL_COVER, SMALL_COVER).to_rgba8()),
-        cover: to_color_image(&cover.to_rgba8()),
+        small: to_color_image(cover.thumbnail(SMALL_COVER, SMALL_COVER)),
+        cover: to_color_image(cover),
     }
 }
 
+/// Asks MPD for a picture: the `mpc` command, `readpicture` or `albumart`, and the song's file.
+/// `None` when there is none.
+type MpdPicture = Box<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send>;
+
+/// The encoded cover of a song, as MPD sent it.
+struct KeptCover {
+    key: ArtKey,
+    bytes: Vec<u8>,
+}
+
 struct Worker {
-    host: String,
-    port: String,
+    mpd_picture: MpdPicture,
+    /// The cover of the last thumbnail, so that the song is not fetched again when it plays;
+    /// `None` when MPD had none for it.
+    kept: Option<KeptCover>,
     backup: Arc<DynamicImage>,
     http: ureq::Agent,
 }
 
 impl Worker {
     fn new(cfg: &Config) -> Self {
+        let (host, port) = (cfg.mpc_host(), cfg.mpd_port.to_string());
+        Self::with_mpd_picture(Box::new(move |cmd, file| {
+            mpc_picture(&host, &port, cmd, file)
+        }))
+    }
+
+    fn with_mpd_picture(mpd_picture: MpdPicture) -> Self {
         // Songs without a cover show a plain grey square.
         let backup =
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, [80, 80, 80, 255].into()));
         Self {
-            host: cfg.mpc_host(),
-            port: cfg.mpd_port.to_string(),
+            mpd_picture,
+            kept: None,
             backup: Arc::new(backup),
             http: encore::lyrics::sources::new_agent(),
         }
     }
 
     /// The song's cover from MPD (embedded or folder art) or from the MPRIS player's art URL,
-    /// or the backup art.
-    fn cover(&self, song: &SongInfo) -> DynamicImage {
-        match &song.origin {
+    /// or the backup art. A cover from MPD comes with its encoded bytes.
+    fn cover(&self, song: &SongInfo) -> (DynamicImage, Option<Vec<u8>>) {
+        let found = match &song.origin {
             Origin::Mpd => ["readpicture", "albumart"]
                 .into_iter()
-                .find_map(|cmd| self.mpc_image(cmd, &song.file)),
-            Origin::Mpris { art_url } => art_url.as_deref().and_then(|url| self.url_image(url)),
-        }
-        .unwrap_or_else(|| (*self.backup).clone())
+                .find_map(|cmd| self.mpd_image(cmd, &song.file))
+                .map(|(image, bytes)| (image, Some(bytes))),
+            Origin::Mpris { art_url } => art_url
+                .as_deref()
+                .and_then(|url| self.url_image(url))
+                .map(|image| (image, None)),
+        };
+        found.unwrap_or_else(|| ((*self.backup).clone(), None))
     }
 
-    fn thumb(&self, song: &SongInfo) -> ColorImage {
-        to_color_image(&self.cover(song).thumbnail(THUMB_MAX, THUMB_MAX).to_rgba8())
+    /// The song's cover thumbnail. Keeps the cover's bytes for [`Self::load`] in place of those
+    /// of an earlier thumbnail.
+    fn thumb(&mut self, song: &SongInfo) -> ColorImage {
+        self.kept = None;
+        let (cover, bytes) = self.cover(song);
+        self.kept = bytes.map(|mut bytes| {
+            bytes.shrink_to_fit();
+            KeptCover {
+                key: art_key(song),
+                bytes,
+            }
+        });
+        to_color_image(cover.thumbnail(THUMB_MAX, THUMB_MAX))
     }
 
-    fn load(&self, song: &SongInfo) -> ArtImages {
-        cover_images(self.cover(song), artist_image(&song.artist))
+    fn load(&mut self, song: &SongInfo) -> ArtImages {
+        let cover = self
+            .take_kept(&art_key(song))
+            .unwrap_or_else(|| self.cover(song).0);
+        cover_images(cover, artist_image(&song.artist))
+    }
+
+    /// The kept cover if it is the one of `key`; that of another song stays.
+    fn take_kept(&mut self, key: &ArtKey) -> Option<DynamicImage> {
+        let kept = self.kept.take_if(|kept| kept.key == *key)?;
+        image::load_from_memory(&kept.bytes).ok()
     }
 
     /// The image an MPRIS `mpris:artUrl` points to: a `file://` path, an `http(s)://` address
@@ -562,28 +649,34 @@ impl Worker {
             .ok()
     }
 
-    fn mpc_image(&self, cmd: &str, file: &str) -> Option<DynamicImage> {
-        let output = Command::new("mpc")
-            .args(["--host", &self.host, "--port", &self.port, cmd, file])
-            .output();
-        match output {
-            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                match image::load_from_memory(&out.stdout) {
-                    Ok(img) => Some(img),
-                    Err(e) => {
-                        debug!("mpc {cmd} returned undecodable data for {file}: {e}");
-                        None
-                    }
-                }
-            }
-            Ok(_) => {
-                debug!("mpc {cmd} found no art for {file}");
-                None
-            }
+    /// The picture MPD has for `file` under `cmd`, with its encoded bytes; `None` when it does
+    /// not decode.
+    fn mpd_image(&self, cmd: &str, file: &str) -> Option<(DynamicImage, Vec<u8>)> {
+        let bytes = (self.mpd_picture)(cmd, file)?;
+        match image::load_from_memory(&bytes) {
+            Ok(image) => Some((image, bytes)),
             Err(e) => {
-                warn!("failed to run mpc {cmd}: {e}");
+                debug!("mpc {cmd} returned undecodable data for {file}: {e}");
                 None
             }
+        }
+    }
+}
+
+/// What `mpc` prints for the picture command `cmd` on `file`.
+fn mpc_picture(host: &str, port: &str, cmd: &str, file: &str) -> Option<Vec<u8>> {
+    let output = Command::new("mpc")
+        .args(["--host", host, "--port", port, cmd, file])
+        .output();
+    match output {
+        Ok(out) if out.status.success() && !out.stdout.is_empty() => Some(out.stdout),
+        Ok(_) => {
+            debug!("mpc {cmd} found no art for {file}");
+            None
+        }
+        Err(e) => {
+            warn!("failed to run mpc {cmd}: {e}");
+            None
         }
     }
 }
@@ -637,7 +730,7 @@ fn artist_image(artist: &str) -> Option<ArtistImage> {
         img
     };
     Some(ArtistImage {
-        image: to_color_image(&img.to_rgba8()),
+        image: to_color_image(img),
         brightness,
         scheme,
     })
@@ -911,13 +1004,302 @@ fn brightness(img: &RgbaImage) -> f32 {
     }
 }
 
-fn to_color_image(img: &RgbaImage) -> ColorImage {
-    ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+/// The pixels of `img` for a texture, without an RGBA copy of an image that is RGB or RGBA.
+fn to_color_image(img: DynamicImage) -> ColorImage {
+    let size = [img.width() as usize, img.height() as usize];
+    match img {
+        DynamicImage::ImageRgb8(rgb) => ColorImage::from_rgb(size, rgb.as_raw()),
+        img => ColorImage::from_rgba_unmultiplied(size, img.into_rgba8().as_raw()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use image::{ImageFormat, Luma, Rgb, Rgba};
+
     use super::*;
+
+    #[test]
+    fn previous_art_lasts_as_long_as_the_fade() {
+        let start = Instant::now();
+        let mut art = CrossFade::new();
+        art.show("a", start);
+        assert_eq!((art.previous, art.fade(start)), (None, 1.0));
+
+        let second = start + Duration::from_secs(5);
+        art.show("b", second);
+        assert_eq!((art.previous, art.fade(second)), (Some("a"), 0.0));
+        art.settle(second + ART_FADE / 2);
+        assert_eq!(art.previous, Some("a"));
+        assert!((art.fade(second + ART_FADE / 2) - 0.5).abs() < 1e-3);
+        art.settle(second + ART_FADE - Duration::from_millis(1));
+        assert_eq!(art.previous, Some("a"));
+
+        art.settle(second + ART_FADE);
+        assert_eq!((art.current, art.previous), (Some("b"), None));
+        assert_eq!(art.fade(second + ART_FADE), 1.0);
+    }
+
+    #[test]
+    fn a_new_song_during_the_fade_starts_a_new_one() {
+        let start = Instant::now();
+        let mut art = CrossFade::new();
+        art.show("a", start);
+        art.show("b", start);
+        let third = start + ART_FADE / 2;
+        art.show("c", third);
+        // The end of the first fade is only the middle of the second.
+        art.settle(start + ART_FADE);
+        assert_eq!((art.current, art.previous), (Some("c"), Some("b")));
+        assert!((art.fade(start + ART_FADE) - 0.5).abs() < 1e-3);
+        art.settle(third + ART_FADE);
+        assert_eq!((art.current, art.previous), (Some("c"), None));
+    }
+
+    /// A loader without a worker thread, and the ends of its channels that a worker holds.
+    fn loader() -> (ArtLoader, mpsc::Receiver<Request>, mpsc::Sender<Loaded>) {
+        let (tx, requests) = mpsc::channel();
+        let (loaded, rx) = mpsc::channel();
+        let loader = ArtLoader {
+            tx,
+            rx,
+            requested: RefCell::new(None),
+            requested_artist: RefCell::new(String::new()),
+            artists: None,
+            requested_thumb: RefCell::new(None),
+            art: CrossFade::new(),
+            thumb: None,
+        };
+        (loader, requests, loaded)
+    }
+
+    #[test]
+    fn poll_drops_the_previous_art_after_a_new_song_and_after_an_artist_image() {
+        let ctx = egui::Context::default();
+        let (mut loader, _requests, loaded) = loader();
+        let end_fade = |loader: &mut ArtLoader| {
+            assert!(loader.previous().is_some());
+            loader.art.changed_at = Instant::now().checked_sub(ART_FADE);
+            assert!(!loader.poll(&ctx));
+            assert!(loader.previous().is_none());
+            assert_eq!(loader.fade(), 1.0);
+        };
+        for file in ["a.flac", "b.flac"] {
+            let song = mpd_song(file);
+            loader.request(&song);
+            let images = cover_images(split_cover(20, 220, 8, 8), None);
+            let art = Loaded::Art(art_key(&song), Box::new(images));
+            loaded.send(art).unwrap();
+            assert!(loader.poll(&ctx));
+        }
+        assert_eq!(loader.previous().unwrap().song_file, "a.flac");
+        end_fade(&mut loader);
+
+        let artist = ArtistImage {
+            image: to_color_image(split_cover(20, 220, 8, 8)),
+            brightness: 0.5,
+            scheme: Scheme::default(),
+        };
+        let key = art_key(&mpd_song("b.flac"));
+        loaded
+            .send(Loaded::Artist(key, Some(Box::new(artist))))
+            .unwrap();
+        assert!(loader.poll(&ctx));
+        assert!(loader.previous().unwrap().artist_bg.is_none());
+        end_fade(&mut loader);
+        assert!(loader.current().unwrap().artist_bg.is_some());
+    }
+
+    #[test]
+    fn color_images_equal_those_of_the_rgba_copy() {
+        let v = |x: u32, y: u32| (x * 37 + y * 11) as u8;
+        let wide = |x: u32, y: u32| (x * 9000 + y * 777) as u16;
+        let images: [DynamicImage; 7] = [
+            image::RgbImage::from_fn(7, 5, |x, y| Rgb([v(x, y), v(y, x), 250])).into(),
+            RgbaImage::from_fn(7, 5, |x, y| Rgba([v(x, y), v(y, x), 250, v(x, y + 9)])).into(),
+            RgbaImage::from_fn(2, 1, |x, _| Rgba([200, 100, 50, x as u8 * 255])).into(),
+            image::GrayImage::from_fn(7, 5, |x, y| Luma([v(x, y)])).into(),
+            DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(7, 5, |x, y| Luma([wide(x, y)]))),
+            DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(7, 5, |x, y| {
+                Rgb([wide(x, y), wide(y, x), 65000])
+            })),
+            DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(7, 5, |x, y| {
+                Rgba([wide(x, y), wide(y, x), 65000, wide(y, x)])
+            })),
+        ];
+        for img in images {
+            let size = [img.width() as usize, img.height() as usize];
+            let expected = ColorImage::from_rgba_unmultiplied(size, img.to_rgba8().as_raw());
+            let color = img.color();
+            assert_eq!(to_color_image(img), expected, "{color:?}");
+        }
+    }
+
+    fn mpd_song(file: &str) -> SongInfo {
+        SongInfo {
+            id: 1,
+            file: file.into(),
+            title: "T".into(),
+            artist: String::new(),
+            album: String::new(),
+            duration: None,
+            origin: Origin::Mpd,
+        }
+    }
+
+    /// An encoded cover of one shade of grey.
+    fn png(shade: u8) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        split_cover(shade, shade, 4, 4)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    /// The commands a worker sent, as `command file`.
+    type Calls = Arc<Mutex<Vec<String>>>;
+
+    /// A worker whose MPD has `pictures`, each a command, a file and the bytes it answers with.
+    fn worker(pictures: Vec<(&'static str, &'static str, Vec<u8>)>) -> (Worker, Calls) {
+        let calls = Calls::default();
+        let log = Arc::clone(&calls);
+        let worker = Worker::with_mpd_picture(Box::new(move |cmd, file| {
+            log.lock().unwrap().push(format!("{cmd} {file}"));
+            pictures
+                .iter()
+                .find(|(c, f, _)| (*c, *f) == (cmd, file))
+                .map(|(.., bytes)| bytes.clone())
+        }));
+        (worker, calls)
+    }
+
+    fn taken(calls: &Calls) -> Vec<String> {
+        std::mem::take(&mut *calls.lock().unwrap())
+    }
+
+    fn shade(images: &ArtImages) -> u8 {
+        images.cover.pixels[0].r()
+    }
+
+    #[test]
+    fn the_next_songs_cover_is_fetched_once() {
+        let (mut worker, calls) = worker(vec![("readpicture", "a", png(10))]);
+        let song = mpd_song("a");
+        assert_eq!(worker.thumb(&song).pixels[0].r(), 10);
+        assert_eq!(shade(&worker.load(&song)), 10);
+        assert_eq!(taken(&calls), ["readpicture a"]);
+        // The bytes are used up, so the next load asks again.
+        assert!(worker.kept.is_none());
+        assert_eq!(shade(&worker.load(&song)), 10);
+        assert_eq!(taken(&calls), ["readpicture a"]);
+    }
+
+    #[test]
+    fn another_song_than_the_one_with_the_thumbnail_gets_its_own_cover() {
+        let (mut worker, calls) = worker(vec![
+            ("readpicture", "a", png(10)),
+            ("readpicture", "b", png(90)),
+        ]);
+        worker.thumb(&mpd_song("a"));
+        taken(&calls);
+        assert_eq!(shade(&worker.load(&mpd_song("b"))), 90);
+        assert_eq!(taken(&calls), ["readpicture b"]);
+        // The kept cover stays for its own song.
+        assert_eq!(shade(&worker.load(&mpd_song("a"))), 10);
+        assert!(taken(&calls).is_empty());
+    }
+
+    #[test]
+    fn kept_bytes_belong_to_file_and_origin() {
+        let (mut worker, calls) = worker(vec![("readpicture", "a", png(10))]);
+        worker.thumb(&mpd_song("a"));
+        taken(&calls);
+        let elsewhere = SongInfo {
+            origin: Origin::Mpris { art_url: None },
+            ..mpd_song("a")
+        };
+        assert_eq!(shade(&worker.load(&elsewhere)), 80);
+        assert!(worker.kept.is_some());
+        assert!(taken(&calls).is_empty());
+    }
+
+    #[test]
+    fn a_new_thumbnail_replaces_the_kept_bytes() {
+        let (mut worker, calls) = worker(vec![
+            ("readpicture", "a", png(10)),
+            ("readpicture", "b", png(90)),
+        ]);
+        worker.thumb(&mpd_song("a"));
+        worker.thumb(&mpd_song("b"));
+        taken(&calls);
+        assert_eq!(shade(&worker.load(&mpd_song("a"))), 10);
+        assert_eq!(taken(&calls), ["readpicture a"]);
+        assert_eq!(shade(&worker.load(&mpd_song("b"))), 90);
+        assert!(taken(&calls).is_empty());
+        // One without a cover leaves nothing, neither its own nor the earlier one.
+        worker.thumb(&mpd_song("a"));
+        worker.thumb(&mpd_song("none"));
+        assert!(worker.kept.is_none());
+        taken(&calls);
+        assert_eq!(shade(&worker.load(&mpd_song("none"))), 80);
+        assert_eq!(taken(&calls), ["readpicture none", "albumart none"]);
+    }
+
+    #[test]
+    fn undecodable_bytes_are_not_kept() {
+        let (mut worker, calls) = worker(vec![
+            ("readpicture", "a", b"no picture".to_vec()),
+            ("albumart", "a", png(10)),
+            ("readpicture", "b", b"no picture".to_vec()),
+            ("albumart", "b", b"nor this".to_vec()),
+        ]);
+        worker.thumb(&mpd_song("a"));
+        assert_eq!(taken(&calls), ["readpicture a", "albumart a"]);
+        // The bytes that decoded are kept.
+        assert_eq!(shade(&worker.load(&mpd_song("a"))), 10);
+        assert!(taken(&calls).is_empty());
+
+        assert_eq!(worker.thumb(&mpd_song("b")).pixels[0].r(), 80);
+        assert_eq!(taken(&calls), ["readpicture b", "albumart b"]);
+        assert!(worker.kept.is_none());
+    }
+
+    #[test]
+    fn covers_from_an_art_url_are_not_kept() {
+        let (mut worker, calls) = worker(Vec::new());
+        let data = base64::engine::general_purpose::STANDARD.encode(png(10));
+        let song = SongInfo {
+            origin: Origin::Mpris {
+                art_url: Some(format!("data:image/png;base64,{data}")),
+            },
+            ..mpd_song("a")
+        };
+        assert_eq!(worker.thumb(&song).pixels[0].r(), 10);
+        assert!(worker.kept.is_none());
+        assert_eq!(shade(&worker.load(&song)), 10);
+        assert!(taken(&calls).is_empty());
+    }
+
+    #[test]
+    fn a_batch_serves_the_latest_art_before_the_latest_thumbnail() {
+        let batch = vec![
+            Request::Thumb(mpd_song("b")),
+            Request::Art(mpd_song("a")),
+            Request::Thumb(mpd_song("c")),
+            Request::Artist(art_key(&mpd_song("b")), "Artist".into()),
+            Request::Art(mpd_song("b")),
+        ];
+        let served: Vec<String> = latest_of_each(batch.into_iter())
+            .map(|req| match req {
+                Request::Art(song) => format!("art {}", song.file),
+                Request::Thumb(song) => format!("thumb {}", song.file),
+                Request::Artist(key, _) => format!("artist {}", key.0),
+            })
+            .collect();
+        assert_eq!(served, ["art b", "artist b", "thumb c"]);
+    }
 
     #[test]
     fn data_uris() {

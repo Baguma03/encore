@@ -668,7 +668,7 @@ impl Turn<'_> {
 fn sign(painter: &Painter, sheet: &Sheet, view: &View, lyrics: &Lyrics, artist: &str, alpha: f32) {
     let signatures = view.singers.map(|singers| {
         let mut hasher = DefaultHasher::new();
-        (artist, format!("{singers:?}")).hash(&mut hasher);
+        (artist, singers).hash(&mut hasher);
         hash_lyrics(lyrics, &mut hasher);
         kept(painter, "handwritten-signatures", hasher.finish(), || {
             let fits = singers.fits(lyrics);
@@ -833,7 +833,14 @@ fn paint_title_page(
         artist_time,
         alpha * QUIET_ALPHA,
     );
-    if now < artist_time.written {
+    let moving = if view.motion {
+        now < artist_time.written
+    } else {
+        [title_time, artist_time]
+            .iter()
+            .any(|t| t.moving(now, false))
+    };
+    if moving {
         keep_writing(painter, view);
     }
 }
@@ -1086,7 +1093,7 @@ fn wobble(seed: u32, t: f32) -> f32 {
 
 /// One row's highlighter stroke, uneven like one drawn by hand. Positions are relative to the
 /// start of the row's baseline and in units of the font size.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Stroke {
     /// Decides the unevenness.
     seed: u32,
@@ -1136,14 +1143,14 @@ impl Stroke {
         (inside / SOFT + 0.5).clamp(0.0, 1.0)
     }
 
-    /// The stroke in `colour` for a row whose baseline starts at `origin`, at `size`. The
-    /// marker leaves more ink where it stops and starts, and faint streaks along the stroke.
-    fn mesh(self, origin: Pos2, size: f32, colour: Color32, alpha: f32, pixel: f32) -> Mesh {
-        const ROWS: u32 = 9;
-        let mut mesh = Mesh::default();
+    /// The stroke for a row at `size`. The marker leaves more ink where it stops and starts, and
+    /// faint streaks along the stroke.
+    fn trace(self, size: f32, pixel: f32) -> Trace {
+        const ROWS: u32 = Trace::ROWS;
         let columns = ((self.end + MARK_REACH) / 0.12).ceil().max(4.0) as u32 + 2;
         // The outermost vertices are clear and a pixel out, for a smooth edge.
         let soft = pixel.max(size * 0.012) / size;
+        let mut points = Vec::with_capacity(((columns + 1) * (ROWS + 1)) as usize);
         for i in 0..=columns {
             for j in 0..=ROWS {
                 let v = (j as f32 - 1.0).clamp(0.0, (ROWS - 2) as f32) / (ROWS - 2) as f32;
@@ -1167,12 +1174,96 @@ impl Stroke {
                 let dense = (1.0 - near / 0.22).clamp(0.0, 1.0).powi(2);
                 let streak = 0.025 * wobble(self.seed ^ 0x77, v * 7.0);
                 let ink = lerp(MARK_ALPHA + streak, MARK_DENSE, dense);
-                let ink = if edge { 0.0 } else { ink * alpha };
-                mesh.colored_vertex(origin + Vec2::new(x, y) * size, with_alpha(colour, ink));
+                let ink = if edge { 0.0 } else { ink };
+                points.push((Vec2::new(x, y) * size, ink));
             }
         }
-        add_grid(&mut mesh, 0, columns, ROWS);
+        Trace { points, columns }
+    }
+}
+
+/// A row's highlighter stroke without its place on the page, its colour and its opacity.
+#[derive(Clone)]
+struct Trace {
+    /// Where its vertices are from the start of the row's baseline, and how much ink is there,
+    /// column by column.
+    points: Vec<(Vec2, f32)>,
+    columns: u32,
+}
+
+impl Trace {
+    const ROWS: u32 = 9;
+
+    /// The stroke in `colour` at opacity `alpha`, for a row whose baseline starts at `origin`.
+    fn mesh(&self, origin: Pos2, colour: Color32, alpha: f32) -> Mesh {
+        let mut mesh = Mesh::default();
+        mesh.reserve_vertices(self.points.len());
+        mesh.reserve_triangles((2 * self.columns * Self::ROWS) as usize);
+        for &(at, ink) in &self.points {
+            mesh.colored_vertex(origin + at, with_alpha(colour, ink * alpha));
+        }
+        add_grid(&mut mesh, 0, self.columns, Self::ROWS);
         mesh
+    }
+}
+
+/// A highlighted row of the flow, with everything its parts depend on. Rows with a finished
+/// stroke are kept from one frame to the next, as both parts stay the same while they rest.
+#[derive(Clone)]
+struct MarkedRow {
+    /// Its step, and its number among the rows of the step.
+    place: (usize, usize),
+    stroke: Stroke,
+    size: f32,
+    /// Size of a pixel, for the edge of the stroke.
+    pixel: f32,
+    trace: Trace,
+    /// The writing in its own ink. A new texture for the letters comes with new galleys, and as
+    /// long as this one is held, no other can have its address.
+    plain: Arc<Galley>,
+    /// How far the highlighter has not faded, from 0 to 1.
+    fade: f32,
+    /// The writing in the ink it has on the stroke.
+    inked: Arc<Galley>,
+}
+
+impl MarkedRow {
+    /// The row with the parts of `before`, the same row in the last frame, that are still right.
+    fn new(
+        before: Option<Self>,
+        place: (usize, usize),
+        stroke: Stroke,
+        plain: &Arc<Galley>,
+        size: f32,
+        fade: f32,
+        pixel: f32,
+    ) -> Self {
+        let (trace, inked) = before
+            .filter(|b| b.stroke == stroke && b.size == size)
+            .map_or((None, None), |b| {
+                let is_inked = Arc::ptr_eq(&b.plain, plain) && b.fade == fade;
+                (
+                    (b.pixel == pixel).then_some(b.trace),
+                    is_inked.then_some(b.inked),
+                )
+            });
+        let ink = || {
+            let base = baseline(plain);
+            Arc::new(recoloured(plain, |at| {
+                let cover = stroke.cover(Vec2::new(at.x, at.y - base) / size);
+                mix(MARKED_INK, INK, cover * fade)
+            }))
+        };
+        Self {
+            place,
+            stroke,
+            size,
+            pixel,
+            trace: trace.unwrap_or_else(|| stroke.trace(size, pixel)),
+            plain: Arc::clone(plain),
+            fade,
+            inked: inked.unwrap_or_else(ink),
+        }
     }
 }
 
@@ -1230,16 +1321,25 @@ impl Timing {
         level * (1.0 - ramp(now, self.leaves, self.clear))
     }
 
-    /// Opacity of the line while it appears whole, without motion.
-    fn still_fade(self, now: f64) -> f32 {
-        let fade = (self.written - self.start).min(STILL_FADE);
-        ramp(now, self.start, fade)
+    /// Seconds the line takes to appear: written with `motion`, else faded in whole.
+    fn appearing(self, motion: bool) -> f64 {
+        let writing = self.written - self.start;
+        if motion {
+            writing
+        } else {
+            writing.min(STILL_FADE)
+        }
     }
 
-    /// Whether anything about the line changes at `now`.
-    fn moving(self, now: f64) -> bool {
+    /// Opacity of the line while it appears whole, without motion.
+    fn still_fade(self, now: f64) -> f32 {
+        ramp(now, self.start, self.appearing(false))
+    }
+
+    /// Whether anything about the line changes at `now`, shown with `motion` or without.
+    fn moving(self, now: f64, motion: bool) -> bool {
         [
-            (self.start, self.written - self.start),
+            (self.start, self.appearing(motion)),
             (self.over, self.fade),
             (self.leaves, self.clear),
         ]
@@ -1885,11 +1985,13 @@ impl Flow {
             .collect()
     }
 
-    /// Whether anything changes at `now`.
-    fn moving(&self, now: f64) -> bool {
+    /// Whether anything changes at `now`, shown with `motion` or without. Without it the strokes
+    /// of the highlighter appear whole and fade in with their step.
+    fn moving(&self, now: f64, motion: bool) -> bool {
         self.blocks.iter().any(|b| {
             (b.time..b.time + b.glide.max(STILL_FADE)).contains(&now)
-                || b.pens.iter().chain(&b.marks).any(|p| p.moving(now))
+                || b.pens.iter().any(|p| p.moving(now, motion))
+                || motion && b.marks.iter().any(|m| m.moving(now, motion))
         })
     }
 }
@@ -1970,11 +2072,14 @@ fn marks(steps: &[Step], k: usize, widths: Vec<f64>) -> Vec<Timing> {
         .collect()
 }
 
+/// Name of the slot with the [`MarkedRow`]s of the last frame.
+const MARKED_ROWS: &str = "handwritten-marked-rows";
+
 /// Paints the flow in `area` at opacity `alpha`. Without motion the lines take their next
 /// places at once and fade in there.
 fn paint_flow(painter: &Painter, area: Rect, unit: f32, view: &View, flow: &Flow, alpha: f32) {
     let now = view.player.elapsed().as_secs_f64();
-    if flow.moving(now) {
+    if flow.moving(now, view.motion) {
         keep_writing(painter, view);
     }
     let current = flow.current(now);
@@ -1993,6 +2098,11 @@ fn paint_flow(painter: &Painter, area: Rect, unit: f32, view: &View, flow: &Flow
     let edge = flow.size * EDGE;
     let top_edge = (flow.size * TOP_EDGE).min(unit * PAGE_GAP * TOP_EDGE_SHARE);
     let marker = mark_colour(view);
+    // Only the rows of this frame go back, so those that left the page are dropped.
+    let slot = Id::unique(MARKED_ROWS);
+    let taken = painter.ctx().data_mut(|d| d.remove_temp(slot));
+    let mut rows_before: Vec<MarkedRow> = taken.unwrap_or_default();
+    let mut rows_kept = Vec::new();
     for placed in flow.place(position) {
         let block = &flow.blocks[placed.step];
         let size = block.size;
@@ -2033,22 +2143,26 @@ fn paint_flow(painter: &Painter, area: Rect, unit: f32, view: &View, flow: &Flow
                     } else {
                         (1.0, if placed.distance < 0.0 { 0.0 } else { settled })
                     };
-                    let base = baseline(&galley);
                     let seed = (placed.step * 31 + n) as u32;
                     let stroke = Stroke::new(seed, galley.size().x / size, drawn);
-                    let origin = pos + Vec2::new(0.0, base);
-                    let mesh = stroke.mesh(origin, size, marker, fade * clear * alpha, 1.0 / ppp);
-                    painter.add(mesh);
-                    let inked = recoloured(&galley, |at| {
-                        let cover = stroke.cover(Vec2::new(at.x, at.y - base) / size);
-                        mix(MARKED_INK, INK, cover * fade)
-                    });
-                    paint_scaled(painter, pos, Arc::new(inked), placed.scale, ink);
+                    let place = (placed.step, n);
+                    let before = rows_before.iter().position(|r| r.place == place);
+                    let before = before.map(|i| rows_before.swap_remove(i));
+                    let row = MarkedRow::new(before, place, stroke, &galley, size, fade, 1.0 / ppp);
+                    let origin = pos + Vec2::new(0.0, baseline(&galley));
+                    painter.add(row.trace.mesh(origin, marker, fade * clear * alpha));
+                    paint_scaled(painter, pos, Arc::clone(&row.inked), placed.scale, ink);
+                    if drawn >= 1.0 {
+                        rows_kept.push(row);
+                    }
                     continue;
                 }
                 paint_scaled(painter, pos, galley, placed.scale, ink);
             }
         }
+    }
+    if !rows_kept.is_empty() {
+        painter.ctx().data_mut(|d| d.insert_temp(slot, rows_kept));
     }
 }
 
@@ -2137,7 +2251,7 @@ fn paint_lyrics(
         book
     });
     let now = view.player.elapsed().as_secs_f64();
-    if book.timings.iter().any(|t| t.moving(now)) {
+    if book.timings.iter().any(|t| t.moving(now, view.motion)) {
         keep_writing(painter, view);
     }
 
@@ -2548,6 +2662,526 @@ mod tests {
             assert_eq!(half.cover(Vec2::new(8.0, -0.2)), 0.0);
             let [start, _] = [Stroke::new(seed, 9.0, 0.0), whole];
             assert_eq!(start.cover(Vec2::new(0.5, -0.2)), 0.0);
+        }
+    }
+
+    /// Everything that decides how shapes look, to the bit: opacities, places and vertices.
+    fn to_the_bit(shapes: &[ClippedShape]) -> Vec<Vec<u32>> {
+        let vertices = |mesh: &Mesh| {
+            let bits = |v: &Vertex| {
+                let at = [v.pos.x, v.pos.y, v.uv.x, v.uv.y].map(f32::to_bits);
+                [
+                    at[0],
+                    at[1],
+                    at[2],
+                    at[3],
+                    u32::from_ne_bytes(v.color.to_array()),
+                ]
+            };
+            let points = mesh.vertices.iter().flat_map(bits);
+            points
+                .chain(mesh.indices.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let all = shapes.iter().map(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) => vertices(mesh),
+            egui::Shape::Text(text) => {
+                let place = [text.opacity_factor, text.pos.x, text.pos.y];
+                let mut bits = place.map(f32::to_bits).to_vec();
+                for PlacedRow { pos, row, .. } in &text.galley.rows {
+                    bits.extend([pos.x, pos.y].map(f32::to_bits));
+                    bits.extend(vertices(&row.visuals.mesh));
+                }
+                bits
+            }
+            other => panic!("{other:?} in the flow"),
+        });
+        all.collect()
+    }
+
+    /// A flow of highlighted lines drawn by itself.
+    struct FlowPage {
+        ctx: egui::Context,
+        flow: Flow,
+        area: Rect,
+        alpha: f32,
+        motion: bool,
+        /// Pixels per point, and the side of the font atlas.
+        ppp: f32,
+        atlas: usize,
+    }
+
+    impl FlowPage {
+        fn new(source: &str, motion: bool) -> Self {
+            let area = Rect::from_min_size(Pos2::new(61.3, 140.7), Vec2::new(800.0, 640.0));
+            let mut page = Self {
+                ctx: with_fonts(),
+                flow: flow_at(&[], area.size(), 85.0),
+                area,
+                alpha: 1.0,
+                motion,
+                ppp: 1.0,
+                atlas: 4096,
+            };
+            page.set(source, 85.0);
+            page
+        }
+
+        /// Shows the lines of `source` at `largest` at the most.
+        fn set(&mut self, source: &str, largest: f32) {
+            let lyrics = encore::lyrics::lrc::parse_lrc(source);
+            let size = self.area.size();
+            let mut flow = None;
+            self.run(|painter| {
+                let (steps, words, strokes) = measured(painter, &lyrics);
+                flow = Some(Flow::new(&steps, &words, &strokes, size, largest, true));
+            });
+            self.flow = flow.expect("a flow");
+        }
+
+        /// Runs a frame; returns its shapes and whether it asks for the next one at once.
+        fn run(&self, mut paint: impl FnMut(&Painter)) -> (Vec<ClippedShape>, bool) {
+            let viewport = egui::ViewportInfo {
+                native_pixels_per_point: Some(self.ppp),
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WIDE)),
+                max_texture_side: Some(self.atlas),
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_ui(input, |ui| paint(ui.painter()));
+            output.textures_delta.clear();
+            let root = &output.viewport_output[&egui::ViewportId::ROOT];
+            (output.shapes, root.repaint_delay.is_zero())
+        }
+
+        fn frame(&self, now: f64, state: PlayState) -> (Vec<ClippedShape>, bool) {
+            let mut player = player_at(now, None);
+            player.state = state;
+            let view = View {
+                motion: self.motion,
+                lyrics_writing: LyricsWriting::Highlight,
+                ..test_view(&player)
+            };
+            self.run(|p| paint_flow(p, self.area, 1080.0, &view, &self.flow, self.alpha))
+        }
+
+        fn draw(&self, now: f64) -> Vec<ClippedShape> {
+            self.frame(now, PlayState::Paused).0
+        }
+
+        /// The same with nothing kept from the frame before.
+        fn draw_anew(&self, now: f64) -> Vec<ClippedShape> {
+            let slot = Id::unique(MARKED_ROWS);
+            self.ctx.data_mut(|d| d.remove_temp::<Vec<MarkedRow>>(slot));
+            self.draw(now)
+        }
+
+        fn asks(&self, now: f64) -> bool {
+            // What the frame before asked for is answered first.
+            (0..3).fold(false, |_, _| self.frame(now, PlayState::Playing).1)
+        }
+
+        fn kept(&self) -> Vec<MarkedRow> {
+            let slot = Id::unique(MARKED_ROWS);
+            self.ctx.data(|d| d.get_temp(slot)).unwrap_or_default()
+        }
+
+        fn places(&self) -> Vec<(usize, usize)> {
+            self.kept().iter().map(|r| r.place).collect()
+        }
+    }
+
+    /// Steps of one row, of several, and of two lines, some close together and the last one after
+    /// a gap.
+    const MARKED: &str = "[00:04.00]Oh\n\
+        [00:08.00]Paper boats are drifting under the old stone bridge tonight, my friend\n\
+        [00:12.00]Harbour bells\n[00:12.00]Ringing low\n[00:13.20]Hey\n[00:14.10]Now\n\
+        [00:15.00]\n[00:20.00]Nobody rows here any more\n";
+
+    #[test]
+    fn kept_rows_look_as_if_drawn_anew() {
+        let other = MARKED
+            .replace("Oh", "Ay")
+            .replace("Harbour bells", "Quartz lamps");
+        for motion in [true, false] {
+            let mut page = FlowPage::new(MARKED, motion);
+            // Each frame draws from what the one before it left.
+            let check = |page: &FlowPage, now: f64| {
+                let drawn = to_the_bit(&page.draw(now));
+                assert!(drawn == to_the_bit(&page.draw_anew(now)), "at {now}");
+            };
+            for i in 0..=700 {
+                check(&page, 3.5 + f64::from(i) / 60.0);
+            }
+            for now in [6.0, 10.0, 12.9] {
+                check(&page, now);
+                page.alpha = 0.37;
+                check(&page, now);
+                page.area = page.area.translate(Vec2::new(17.4, 5.9));
+                check(&page, now);
+                page.alpha = 1.0;
+                for size in [40.0, 40.3, 85.0] {
+                    page.set(MARKED, size);
+                    check(&page, now);
+                }
+                page.set(&other, 85.0);
+                check(&page, now);
+                page.set(MARKED, 85.0);
+                for ppp in [1.5, 1.0] {
+                    page.ppp = ppp;
+                    check(&page, now);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kept_rows_stay_as_they_are_while_they_move() {
+        let page = FlowPage::new(MARKED, true);
+        let block = &page.flow.blocks[0];
+        assert!(block.marks[0].written < block.time + block.glide - 0.05);
+        page.draw(block.marks[0].written);
+        let [row] = page.kept().try_into().ok().expect("one row");
+        let look = |galley: &Galley| {
+            let vertices = galley
+                .rows
+                .iter()
+                .map(|r| (r.pos, r.row.visuals.mesh.clone()));
+            vertices.collect::<Vec<_>>()
+        };
+        let before = look(&row.inked);
+        let mut between_pixels = 0;
+        for i in 1..=5 {
+            let shapes = page.draw(block.marks[0].written + 0.02 * f64::from(i));
+            let text = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            });
+            let moved = text.expect("the row").galley.rows[0].pos != row.plain.rows[0].pos;
+            between_pixels += u32::from(moved);
+            let [kept] = page.kept().try_into().ok().expect("one row");
+            assert!(Arc::ptr_eq(&kept.inked, &row.inked) && Arc::ptr_eq(&kept.plain, &row.plain));
+            assert!(look(&kept.inked) == before);
+        }
+        assert!(between_pixels > 0);
+
+        // Neither a place between pixels nor a scale reaches the galley that was handed in.
+        for (x, scale) in [(10.0, 1.0), (10.3, 1.0), (10.0, 0.7), (10.3, 0.7)] {
+            page.run(|painter| {
+                let pos = Pos2::new(x, 20.0);
+                paint_scaled(painter, pos, Arc::clone(&row.inked), scale, 1.0);
+            });
+            assert!(look(&row.inked) == before, "at {x}, scaled by {scale}");
+        }
+    }
+
+    #[test]
+    fn a_marked_row_keeps_only_what_its_inputs_leave_right() {
+        let ctx = with_fonts();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let look = |row: &MarkedRow| {
+                let ink = row.trace.mesh(Pos2::new(3.3, 7.1), INK, 0.6);
+                let letters = row.inked.rows[0].visuals.mesh.clone();
+                (ink.vertices, ink.indices, letters)
+            };
+            let other = lay_out(ui.painter(), "Something else", 20.0);
+            for (seed, text, size) in [
+                (0, "Oh", 85.0),
+                (32, "Paper boats are drifting", 61.7),
+                (4711, "jolly", 23.0),
+            ] {
+                let galley = lay_out(ui.painter(), text, size);
+                let stroke = Stroke::new(seed, galley.size().x / size, 1.0);
+                let new = |before, stroke, galley: &Arc<Galley>, size, fade, pixel| {
+                    MarkedRow::new(before, (1, 0), stroke, galley, size, fade, pixel)
+                };
+                let row = new(None, stroke, &galley, size, 0.5, 1.0);
+                let same_text = Arc::new(Galley::clone(&galley));
+                let next = Stroke::new(seed + 1, galley.size().x / size, 1.0);
+                let wider = Stroke::new(seed, galley.size().x / size + 0.1, 1.0);
+                // With whether the stroke and the letters are still right.
+                let cases = [
+                    ("nothing", stroke, &galley, size, 0.5, 1.0, [true, true]),
+                    ("galley", stroke, &same_text, size, 0.5, 1.0, [true, false]),
+                    ("fade", stroke, &galley, size, 0.4, 1.0, [true, false]),
+                    ("pixel", stroke, &galley, size, 0.5, 2.0, [false, true]),
+                    ("seed", next, &galley, size, 0.5, 1.0, [false, false]),
+                    ("width", wider, &galley, size, 0.5, 1.0, [false, false]),
+                    (
+                        "size",
+                        stroke,
+                        &galley,
+                        size + 0.5,
+                        0.5,
+                        1.0,
+                        [false, false],
+                    ),
+                ];
+                for (changed, stroke, galley, size, fade, pixel, right) in cases {
+                    let anew = new(None, stroke, galley, size, fade, pixel);
+                    let now = new(Some(row.clone()), stroke, galley, size, fade, pixel);
+                    assert!(look(&now) == look(&anew), "{changed}");
+                    // Parts that belong to no row show up where they are taken over.
+                    let mut marked = row.clone();
+                    marked.trace.points.clear();
+                    marked.inked = Arc::clone(&other);
+                    let now = new(Some(marked), stroke, galley, size, fade, pixel);
+                    let taken = [now.trace.points.is_empty(), Arc::ptr_eq(&now.inked, &other)];
+                    assert_eq!(taken, right, "{changed}");
+                    // The next frame compares with the inputs of this one.
+                    assert!(Arc::ptr_eq(&now.plain, galley));
+                    let inputs = (now.stroke, now.size, now.fade, now.pixel);
+                    assert_eq!(inputs, (stroke, size, fade, pixel));
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn rows_are_kept_from_the_end_of_their_stroke_until_they_leave() {
+        let page = FlowPage::new(MARKED, true);
+        let (first, second) = (&page.flow.blocks[0], &page.flow.blocks[1]);
+        let rows = second.marks.len();
+        assert!(rows > 1);
+        let of_second: Vec<_> = (0..rows).map(|n| (1, n)).collect();
+        let check = |now: f64, expected: &[(usize, usize)]| {
+            page.draw(now);
+            assert_eq!(page.places(), expected, "at {now}");
+        };
+        check(3.0, &[]);
+        check(first.marks[0].written - 0.01, &[]);
+        check(first.marks[0].written, &[(0, 0)]);
+        check(7.0, &[(0, 0)]);
+        // The first line moves up and its highlighter fades.
+        check(second.time + 0.05, &[(0, 0)]);
+        check(second.time + second.glide, &[]);
+        check(second.marks[0].written, &of_second[..1]);
+        check(11.0, &of_second);
+        // A jump to where no row is marked, to one where others are, and past them.
+        check(3.0, &[]);
+        check(11.0, &of_second);
+        check(12.9, &[(2, 0), (2, 1)]);
+        check(60.0, &[(5, 0)]);
+        assert!(page
+            .ctx
+            .data(|d| d.get_temp::<Vec<MarkedRow>>(Id::unique(MARKED_ROWS)))
+            .is_some());
+        check(0.0, &[]);
+
+        let still = FlowPage::new(MARKED, false);
+        still.draw(11.0);
+        assert_eq!(still.places(), of_second);
+        still.draw(3.0);
+        assert_eq!(still.places(), []);
+    }
+
+    #[test]
+    fn letters_follow_the_font_atlas_when_it_is_emptied() {
+        let mut page = FlowPage::new(MARKED, true);
+        // Each letter's place in the atlas.
+        let texture = |galley: &Galley| -> Vec<Pos2> {
+            let mesh = &galley.rows[0].visuals.mesh;
+            let first = mesh.vertices.iter().map(|v| v.uv);
+            first.collect()
+        };
+        page.draw(6.0);
+        let [before] = page.kept().try_into().ok().expect("one row");
+        page.atlas -= 64;
+        let drawn = to_the_bit(&page.draw(6.0));
+        let [after] = page.kept().try_into().ok().expect("one row");
+        assert!(!Arc::ptr_eq(&before.plain, &after.plain));
+        assert!(texture(&before.plain) != texture(&after.plain));
+        assert!(texture(&before.inked) != texture(&after.inked));
+        assert!(drawn == to_the_bit(&page.draw_anew(6.0)));
+        // The stroke has no letters.
+        assert!(before.trace.points == after.trace.points);
+    }
+
+    #[test]
+    fn without_motion_frames_are_asked_for_while_something_fades_only() {
+        const FRAME: f64 = 1.0 / 60.0;
+        let mut page = FlowPage::new(MARKED, false);
+        let blocks = page.flow.blocks.clone();
+        let step = |now: f64| {
+            let window = |b: &Block| (b.time..b.time + b.glide.max(STILL_FADE)).contains(&now);
+            blocks.iter().any(window)
+        };
+        let within = |times: &[Timing], now: f64, longest: f64| {
+            let window = |t: &Timing| t.start..t.start + (t.written - t.start).min(longest);
+            times.iter().any(|t| window(t).contains(&now))
+        };
+        let (mut only_moving, mut after_marks) = (0, 0);
+        for i in 0..1260 {
+            let now = f64::from(i) * FRAME;
+            let any = |longest: f64, marks: bool| {
+                step(now)
+                    || blocks.iter().any(|b| {
+                        within(&b.pens, now, longest) || marks && within(&b.marks, now, longest)
+                    })
+            };
+            let (moving, still) = (any(f64::INFINITY, true), any(STILL_FADE, false));
+            assert_eq!(page.flow.moving(now, true), moving, "at {now}");
+            assert_eq!(page.flow.moving(now, false), still, "still at {now}");
+            only_moving += u32::from(moving && !still);
+            after_marks += u32::from(!still && blocks.iter().any(|b| within(&b.marks, now, 9.0)));
+        }
+        assert!(
+            only_moving > 60 && after_marks > 10,
+            "{only_moving} {after_marks}"
+        );
+
+        // The last line takes longer to write than to fade in.
+        let pen = blocks[5].pens[0];
+        assert!(pen.written - pen.start > 3.0 * STILL_FADE);
+        for (now, moving, still) in [
+            (pen.start - 0.05, false, false),
+            (pen.start + 0.05, true, true),
+            (pen.start + STILL_FADE - 0.02, true, true),
+            (pen.start + STILL_FADE + 0.02, true, false),
+            (pen.written - 0.05, true, false),
+            (pen.written + 0.05, false, false),
+        ] {
+            page.motion = true;
+            assert_eq!(page.asks(now), moving, "at {now}");
+            page.motion = false;
+            assert_eq!(page.asks(now), still, "still at {now}");
+        }
+
+        // Whatever changes has asked for its frame, but for the start of a change.
+        let mut before = (to_the_bit(&page.draw(0.0)), false);
+        for i in 1..1260 {
+            let now = f64::from(i) * FRAME;
+            let drawn = (to_the_bit(&page.draw(now)), page.flow.moving(now, false));
+            let mut marks = blocks.iter().flat_map(|b| &b.marks);
+            let is_marked = marks.any(|m| m.start > now - FRAME - 1e-9 && m.start <= now + 1e-9);
+            if drawn.0 != before.0 {
+                assert!(before.1 || drawn.1 || is_marked, "at {now}");
+            }
+            before = drawn;
+        }
+    }
+
+    #[test]
+    fn fading_and_clearing_lines_are_moving_with_and_without_motion() {
+        let line = Timing {
+            over: 10.0,
+            leaves: 20.0,
+            ..Timing::new(5.0, 2.0)
+        };
+        for (now, moving, still) in [
+            (4.99, false, false),
+            (5.0, true, true),
+            (5.0 + STILL_FADE - 0.01, true, true),
+            (5.0 + STILL_FADE + 0.01, true, false),
+            (6.99, true, false),
+            (7.01, false, false),
+            (9.99, false, false),
+            (10.0, true, true),
+            (10.0 + FADE - 0.01, true, true),
+            (10.0 + FADE + 0.01, false, false),
+            (20.0, true, true),
+            (20.0 + CLEAR - 0.01, true, true),
+            (20.0 + CLEAR + 0.01, false, false),
+        ] {
+            assert_eq!(line.moving(now, true), moving, "at {now}");
+            assert_eq!(line.moving(now, false), still, "still at {now}");
+        }
+        // A line written faster than that fades in as fast as it is written.
+        let fast = Timing::new(5.0, 0.1);
+        for motion in [true, false] {
+            assert!(fast.moving(5.09, motion) && !fast.moving(5.11, motion));
+        }
+        assert_eq!((fast.still_fade(5.0), fast.still_fade(5.11)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn pages_of_lines_ask_for_frames_as_they_change() {
+        let source = "[00:03.00]Lanterns drifting over the water\n[00:08.00]Harbour bells\n\
+            [00:13.00]Paper boats\n[00:18.00]Nobody\n[00:23.00]Morning\n[00:28.00]Island\n";
+        let synced = encore::lyrics::lrc::parse_lrc(source);
+        let plain = Lyrics::Plain(source.lines().map(|l| l[10..].to_owned()).collect());
+        for (lyrics, first) in [(synced, 3.0 - LIVE_LEAD), (plain, 0.0)] {
+            let ctx = with_fonts();
+            let asks = |now: f64, motion: bool| {
+                let mut player = player_at(now, Some(40.0));
+                player.state = PlayState::Playing;
+                let view = View {
+                    lyrics: LyricsState::Found(Arc::new(lyrics.clone())),
+                    lyrics_writing: LyricsWriting::Live,
+                    motion,
+                    show_clock: false,
+                    ..test_view(&player)
+                };
+                // Long enough for everything that follows the clock to settle.
+                let time = ctx.input(|i| i.time);
+                (1..=3).fold(false, |_, i| {
+                    drawn_and_asks(&ctx, time + f64::from(i), &view).1
+                })
+            };
+            for motion in [true, false] {
+                assert!(asks(first + 0.1, motion), "{motion}");
+                assert_eq!(asks(first + 0.6, motion), motion);
+            }
+            if lyrics.is_synced() {
+                // The first line fades as the second one starts, which is written longer than
+                // it takes to fade in.
+                let second = 8.0 - LIVE_LEAD;
+                assert!(asks(second + STILL_FADE + 0.05, false));
+                assert!(!asks(second + 0.6, false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_title_page_asks_for_frames_while_the_title_and_the_artist_fade_in() {
+        let title = "Lanterns Drifting";
+        let ctx = with_fonts();
+        let mut seconds = [0.0; 2];
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            seconds = [title, "Artist"]
+                .map(|text| f64::from(strokes(&[lay_out(ui.painter(), text, 150.0)])) / PEN_SPEED);
+        });
+        output.textures_delta.clear();
+        let artist = seconds[0] + TITLE_REST;
+        let end = artist + seconds[1];
+        assert!(seconds.iter().all(|s| *s > 2.0 * STILL_FADE));
+        let asks = |now: f64, state: PlayState, motion: bool| {
+            let mut player = titled(title, "Artist", now);
+            player.state = state;
+            let view = View {
+                lyrics: LyricsState::NotFound,
+                motion,
+                ..test_view(&player)
+            };
+            let time = ctx.input(|i| i.time);
+            (1..=3).fold(false, |_, i| {
+                drawn_and_asks(&ctx, time + f64::from(i), &view).1
+            })
+        };
+        for (now, moving, still) in [
+            (0.0, true, true),
+            (STILL_FADE - 0.05, true, true),
+            (STILL_FADE + 0.05, true, false),
+            (seconds[0] - 0.05, true, false),
+            (seconds[0] + 0.1, true, false),
+            (artist - 0.05, true, false),
+            (artist + 0.05, true, true),
+            (artist + STILL_FADE - 0.05, true, true),
+            (artist + STILL_FADE + 0.05, true, false),
+            (end - 0.05, true, false),
+            (end + 0.05, false, false),
+        ] {
+            assert_eq!(asks(now, PlayState::Playing, true), moving, "at {now}");
+            assert_eq!(
+                asks(now, PlayState::Playing, false),
+                still,
+                "still at {now}"
+            );
+            assert!(!asks(now, PlayState::Paused, false), "paused at {now}");
         }
     }
 
@@ -5293,6 +5927,23 @@ mod tests {
             );
             assert!(!asks(now, PlayState::Paused, true), "paused at {now}");
         }
+    }
+
+    #[test]
+    fn other_performers_of_the_same_lyrics_sign_at_once() {
+        let lyrics = encore::lyrics::lrc::parse_lrc(SUNG);
+        let ctx = with_fonts();
+        let name = |singers: &Singers| {
+            let text = signature_at(&ctx, 25.0, (&lyrics, singers)).expect("a name");
+            text.galley.text().to_owned()
+        };
+        let singers = performed(&lyrics, &TURNS);
+        assert_eq!(name(&singers), "~ Ana");
+        assert_eq!(
+            name(&performed(&lyrics, &["Ana", "Cy", "Bo", "", "Bo"])),
+            "~ Cy"
+        );
+        assert_eq!(name(&singers), "~ Ana");
     }
 
     #[test]

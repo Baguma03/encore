@@ -43,7 +43,7 @@ The script installs the binary to `~/.local/bin/encore`, a desktop entry to `~/.
 An AUR package is planned.
 
 ### Requirements
-- Linux, on Wayland or X11, with a GPU driver that provides Vulkan or OpenGL (rendering uses wgpu).
+- Linux, on Wayland or X11, with a GPU driver that provides Vulkan or OpenGL (rendering uses wgpu). Vulkan is used when the graphics chip offers it, OpenGL otherwise; [`WGPU_BACKEND`](docs/configuration.md#graphics-backend) picks one.
 - For the prebuilt `.deb` and tarball: x86_64 and glibc 2.35 or newer (Ubuntu 22.04, Linux Mint 21, Debian 12 or newer).
 - A playback source: an MPD server, or any MPRIS-capable player. MPRIS needs a D-Bus session bus, which desktop sessions provide. MPD needs `mpc`, which fetches its album art.
 - Rust and `cargo`, only to build from source. [rustup](https://rustup.rs) installs them.

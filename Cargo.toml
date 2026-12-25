@@ -34,6 +34,9 @@ base64 = "0.23"
 percent-encoding = "2"
 toml = "1.1.8"
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 # Debian package built by cargo-deb (see docs/releasing.md).
 # The binary dlopens its windowing and graphics libraries at runtime, so
 # `$auto` only finds libc; the X11, Wayland, xkbcommon and GL/Vulkan
@@ -74,3 +77,12 @@ assets = [
 # Dependencies build without debug info, which keeps target/debug small.
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+# One unit per crate lets the compiler optimise across the whole crate.
+codegen-units = 1
+# Optimises across crates too, such as egui's calls from the layouts.
+lto = "thin"
+# Leaves out the symbol table, which makes the binary smaller. A panic still
+# reports its file and line, but a backtrace shows no function names.
+strip = true

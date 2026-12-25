@@ -3,10 +3,13 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
+use egui::emath::TSTransform;
+use egui::epaint::text::PlacedRow;
 use egui::epaint::{Mesh, PathStroke, TextShape};
+use egui::text::LayoutJob;
 use egui::{
-    Color32, CursorIcon, FontId, Galley, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
-    Vec2,
+    Align, Color32, CursorIcon, FontId, Galley, Id, Painter, Pos2, Rect, Response, Sense, Shape,
+    Stroke, Vec2,
 };
 
 use super::fit_text;
@@ -168,6 +171,69 @@ fn fade_end(galley: &mut Galley, end: f32, soft: f32) {
             vertex.color = vertex.color.gamma_multiply((left / soft).clamp(0.0, 1.0));
         }
     }
+}
+
+/// A line of text that grows from a small size to its full one, and shrinks back.
+pub struct GrowingLine<'a> {
+    pub text: &'a str,
+    /// Font at the full size.
+    pub font: FontId,
+    /// The small size, relative to the full one.
+    pub small: f32,
+    /// Width to wrap at, at the full size. It grows and shrinks with the line.
+    pub width: f32,
+    /// Alignment on x = 0.
+    pub halign: Align,
+    /// Whether the sizes in between are laid out too, rather than scaled from the full one.
+    pub exact: bool,
+}
+
+impl GrowingLine<'_> {
+    /// The line in white at `scale`, which goes from `small` to 1.
+    ///
+    /// Each size a text is laid out at puts letters of its own into the font atlas. So between
+    /// the two ends this is the galley of the full size, scaled. egui rounds rows to whole
+    /// pixels, which leaves those of the small size up to a pixel off the scaled ones. That
+    /// difference fades in towards the small end, so the line reaches either end without a jump.
+    pub fn layout(&self, painter: &Painter, scale: f32) -> Arc<Galley> {
+        let at = |scale: f32| {
+            let font = FontId::new(self.font.size * scale, self.font.family.clone());
+            let width = self.width * scale;
+            let mut job = LayoutJob::simple(self.text.to_owned(), font, Color32::WHITE, width);
+            job.halign = self.halign;
+            painter.layout_job(job)
+        };
+        if self.exact || scale <= self.small || scale >= 1.0 {
+            return at(scale);
+        }
+        let (full, small) = (at(1.0), at(self.small));
+        let mut shape = TextShape::new(Pos2::ZERO, Arc::clone(&full), Color32::WHITE);
+        shape.transform(TSTransform::from_scaling(scale));
+        let mut galley = shape.galley;
+        // Rows that hold other words at the small size have no counterpart there.
+        let same_rows = full.rows.len() == small.rows.len()
+            && full
+                .rows
+                .iter()
+                .zip(&small.rows)
+                .all(|(a, b)| a.glyphs.len() == b.glyphs.len());
+        if same_rows {
+            let shrunk = (1.0 - scale) / (1.0 - self.small);
+            let off = |small: f32, full: f32| (small - full * self.small) * shrunk;
+            let scaled = Arc::make_mut(&mut galley);
+            for ((row, small), full) in scaled.rows.iter_mut().zip(&small.rows).zip(&full.rows) {
+                row.pos.x += off(small.pos.x, full.pos.x);
+                row.pos.y += off(baseline(small), baseline(full));
+            }
+            scaled.rect.max.y += off(small.size().y, full.size().y);
+        }
+        galley
+    }
+}
+
+/// Height of a row's baseline within its galley.
+fn baseline(row: &PlacedRow) -> f32 {
+    row.pos.y + row.glyphs.first().map_or(0.0, |glyph| glyph.pos.y)
 }
 
 /// Paints a galley laid out in white, tinted by `color`, smeared vertically over `length` as
@@ -503,9 +569,259 @@ pub fn paint_seek_bar(painter: &Painter, track: Rect, shown: f32, hover: f32, in
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
+    use std::time::Duration;
+
+    use encore::lyrics::{LyricLine, Lyrics, LyricsState};
+
     use super::*;
-    use crate::ui::display_bold;
+    use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting};
+    use crate::player::{Origin, PlayState, PlayerState, SongInfo};
+    use crate::ui::{display_bold, install_fonts, View};
+
+    const SMALL: f32 = 0.9;
+    const HALIGNS: [Align; 3] = [Align::Min, Align::Center, Align::Max];
+    /// Font sizes of the active line in windows from small to 4K.
+    const SIZES: [f32; 5] = [23.0, 41.3, 64.8, 80.0, 129.6];
+    /// Every row has an H, whose foot is flat and on the baseline, at the widths used here.
+    const TEXTS: [&str; 3] = [
+        "Hold Her Hand",
+        "He Had Half a Harbour, Her House Held His Heart, His Hills Had Heard Her Hum",
+        "H",
+    ];
+
+    fn growing(text: &str, size: f32, width: f32, halign: Align) -> GrowingLine<'_> {
+        GrowingLine {
+            text,
+            font: display_bold(size),
+            small: SMALL,
+            width,
+            halign,
+            exact: false,
+        }
+    }
+
+    /// The galley egui lays out for `line` at `scale`.
+    fn exact(line: &GrowingLine, painter: &Painter, scale: f32) -> Arc<Galley> {
+        let font = display_bold(line.font.size * scale);
+        let text = line.text.to_owned();
+        let mut job = LayoutJob::simple(text, font, Color32::WHITE, line.width * scale);
+        job.halign = line.halign;
+        painter.layout_job(job)
+    }
+
+    /// Runs `check` with the bundled fonts for each of the sizes, texts and alignments.
+    fn with_lines(check: impl Fn(&Painter, &GrowingLine)) {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for (size, text) in SIZES.iter().flat_map(|s| TEXTS.map(|t| (*s, t))) {
+                for halign in HALIGNS {
+                    check(ui.painter(), &growing(text, size, size * 14.0, halign));
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    fn letters(galley: &Galley) -> Vec<usize> {
+        galley.rows.iter().map(|row| row.glyphs.len()).collect()
+    }
+
+    /// Bottom edge of the first H in each row.
+    fn feet(galley: &Galley) -> Vec<f32> {
+        let foot = |row: &PlacedRow| {
+            let letter = row.glyphs.iter().find(|glyph| glyph.chr == 'H');
+            let first = letter.expect("an H").first_vertex as usize;
+            let corners = &row.visuals.mesh.vertices[first..first + 4];
+            row.pos.y + corners.iter().map(|v| v.pos.y).fold(f32::MIN, f32::max)
+        };
+        galley.rows.iter().map(foot).collect()
+    }
+
+    #[test]
+    fn a_line_at_either_end_is_laid_out_exactly() {
+        with_lines(|painter, line| {
+            for scale in [SMALL, 1.0] {
+                assert_eq!(line.layout(painter, scale), exact(line, painter, scale));
+            }
+        });
+    }
+
+    #[test]
+    fn a_growing_line_wraps_as_at_its_full_size() {
+        with_lines(|painter, line| {
+            let full = exact(line, painter, 1.0);
+            let wraps = line.text.len() > 20;
+            assert_eq!(full.rows.len() > 1, wraps);
+            for scale in [0.901, 0.93, 0.95, 0.98, 0.999] {
+                let galley = line.layout(painter, scale);
+                assert_eq!(letters(&galley), letters(&full));
+                let width = |galley: &Galley| galley.mesh_bounds.width();
+                assert!((width(&galley) - width(&full) * scale).abs() < 0.1);
+            }
+        });
+    }
+
+    #[test]
+    fn a_growing_line_reaches_both_ends_without_a_jump() {
+        const NEAR: f32 = 1e-5;
+        with_lines(|painter, line| {
+            for (end, scale) in [(SMALL, SMALL + NEAR), (1.0, 1.0 - NEAR)] {
+                let (exact, moving) = (exact(line, painter, end), line.layout(painter, scale));
+                let what = format!("{:?} {} at {end}", line.font, line.text);
+                assert_eq!(letters(&moving), letters(&exact), "{what}");
+                let height = moving.size().y - exact.size().y;
+                assert!(height.abs() < 0.1, "{what}: height off by {height}");
+                for (moving, exact) in moving.rows.iter().zip(&exact.rows) {
+                    // The letters keep their positions in the row, so theirs count scaled.
+                    let letter = moving.glyphs[0].pos.y * scale;
+                    let off = moving.pos.y + letter - baseline(exact);
+                    assert!(off.abs() < 0.1, "{what}: baseline off by {off}");
+                    let off = moving.pos.x - exact.pos.x;
+                    assert!(off.abs() < 0.1, "{what}: row off by {off}");
+                }
+                for (moving, exact) in feet(&moving).into_iter().zip(feet(&exact)) {
+                    let off = moving - exact;
+                    assert!(off.abs() < 0.5, "{what}: foot of the H off by {off}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_line_with_other_rows_at_the_small_size_is_drawn_whole() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut found = 0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let painter = ui.painter();
+            for width in 380..510 {
+                let line = growing(TEXTS[1], 41.3, width as f32, Align::Center);
+                let (full, small) = (exact(&line, painter, 1.0), exact(&line, painter, SMALL));
+                if letters(&full) == letters(&small) {
+                    continue;
+                }
+                found += 1;
+                for scale in [0.901, 0.95, 0.999] {
+                    let galley = line.layout(painter, scale);
+                    assert_eq!(letters(&galley), letters(&full), "{width}");
+                    assert_eq!(galley.num_vertices, full.num_vertices, "{width}");
+                    let bottom = galley.rows.last().expect("a row").rect().bottom();
+                    assert!(galley.size().y > bottom - 0.1, "{width}");
+                    assert!(
+                        (galley.size().y - full.size().y * scale).abs() < 0.1,
+                        "{width}"
+                    );
+                }
+            }
+        });
+        output.textures_delta.clear();
+        assert!(
+            found > 0,
+            "no width breaks the line elsewhere at the small size"
+        );
+    }
+
+    #[test]
+    fn a_growing_line_adds_no_letters_to_the_atlas() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        // Whether a frame with the line at `scale` changes the font texture.
+        let adds = |scale: f32, exact: bool| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let line = GrowingLine {
+                    exact,
+                    ..growing(TEXTS[1], 64.8, 900.0, Align::Center)
+                };
+                let galley = line.layout(ui.painter(), scale);
+                ui.painter().galley(Pos2::ZERO, galley, Color32::WHITE);
+            });
+            let mut changed = output.textures_delta.set.drain();
+            changed.any(|(id, _)| id == egui::TextureId::default())
+        };
+        assert!(adds(0.91, false), "both ends");
+        for scale in [0.92, 0.9371, 0.95, 0.99, 1.0, 0.98, 0.93, SMALL] {
+            assert!(!adds(scale, false), "at {scale}");
+        }
+        assert!(adds(0.95, true), "a size laid out exactly");
+    }
+
+    /// Draws lyrics with `paint` for a second in which one line takes over from another, in an
+    /// export if `capture`. Counts the texts of a size between the two that were laid out at
+    /// that very size, and those that were not.
+    pub(in crate::ui) fn sizes_between(
+        capture: bool,
+        lyrics_flow: LyricsFlow,
+        base: f32,
+        paint: impl Fn(&egui::Ui, &View),
+    ) -> [usize; 2] {
+        let song = SongInfo {
+            id: 1,
+            file: "a.flac".into(),
+            title: "Title".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: None,
+            origin: Origin::Mpd,
+        };
+        let lines = (0..5).map(|i| LyricLine {
+            time: Duration::from_secs(i),
+            text: TEXTS[i as usize % 3].to_owned(),
+        });
+        let lyrics = LyricsState::Found(Arc::new(Lyrics::Synced(lines.collect())));
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut counts = [0, 0];
+        for frame in 0..60 {
+            let time = 1.8 + f64::from(frame) / 60.0;
+            let elapsed = Duration::from_secs_f64(time);
+            let player = PlayerState::snapshot(song.clone(), elapsed, PlayState::Paused);
+            let view = View {
+                player: &player,
+                art: Default::default(),
+                next_cover: None,
+                show_clock: !capture,
+                lyrics_enabled: true,
+                lyrics: lyrics.clone(),
+                singers: None,
+                notes: None,
+                notes_missing: false,
+                now: Default::default(),
+                capture,
+                motion: true,
+                artist_bg: false,
+                tint: true,
+                skip_buttons: false,
+                lyrics_align: LyricsAlign::Center,
+                lyrics_flow,
+                lyrics_writing: LyricsWriting::Ahead,
+                sizes: Default::default(),
+                up_next_size: 1.0,
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| paint(ui, &view));
+            output.textures_delta.clear();
+            for clipped in &output.shapes {
+                let Shape::Text(text) = &clipped.shape else {
+                    continue;
+                };
+                let job = &text.galley.job;
+                let laid_out = ctx.fonts_mut(|fonts| fonts.layout_job((**job).clone()));
+                let size = job.sections[0].format.font_id.size;
+                if *laid_out != *text.galley {
+                    counts[1] += 1;
+                } else if size > base * SMALL + 1e-3 && size < base - 1e-3 {
+                    counts[0] += 1;
+                }
+            }
+        }
+        counts
+    }
 
     #[test]
     fn long_headings_stop_shrinking_and_fade_out() {
