@@ -26,6 +26,15 @@ const END_STEPS: usize = 4;
 /// A point on the grid, y pointing down.
 type Point = [f32; 2];
 
+const SPEAKER: [Point; 6] = [
+    [4.0, 9.33],
+    [7.25, 9.33],
+    [12.0, 5.33],
+    [12.0, 18.67],
+    [7.25, 14.67],
+    [4.0, 14.67],
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     // Pages, besides the lyrics.
@@ -62,6 +71,8 @@ pub enum Icon {
     Song,
     Shuffle,
     Repeat,
+    /// A speaker without a sound.
+    Muted,
     // Settings.
     /// A moon.
     Theme,
@@ -86,7 +97,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 40] = [
+    pub const ALL: [Icon; 41] = [
         Icon::Home,
         Icon::Display,
         Icon::Export,
@@ -111,6 +122,7 @@ impl Icon {
         Icon::Song,
         Icon::Shuffle,
         Icon::Repeat,
+        Icon::Muted,
         Icon::Theme,
         Icon::Clock,
         Icon::SkipButtons,
@@ -273,6 +285,11 @@ impl Icon {
                 pen.bent(&[[20.0, 13.0], [20.0, 17.33], [4.0, 17.33]], 3.5);
                 pen.line(&[[6.67, 14.67], [4.0, 17.33], [6.67, 20.0]]);
             }
+            Icon::Muted => {
+                pen.outline(&SPEAKER, 1.0);
+                pen.line(&[[15.33, 9.67], [20.0, 14.33]]);
+                pen.line(&[[15.33, 14.33], [20.0, 9.67]]);
+            }
             Icon::Theme => pen.moon([12.0, 12.0], 8.33),
             Icon::Clock => {
                 pen.circle([12.0, 12.0], 8.67);
@@ -347,15 +364,7 @@ impl Icon {
                 pen.line(&[[8.0, 12.0], [11.0, 12.0]]);
             }
             Icon::Audio => {
-                let speaker = [
-                    [4.0, 9.33],
-                    [7.25, 9.33],
-                    [12.0, 5.33],
-                    [12.0, 18.67],
-                    [7.25, 14.67],
-                    [4.0, 14.67],
-                ];
-                pen.outline(&speaker, 1.0);
+                pen.outline(&SPEAKER, 1.0);
                 pen.arc([12.0, 12.0], 4.0, [-0.12, 0.12]);
                 pen.arc([12.0, 12.0], 8.0, [-0.12, 0.12]);
             }

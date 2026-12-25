@@ -92,6 +92,8 @@ pub enum Choice {
     Quit,
     /// Something that the player is to do.
     Playback(Command),
+    /// Set the player's volume to this many percent.
+    Volume(u8),
     /// Change a setting of the display.
     Set(Change),
     /// Close the window.

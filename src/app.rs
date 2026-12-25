@@ -24,9 +24,9 @@ use crate::ui::lyrics_panel::{self, LyricsPanel};
 use crate::ui::pages;
 use crate::ui::panel_theme::{is_light, PanelTheme, ThemeSwitch};
 use crate::ui::toasts::{self, Clicked, Progress, Toast, Toasts};
-use crate::ui::window::{AppWindow, Choice, MenuButton, Playing};
+use crate::ui::window::{close_slider, AppWindow, Choice, MenuButton, Playing};
 use crate::ui::{self, seek_target, ArtView, ColourSource, SongLyrics, View, SEEK_STEP};
-use keys::{Action, Keys, Open};
+use keys::{Action, Keys, Open, Press};
 use playback::Playback;
 use settings::{Change, Effect, Settings};
 
@@ -51,6 +51,15 @@ fn next_frame(play: PlayState, layout: Layout, motion: bool, busy: bool, open: O
     } else {
         IDLE_TICK
     }
+}
+
+/// What `press` does, with `open` over the layout. While the volume's slider is open Escape closes
+/// that alone.
+fn pressed(ctx: &egui::Context, press: Press, open: Open) -> Option<Action> {
+    if press.key == egui::Key::Escape && close_slider(ctx) {
+        return None;
+    }
+    keys::key_action(press, open)
 }
 
 /// What is asked of [`Genius`] for a frame.
@@ -266,6 +275,13 @@ impl App {
         self.player.send(command);
     }
 
+    /// Sends the volume that is due, if there is one.
+    fn send_volume(&mut self) {
+        if let Some(percent) = self.playback.volume_to_send(Instant::now()) {
+            self.player.set_volume(percent);
+        }
+    }
+
     /// Where the current song is, with a seek still on its way to the player.
     fn position(&mut self, state: &PlayerState) -> Duration {
         self.playback.position(state, Instant::now())
@@ -274,7 +290,7 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context, state: &PlayerState) {
         let presses = ctx.input(|i| self.keys.presses(&i.events));
         for press in presses {
-            if let Some(action) = keys::key_action(press, self.open(state)) {
+            if let Some(action) = pressed(ctx, press, self.open(state)) {
                 self.run_action(ctx, action, state);
             }
         }
@@ -291,6 +307,10 @@ impl App {
             Action::Set(change) => self.change(ctx, change),
             Action::TogglePause => self.send(Command::TogglePause, state),
             Action::Playback(command) => self.send(command, state),
+            Action::Volume(percent) => {
+                self.playback.set_volume(percent, state, Instant::now());
+                self.send_volume();
+            }
             Action::SeekBack | Action::SeekForward => {
                 if let Some(song) = &state.current {
                     let from = self.position(state);
@@ -678,6 +698,7 @@ impl App {
         state: &PlayerState,
         lyrics: &LyricsState,
         position: Duration,
+        volume: Option<u8>,
     ) -> Option<Choice> {
         let env = pages::Env {
             config: &self.config,
@@ -693,6 +714,7 @@ impl App {
         };
         let playing = Playing {
             position,
+            volume,
             cover: self.art.current(),
         };
         self.window
@@ -747,9 +769,12 @@ impl eframe::App for App {
         if self.menu_button.show(&ctx, &theme, covered) {
             self.run_action(&ctx, Action::ToggleWindow, &state);
         }
-        if let Some(choice) = self.show_window(&ctx, &theme, &state, &lyrics.state, position) {
+        let volume = self.playback.volume(&state, Instant::now());
+        let choice = self.show_window(&ctx, &theme, &state, &lyrics.state, position, volume);
+        if let Some(choice) = choice {
             self.run_action(&ctx, keys::chosen(choice), &state);
         }
+        self.send_volume();
 
         self.show_export_panel(&ctx, &theme, position);
         self.show_lyrics_panel(&ctx, &theme, &state, position);
@@ -1072,5 +1097,27 @@ mod tests {
                 assert_eq!(page, Some((now.clone(), None)));
             }
         }
+    }
+
+    #[test]
+    fn escape_closes_the_slider_of_the_volume_before_the_window() {
+        let ctx = egui::Context::default();
+        let open = Open {
+            page: Some(Page::About),
+            song: true,
+            ..Open::default()
+        };
+        let id = crate::ui::window::slider_id();
+        let escape = Press::key(egui::Key::Escape);
+        let close = Some(Action::CloseWindow);
+        assert_eq!(pressed(&ctx, escape, open), close);
+        egui::Popup::open_id(&ctx, id);
+        // Other keys do what they do without it.
+        let space = Press::key(egui::Key::Space);
+        assert_eq!(pressed(&ctx, space, open), Some(Action::TogglePause));
+        assert!(egui::Popup::is_id_open(&ctx, id));
+        assert_eq!(pressed(&ctx, escape, open), None);
+        assert!(!egui::Popup::is_id_open(&ctx, id));
+        assert_eq!(pressed(&ctx, escape, open), close);
     }
 }

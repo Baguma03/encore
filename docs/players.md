@@ -44,6 +44,9 @@ When several players match, Encore picks:
 
 `playerctld` is skipped. An MPD MPRIS bridge such as mpd-mpris or mpDris2 counts as a normal MPRIS player.
 
+## Volume
+The volume is that of the player, not of the system: for MPD that of its mixer (`setvol`), for MPRIS players their `Volume` property. The volume button is disabled for a player without one to set, such as MPD with `mixer_type "none"` or an MPRIS player that does not provide the property or refuses to change it.
+
 ## Album art
 MPRIS tracks use the player's `mpris:artUrl`: `file://` paths are read from disk, `http(s)` URLs are downloaded (10 second timeout, 20 MB cap) and `data:` URIs are decoded. Without usable art, the backup art is shown. MPD tracks use `mpc readpicture`, falling back to `mpc albumart`.
 

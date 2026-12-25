@@ -1,7 +1,10 @@
 mod mpris;
 
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -9,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use encore::lyrics::SongKey;
 use log::{debug, info, warn};
+use mpd::error::Error as MpdError;
 use mpd::song::Song;
 use mpd::status::State;
 use mpd::Client;
@@ -115,6 +119,8 @@ pub struct PlayerState {
     pub queue_len: u32,
     pub random: bool,
     pub repeat: bool,
+    /// The player's volume in percent, or `None` when it has none that can be set.
+    pub volume: Option<u8>,
     /// The player followed, such as `MPD` or `MPRIS: spotify`; `None` while there is none.
     pub source: Option<String>,
     /// Only MPD is followed, which changes the text shown while waiting for it.
@@ -134,6 +140,7 @@ impl Default for PlayerState {
             queue_len: 0,
             random: false,
             repeat: false,
+            volume: None,
             source: None,
             mpd_only: false,
             elapsed_at_poll: Duration::ZERO,
@@ -203,6 +210,7 @@ impl PlayerState {
             self.queue_len,
             self.random,
             self.repeat,
+            self.volume,
         )
     }
 }
@@ -217,11 +225,32 @@ pub enum Command {
     ToggleRepeat,
 }
 
+/// What the player's thread is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    Playback(Command),
+    /// Sets the volume in percent, up to 100.
+    Volume(u8),
+}
+
+/// The next of the requests in `queue`. A volume right before another is left out, as it would
+/// only hold up the one that is wanted by now.
+fn next_request(queue: &mut VecDeque<Request>) -> Option<Request> {
+    loop {
+        let request = queue.pop_front()?;
+        let passed = matches!(request, Request::Volume(_))
+            && matches!(queue.front(), Some(Request::Volume(_)));
+        if !passed {
+            return Some(request);
+        }
+    }
+}
+
 /// Polls MPD or an MPRIS player, as the config's source picks, on a background thread and
 /// applies playback commands there.
 pub struct Player {
     state: Arc<Mutex<PlayerState>>,
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::Sender<Request>,
 }
 
 impl Player {
@@ -262,8 +291,17 @@ impl Player {
     }
 
     pub fn send(&self, cmd: Command) {
-        if self.tx.send(cmd).is_err() {
-            warn!("player thread is gone, dropping {cmd:?}");
+        self.request(Request::Playback(cmd));
+    }
+
+    /// Sets the volume in percent, up to 100.
+    pub fn set_volume(&self, percent: u8) {
+        self.request(Request::Volume(percent));
+    }
+
+    fn request(&self, request: Request) {
+        if self.tx.send(request).is_err() {
+            warn!("player thread is gone, dropping {request:?}");
         }
     }
 }
@@ -281,7 +319,7 @@ struct Worker {
     idle: PlayerState,
     state: Arc<Mutex<PlayerState>>,
     on_change: Box<dyn Fn() + Send + Sync>,
-    client: Option<Client>,
+    client: Option<Mpd>,
     mpd_retry_at: Instant,
     /// Connection attempts that failed in a row; only the first is logged as a warning in auto
     /// mode, where MPD may simply not be running.
@@ -292,16 +330,18 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, rx: mpsc::Receiver<Command>) {
+    fn run(mut self, rx: mpsc::Receiver<Request>) {
         loop {
             self.poll();
 
-            // Commands issued while no player is connected are dropped.
+            // Requests made while no player is connected are dropped.
             match rx.recv_timeout(POLL_INTERVAL) {
-                Ok(cmd) => {
-                    self.apply(cmd);
-                    while let Ok(cmd) = rx.try_recv() {
-                        self.apply(cmd);
+                Ok(request) => {
+                    let mut queue = VecDeque::from([request]);
+                    queue.extend(rx.try_iter());
+                    while let Some(request) = next_request(&mut queue) {
+                        self.apply(request);
+                        queue.extend(rx.try_iter());
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -354,7 +394,7 @@ impl Worker {
             }
         }
         let client = self.client.as_mut()?;
-        match fetch(client) {
+        match client.state() {
             Ok(state) => Some(state),
             Err(e) => {
                 self.disconnect(&e);
@@ -398,7 +438,7 @@ impl Worker {
         }
     }
 
-    fn connect(&self) -> Result<Client, mpd::error::Error> {
+    fn connect(&self) -> Result<Mpd, MpdError> {
         // Try every resolved address: `localhost` often resolves to ::1 first while MPD listens on IPv4 only.
         let mut last_err = std::io::Error::new(std::io::ErrorKind::NotFound, "no address resolved");
         let mut stream = None;
@@ -414,31 +454,27 @@ impl Worker {
         let stream = stream.ok_or(last_err)?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        let mut client = Client::new(stream)?;
+        let mut mpd = Mpd::new(stream)?;
         if let Some(pass) = &self.password {
-            client.login(pass)?;
+            mpd.client.login(pass)?;
         }
-        Ok(client)
+        Ok(mpd)
     }
 
-    /// Sends `cmd` to the player followed: MPD while connected, else the MPRIS player.
-    fn apply(&mut self, cmd: Command) {
+    /// Sends `request` to the player followed: MPD while connected, else the MPRIS player.
+    fn apply(&mut self, request: Request) {
         let current = lock(&self.state).clone();
         if let Some(client) = self.client.as_mut() {
-            let result = match cmd {
-                Command::TogglePause => client.toggle_pause(),
-                Command::Next => client.next(),
-                Command::Previous => client.prev(),
-                Command::SeekTo(pos) => client.rewind(pos),
-                Command::ToggleRandom => client.random(!current.random),
-                Command::ToggleRepeat => client.repeat(!current.repeat),
-            };
-            if let Err(e) = result {
+            if let Err(e) = client.apply(request, &current) {
                 self.disconnect(&e);
             }
-        } else if let Some(mpris) = &self.mpris {
-            if let Err(e) = mpris.apply(cmd, &current) {
-                warn!("MPRIS player rejected {cmd:?}: {e}");
+        } else if let Some(mpris) = &mut self.mpris {
+            let result = match request {
+                Request::Playback(cmd) => mpris.apply(cmd, &current),
+                Request::Volume(percent) => mpris.set_volume(percent),
+            };
+            if let Err(e) = result {
+                warn!("MPRIS player rejected {request:?}: {e}");
             }
         } else {
             return;
@@ -448,7 +484,7 @@ impl Worker {
         (self.on_change)();
     }
 
-    fn disconnect(&mut self, err: &mpd::error::Error) {
+    fn disconnect(&mut self, err: &MpdError) {
         warn!("MPD error, reconnecting: {err}");
         self.client = None;
         self.mpd_retry_at = Instant::now();
@@ -473,50 +509,141 @@ impl Worker {
     }
 }
 
-fn fetch(client: &mut Client) -> Result<PlayerState, mpd::error::Error> {
-    let status = client.status()?;
-    let polled_at = Instant::now();
+/// The start of the line in which MPD tells its volume. It leaves the line out, or gives -1, while
+/// no output has a mixer.
+const VOLUME_LINE: &[u8] = b"volume: ";
 
-    let mut current = match status.song {
-        Some(place) => client
-            .playlistid(place.id)?
-            .map(|s| SongInfo::from_song(s, place.id.0)),
-        None => None,
-    };
-    // The status duration has sub-second precision; the song tag only whole seconds.
-    if let Some(song) = current.as_mut() {
-        song.duration = status
-            .duration
-            .or(status.time.map(|t| t.1))
-            .or(song.duration);
+/// Passes on what MPD says and notes whether a volume is part of it: the client reads a missing
+/// one as 0, which is also what a muted player has.
+struct Tap<S> {
+    stream: S,
+    /// How much of [`VOLUME_LINE`] the current line has matched, or `None` once it differs.
+    matched: Option<usize>,
+    volume_told: Arc<AtomicBool>,
+}
+
+impl<S: Read> Read for Tap<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        for &byte in &buf[..n] {
+            self.matched = match self.matched {
+                _ if byte == b'\n' => Some(0),
+                Some(at) if VOLUME_LINE.get(at) == Some(&byte) => Some(at + 1),
+                _ => None,
+            };
+            if self.matched == Some(VOLUME_LINE.len()) {
+                self.volume_told.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(n)
     }
-    let next = match status.nextsong {
-        Some(place) => client
-            .playlistid(place.id)?
-            .map(|s| SongInfo::from_song(s, place.id.0)),
-        None => None,
-    };
+}
 
-    Ok(PlayerState {
-        connected: true,
-        current,
-        next,
-        state: match status.state {
-            State::Play => PlayState::Playing,
-            State::Pause => PlayState::Paused,
-            State::Stop => PlayState::Stopped,
-        },
-        queue_len: status.queue_len,
-        random: status.random,
-        repeat: status.repeat,
-        elapsed_at_poll: status
-            .elapsed
-            .or(status.time.map(|t| t.0))
-            .unwrap_or_default(),
-        source: Some("MPD".to_owned()),
-        mpd_only: false,
-        polled_at: Some(polled_at),
-    })
+impl<S: Write> Write for Tap<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// A connection to MPD.
+struct Mpd<S: Read + Write = TcpStream> {
+    client: Client<Tap<S>>,
+    /// A volume was part of what MPD said since this was last reset.
+    volume_told: Arc<AtomicBool>,
+}
+
+impl<S: Read + Write> Mpd<S> {
+    fn new(stream: S) -> Result<Self, MpdError> {
+        let volume_told = Arc::new(AtomicBool::new(false));
+        let tap = Tap {
+            stream,
+            matched: Some(0),
+            volume_told: Arc::clone(&volume_told),
+        };
+        Ok(Self {
+            client: Client::new(tap)?,
+            volume_told,
+        })
+    }
+
+    /// Has MPD do what `request` says; `current` is its last polled state.
+    fn apply(&mut self, request: Request, current: &PlayerState) -> Result<(), MpdError> {
+        let client = &mut self.client;
+        match request {
+            Request::Playback(cmd) => match cmd {
+                Command::TogglePause => client.toggle_pause(),
+                Command::Next => client.next(),
+                Command::Previous => client.prev(),
+                Command::SeekTo(pos) => client.rewind(pos),
+                Command::ToggleRandom => client.random(!current.random),
+                Command::ToggleRepeat => client.repeat(!current.repeat),
+            },
+            Request::Volume(percent) => match client.volume(percent.min(100) as i8) {
+                // An output can turn a volume down, which says nothing about the connection.
+                Err(MpdError::Server(e)) => {
+                    warn!("MPD did not set the volume: {e}");
+                    Ok(())
+                }
+                result => result,
+            },
+        }
+    }
+
+    /// The state that MPD reports.
+    fn state(&mut self) -> Result<PlayerState, MpdError> {
+        self.volume_told.store(false, Ordering::Relaxed);
+        let client = &mut self.client;
+        let status = client.status()?;
+        let polled_at = Instant::now();
+        let told = self.volume_told.load(Ordering::Relaxed);
+        let volume = u8::try_from(status.volume).ok().filter(|_| told);
+
+        let mut current = match status.song {
+            Some(place) => client
+                .playlistid(place.id)?
+                .map(|s| SongInfo::from_song(s, place.id.0)),
+            None => None,
+        };
+        // The status duration has sub-second precision; the song tag only whole seconds.
+        if let Some(song) = current.as_mut() {
+            song.duration = status
+                .duration
+                .or(status.time.map(|t| t.1))
+                .or(song.duration);
+        }
+        let next = match status.nextsong {
+            Some(place) => client
+                .playlistid(place.id)?
+                .map(|s| SongInfo::from_song(s, place.id.0)),
+            None => None,
+        };
+
+        Ok(PlayerState {
+            connected: true,
+            current,
+            next,
+            state: match status.state {
+                State::Play => PlayState::Playing,
+                State::Pause => PlayState::Paused,
+                State::Stop => PlayState::Stopped,
+            },
+            queue_len: status.queue_len,
+            random: status.random,
+            repeat: status.repeat,
+            volume: volume.map(|percent| percent.min(100)),
+            elapsed_at_poll: status
+                .elapsed
+                .or(status.time.map(|t| t.0))
+                .unwrap_or_default(),
+            source: Some("MPD".to_owned()),
+            mpd_only: false,
+            polled_at: Some(polled_at),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -609,5 +736,127 @@ mod tests {
         let info = SongInfo::from_song(song, 7);
         assert_eq!(info.title, "01 Track");
         assert_eq!(info.id, 7);
+    }
+
+    /// Stands in for MPD: gives its replies one after the other and keeps what is sent.
+    struct Script {
+        replies: VecDeque<VecDeque<u8>>,
+        sent: Arc<Mutex<Vec<u8>>>,
+        /// How many bytes come at once.
+        chunk: usize,
+    }
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.replies.front().is_some_and(VecDeque::is_empty) {
+                self.replies.pop_front();
+            }
+            // Never more than one reply, as MPD waits for the next command.
+            let n = buf.len().min(self.chunk);
+            let reply = self.replies.front_mut();
+            reply.map_or(Ok(0), |reply| reply.read(&mut buf[..n]))
+        }
+    }
+
+    impl Write for Script {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.sent.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// MPD with these `replies`, and what it is sent.
+    fn mpd(replies: &[&str], chunk: usize) -> (Mpd<Script>, Arc<Mutex<Vec<u8>>>) {
+        let sent = Arc::new(Mutex::new(vec![]));
+        let script = Script {
+            replies: ["OK MPD 0.23.5\n"]
+                .iter()
+                .chain(replies)
+                .map(|reply| reply.bytes().collect())
+                .collect(),
+            sent: Arc::clone(&sent),
+            chunk,
+        };
+        (Mpd::new(script).unwrap(), sent)
+    }
+
+    #[test]
+    fn mpd_tells_its_volume_or_that_it_has_none() {
+        let status = |volume: &str| format!("{volume}repeat: 1\nrandom: 0\nstate: stop\nOK\n");
+        for chunk in [1, 5, 4096] {
+            for (line, volume) in [
+                ("volume: 0\n", Some(0)),
+                ("volume: 43\n", Some(43)),
+                ("volume: 100\n", Some(100)),
+                ("volume: -1\n", None),
+                ("", None),
+                // The words elsewhere in a line are no volume.
+                ("error: volume: 5\n", None),
+            ] {
+                let (mut mpd, _) = mpd(&[&status(line)], chunk);
+                let state = mpd.state().unwrap();
+                assert_eq!(state.volume, volume, "{line:?} {chunk}");
+                assert!(state.repeat && !state.random);
+            }
+            // It goes when the mixer does.
+            let both = [status("volume: 43\n"), status("")];
+            let (mut mpd, _) = mpd(&[&both[0], &both[1]], chunk);
+            assert_eq!(mpd.state().unwrap().volume, Some(43));
+            assert_eq!(mpd.state().unwrap().volume, None);
+        }
+    }
+
+    #[test]
+    fn mpd_is_sent_the_volume() {
+        for (volume, line) in [(0, "0"), (43, "43"), (100, "100"), (255, "100")] {
+            let (mut mpd, sent) = mpd(&["OK\n"], 4096);
+            let state = PlayerState::default();
+            mpd.apply(Request::Volume(volume), &state).unwrap();
+            let sent = String::from_utf8(sent.lock().unwrap().clone()).unwrap();
+            assert_eq!(sent.replace('"', "").trim(), format!("setvol {line}"));
+        }
+    }
+
+    #[test]
+    fn a_volume_that_mpd_turns_down_keeps_the_connection() {
+        let state = PlayerState::default();
+        let refused = "ACK [52@0] {setvol} problems setting volume\n";
+        let (mut turned_down, _) = mpd(&[refused], 4096);
+        assert!(turned_down.apply(Request::Volume(40), &state).is_ok());
+        // One that has gone does not.
+        let (mut gone, _) = mpd(&[], 4096);
+        assert!(gone.apply(Request::Volume(40), &state).is_err());
+    }
+
+    #[test]
+    fn a_slow_player_is_sent_only_the_last_of_several_volumes() {
+        use Request::{Playback, Volume};
+        let next = Playback(Command::Next);
+        let asked = [
+            Volume(10),
+            Volume(20),
+            next,
+            next,
+            Volume(30),
+            Volume(40),
+            Volume(50),
+        ];
+        let mut queue = VecDeque::from(asked);
+        let sent: Vec<Request> = std::iter::from_fn(|| next_request(&mut queue)).collect();
+        // Commands are all kept, and in their order.
+        assert_eq!(sent, [Volume(20), next, next, Volume(50)]);
+    }
+
+    #[test]
+    fn a_change_of_the_volume_is_shown_at_once() {
+        let state = PlayerState::snapshot(song(100), Duration::ZERO, PlayState::Paused);
+        let mut louder = state.clone();
+        assert!(state.change_key() == louder.change_key());
+        louder.volume = Some(40);
+        assert!(state.change_key() != louder.change_key());
     }
 }

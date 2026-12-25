@@ -14,13 +14,16 @@ use egui::{
 
 pub use super::pages::Choice;
 pub use menu_button::MenuButton;
-pub use strip::Playing;
+#[cfg(test)]
+pub use strip::slider_id;
+pub use strip::{close_slider, Playing};
 
 use super::kit::{Material, BAR_HEIGHT, BAR_RADIUS, GAP_M, GAP_XL, WINDOW_RADIUS};
 use super::pages::{about, display, home, shortcuts, Env, Page};
 use super::panel_theme::PanelTheme;
 use super::widgets::ease;
 use super::with_alpha;
+use strip::Ask;
 
 /// The largest size of the panels together, and the height it can grow to where there is no room
 /// for the width.
@@ -158,6 +161,11 @@ impl AppWindow {
         env: &Env<'_>,
         playing: &Playing<'_>,
     ) -> Option<Choice> {
+        // A click that only closes the volume's slider leaves the window open.
+        let slider = strip::slider_open(ctx);
+        if !self.open {
+            close_slider(ctx);
+        }
         let id = Id::unique(ID);
         let shown = ease(ctx.animate_bool_with_time(id, self.open, FADE));
         if shown <= 0.0 {
@@ -196,7 +204,7 @@ impl AppWindow {
             }
             modal.inner
         });
-        choice.filter(|_| self.open)
+        choice.filter(|choice| self.open && !(slider && *choice == Choice::Close))
     }
 }
 
@@ -239,7 +247,7 @@ fn contents(
     let mut ui_side = part(ui, "sidebar", place.sidebar);
     let choice = sidebar::show(&mut ui_side, t, page, place.sidebar_icons, env);
     let mut ui_strip = part(ui, "strip", place.controls);
-    let command = strip::show(&mut ui_strip, t, env.player, playing);
+    let ask = strip::show(&mut ui_strip, t, env.player, playing);
 
     let mut body = part(ui, "page", place.page);
     let two = if page == Page::Display {
@@ -274,7 +282,10 @@ fn contents(
         });
     choice
         .or(chosen)
-        .or(command.map(Choice::Playback))
+        .or(ask.map(|ask| match ask {
+            Ask::Playback(command) => Choice::Playback(command),
+            Ask::Volume(percent) => Choice::Volume(percent),
+        }))
         .or(closed.then_some(Choice::Close))
 }
 
@@ -342,8 +353,11 @@ mod snapshot {
     /// `_TINT=off` turns the album colours off, and `_FONTS=one` leaves one display font.
     /// `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress of an export. `_PLAY=paused`
     /// pauses the song, `_MODES=on|off` turns shuffle and repeat both on or off, where repeat alone is
-    /// on by default, and `_TITLE=long` gives the song a long title and artist. With the window closed
-    /// `_MENU=rest` shows the menu button, and `_MENU=hovered` with the pointer on it.
+    /// on by default, and `_TITLE=long` gives the song a long title and artist. `_VOLUME=<percent>`
+    /// sets the volume, 40 by default, or `none` for a player without one, and `_BAR=song` puts the
+    /// pointer on the song in the controls, `_BAR=play` on their play button and `_BAR=volume` opens
+    /// the volume's slider. With the window closed `_MENU=rest` shows the menu button, and
+    /// `_MENU=hovered` with the pointer on it.
     #[test]
     #[ignore = "needs a GPU"]
     fn window_snapshot() {
@@ -404,6 +418,10 @@ mod snapshot {
         let modes = env("MODES");
         player.random = modes.as_deref() == Some("on");
         player.repeat = modes.as_deref() != Some("off");
+        player.volume = match env("VOLUME").as_deref() {
+            Some("none") => None,
+            volume => Some(volume.map_or(40, |v| v.parse().expect("percent"))),
+        };
         if next.as_deref() != Some("off") {
             player.next = Some(SongInfo {
                 id: 2,
@@ -487,6 +505,7 @@ mod snapshot {
         };
         let playing = Playing {
             position: player.elapsed(),
+            volume: player.volume,
             cover: cover.as_ref(),
         };
         // The pointer moves in the first frames, over the button or beside it.
@@ -496,6 +515,17 @@ mod snapshot {
         let pointer = env("MENU").map(|state| match state.as_str() {
             "hovered" => Pos2::ZERO + Vec2::splat(theme.px(GAP_XL)),
             _ => Pos2::new(size.x / 2.0, size.y * 0.75),
+        });
+        // Where the pointer goes on the controls, and whether it clicks there.
+        let bar = env("BAR").map(|part| {
+            let bar = placement(Rect::from_min_size(Pos2::ZERO, size), theme.scale).controls;
+            let end = theme.px(46.0);
+            match part.as_str() {
+                "song" => (bar.center(), false),
+                "play" => (bar.left_center() + Vec2::new(theme.px(102.0), 0.0), false),
+                "volume" => (bar.right_center() - Vec2::new(end, 0.0), true),
+                part => panic!("no {part}"),
+            }
         });
         let mut pixels = Vec::new();
         for i in 0..20 {
@@ -507,6 +537,19 @@ mod snapshot {
             if let Some(to) = pointer.filter(|_| i < 2) {
                 let at = to - Vec2::splat((1 - i) as f32);
                 *events.lock().expect("events") = vec![Event::PointerMoved(at)];
+            }
+            if let Some((pos, clicks)) = bar {
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                *events.lock().expect("events") = match i {
+                    3 => vec![Event::PointerMoved(pos)],
+                    4 | 5 if clicks => vec![button(i == 4)],
+                    _ => vec![],
+                };
             }
             let frame = r.render_frame(f64::from(i) / 30.0, 1.0 / 30.0, |ui| {
                 let view = View {
@@ -773,7 +816,9 @@ mod tests {
         fn new(screen: impl Into<Vec2>, page: Page) -> Self {
             let ctx = Context::default();
             crate::ui::install_fonts(&ctx);
-            let player = PlayerState::snapshot(song(), Duration::from_secs(5), PlayState::Playing);
+            let mut player =
+                PlayerState::snapshot(song(), Duration::from_secs(5), PlayState::Playing);
+            player.volume = Some(40);
             let mut window = AppWindow::default();
             window.open(page);
             let mut bench = Self {
@@ -830,6 +875,7 @@ mod tests {
                 };
                 let playing = Playing {
                     position: self.player.elapsed(),
+                    volume: self.player.volume,
                     cover: None,
                 };
                 let ctx = ui.ctx().clone();
@@ -846,6 +892,38 @@ mod tests {
                 drawn.add(&shape.shape, shape.clip_rect);
             }
             drawn
+        }
+
+        /// Turns the wheel by `lines` at `pos` and returns what that chose in the window.
+        fn scroll(&mut self, pos: Pos2, lines: f32) -> Option<Choice> {
+            let wheel = Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
+                unit: MouseWheelUnit::Line,
+                delta: Vec2::new(0.0, lines),
+                phase: TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![wheel]).choice
+        }
+
+        /// The middle of the button that opens the volume's slider.
+        fn volume(&self) -> Pos2 {
+            let t = theme(self.screen);
+            self.parts().controls.right_center() - Vec2::new(t.px(46.0), 0.0)
+        }
+
+        /// Opens the volume's slider and returns a spot in its middle, over the page.
+        fn open_slider(&mut self) -> Pos2 {
+            let at = self.volume();
+            assert_eq!(self.click(at), None);
+            for _ in 0..5 {
+                self.frame(vec![]);
+            }
+            assert!(strip::slider_open(&self.ctx));
+            let t = theme(self.screen);
+            let controls = self.parts().controls;
+            Pos2::new(at.x, controls.top() - t.px(80.0))
         }
 
         /// Clicks at `pos` and returns what that chose in the window.
@@ -1046,7 +1124,6 @@ mod tests {
                 let drawn = b.frame(vec![]);
                 let bar = b.parts().controls;
                 places.push(b.parts());
-                let middle = bar.center();
                 let t = theme(b.screen);
                 for text in drawn.texts.iter().filter(|t| t.clip == bar) {
                     assert!(bar.contains_rect(text.rect), "{screen:?} {}", text.text);
@@ -1055,23 +1132,153 @@ mod tests {
                     .texts
                     .iter()
                     .any(|t| t.clip == bar && t.text == "0:05"));
-                for (off, command) in [
-                    (-81.0, Command::ToggleRandom),
-                    (-43.0, Command::Previous),
-                    (0.0, Command::TogglePause),
-                    (43.0, Command::Next),
-                    (81.0, Command::ToggleRepeat),
+                let from = |end: Pos2, off: f32| end + Vec2::new(off * t.scale, 0.0);
+                let [left, right] = [bar.left_center(), bar.right_center()];
+                for (at, command) in [
+                    (from(left, 46.0), Command::Previous),
+                    (from(left, 102.0), Command::TogglePause),
+                    (from(left, 158.0), Command::Next),
+                    (from(right, -158.0), Command::ToggleRandom),
+                    (from(right, -102.0), Command::ToggleRepeat),
                 ] {
-                    let at = middle + Vec2::new(off * t.scale, 0.0);
                     let choice = Some(Choice::Playback(command));
                     assert_eq!(b.click(at), choice, "{screen:?} {page:?}");
                 }
+                // The line at the foot of the song's tile, and the wheel over the volume.
+                let seek = Pos2::new(bar.center().x, bar.bottom() - t.px(10.0));
+                let choice = b.click(seek);
+                let Some(Choice::Playback(Command::SeekTo(to))) = choice else {
+                    panic!("{screen:?} {page:?} {choice:?}");
+                };
+                assert!(to.abs_diff(Duration::from_secs(100)) < Duration::from_secs(2));
+                let volume = b.scroll(from(right, -46.0), 1.0);
+                assert_eq!(volume, Some(Choice::Volume(45)), "{screen:?} {page:?}");
                 assert_eq!(b.window.page(), Some(page));
                 assert_eq!(b.through, 0);
             }
             places.dedup();
             assert_eq!(places.len(), 1, "{screen:?} {places:?}");
         }
+    }
+
+    #[test]
+    fn the_slider_of_the_volume_takes_its_clicks_from_the_page() {
+        for (screen, ..) in SCREENS {
+            for page in PAGES {
+                let mut b = Bench::new(screen, page);
+                let on_it = b.open_slider();
+                assert!(b.parts().page.contains(on_it), "{screen:?}");
+                let choice = b.click(on_it);
+                let Some(Choice::Volume(percent)) = choice else {
+                    panic!("{screen:?} {page:?} {choice:?}");
+                };
+                assert!((40..75).contains(&percent), "{percent}");
+                assert!(strip::slider_open(&b.ctx), "{screen:?} {page:?}");
+                // The number at its top does nothing, and neither lets go of the slider.
+                let t = theme(b.screen);
+                let number = on_it - Vec2::new(0.0, t.px(74.0));
+                assert_eq!(b.click(number), None, "{screen:?} {page:?}");
+                assert!(strip::slider_open(&b.ctx), "{screen:?} {page:?}");
+                // The wheel turns the volume there and leaves the page where it is.
+                let texts = |b: &mut Bench| -> Vec<(String, Rect)> {
+                    let page = b.parts().page;
+                    let drawn = b.frame(vec![]).texts.into_iter();
+                    let drawn = drawn.filter(|t| t.clip == page);
+                    drawn.map(|t| (t.text, t.rect)).collect()
+                };
+                let before = texts(&mut b);
+                assert_eq!(b.scroll(on_it, -2.0), Some(Choice::Volume(30)));
+                for _ in 0..10 {
+                    b.frame(vec![]);
+                }
+                assert_eq!(texts(&mut b).len(), before.len());
+                let places = |texts: &[(String, Rect)]| -> Vec<Pos2> {
+                    texts.iter().map(|(_, rect)| rect.left_top()).collect()
+                };
+                assert_eq!(places(&texts(&mut b)), places(&before), "{screen:?}");
+                assert_eq!((b.window.page(), b.through), (Some(page), 0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_elsewhere_closes_the_slider_and_not_the_window() {
+        for (screen, ..) in SCREENS {
+            let mut b = Bench::new(screen, Page::About);
+            let Placement {
+                sidebar,
+                page,
+                controls,
+                ..
+            } = b.parts();
+            for elsewhere in [
+                // Beside the window, and what is beside the controls.
+                Pos2::new(5.0, 5.0),
+                Pos2::new(sidebar.center().x, controls.center().y),
+                page.left_bottom() + Vec2::new(8.0, -8.0),
+                controls.left_center() + Vec2::new(4.0, 0.0),
+                b.volume(),
+            ] {
+                b.open_slider();
+                assert_eq!(b.click(elsewhere), None, "{screen:?} {elsewhere}");
+                assert!(!strip::slider_open(&b.ctx), "{screen:?} {elsewhere}");
+            }
+            // What else is there works at once.
+            b.open_slider();
+            let play = controls.left_center() + Vec2::new(theme(b.screen).px(102.0), 0.0);
+            let pause = Some(Choice::Playback(Command::TogglePause));
+            assert_eq!(b.click(play), pause);
+            assert!(!strip::slider_open(&b.ctx));
+            // The next click beside the window closes that.
+            assert_eq!(b.click(Pos2::new(5.0, 5.0)), Some(Choice::Close));
+            assert_eq!(b.through, 0);
+        }
+    }
+
+    #[test]
+    fn a_drag_on_the_page_leaves_the_slider_above_it() {
+        for (screen, ..) in SCREENS {
+            let mut b = Bench::new(screen, Page::About);
+            let on_it = b.open_slider();
+            let from = b.parts().page.left_top() + Vec2::splat(40.0);
+            let to = from + Vec2::new(60.0, 60.0);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            for event in [
+                Event::PointerMoved(from),
+                button(from, true),
+                Event::PointerMoved(to),
+                button(to, false),
+            ] {
+                assert_eq!(b.frame(vec![event]).choice, None);
+            }
+            assert!(strip::slider_open(&b.ctx), "{screen:?}");
+            let choice = b.click(on_it);
+            assert!(matches!(choice, Some(Choice::Volume(_))), "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn the_slider_goes_with_the_window_and_the_volume() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::About);
+        b.open_slider();
+        b.window.close();
+        b.frame(vec![]);
+        assert!(!strip::slider_open(&b.ctx));
+        b.window.open(Page::About);
+        for _ in 0..5 {
+            b.frame(vec![]);
+        }
+        b.open_slider();
+        b.player.volume = None;
+        for _ in 0..2 {
+            b.frame(vec![]);
+        }
+        assert!(!strip::slider_open(&b.ctx));
     }
 
     #[test]
@@ -1874,6 +2081,7 @@ mod tests {
                 };
                 let playing = Playing {
                     position: Duration::from_secs(5),
+                    volume: Some(40),
                     cover: None,
                 };
                 b.window

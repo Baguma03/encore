@@ -30,6 +30,8 @@ pub struct Properties {
     pub shuffle: bool,
     /// `LoopStatus` is `Track` or `Playlist`.
     pub looping: bool,
+    /// In percent, or `None` for a player without one or that takes no commands.
+    pub volume: Option<u8>,
     pub metadata: Metadata,
 }
 
@@ -54,6 +56,8 @@ pub struct Mpris {
     followed: Option<String>,
     /// Track id of the followed player's track, for `SetPosition`.
     track_id: Option<String>,
+    /// Bus name of a player that has a volume but does not let it be set.
+    fixed_volume: Option<String>,
 }
 
 impl Mpris {
@@ -66,6 +70,7 @@ impl Mpris {
             pin: pin.map(str::to_lowercase),
             followed: None,
             track_id: None,
+            fixed_volume: None,
         })
     }
 
@@ -127,6 +132,9 @@ impl Mpris {
         self.track_id = Some(props.metadata.track_id.clone()).filter(|id| is_track_id(id));
         let mut state = player_state(&props, polled_at);
         state.source = Some(label(&bus));
+        if self.fixed_volume.as_ref() == Some(&bus) {
+            state.volume = None;
+        }
         Ok(Some(state))
     }
 
@@ -140,17 +148,7 @@ impl Mpris {
                 .call_method(Some(bus), OBJECT_PATH, Some(PLAYER_IFACE), method, &())
                 .map(drop)
         };
-        let set = |property: &str, value: Value<'_>| {
-            self.conn
-                .call_method(
-                    Some(bus),
-                    OBJECT_PATH,
-                    Some(PROPERTIES_IFACE),
-                    "Set",
-                    &(PLAYER_IFACE, property, value),
-                )
-                .map(drop)
-        };
+        let set = |property: &str, value: Value<'_>| self.set(bus, property, value);
         match cmd {
             Command::TogglePause => call("PlayPause"),
             Command::Next => call("Next"),
@@ -186,6 +184,30 @@ impl Mpris {
         }
     }
 
+    /// Sets the followed player's volume in percent.
+    pub fn set_volume(&mut self, percent: u8) -> zbus::Result<()> {
+        let Some(bus) = self.followed.as_deref() else {
+            return Ok(());
+        };
+        let result = self.set(bus, "Volume", Value::from(volume_share(percent)));
+        if matches!(&result, Err(zbus::Error::MethodError(name, ..)) if is_read_only(name)) {
+            self.fixed_volume = Some(bus.to_owned());
+        }
+        result
+    }
+
+    fn set(&self, bus: &str, property: &str, value: Value<'_>) -> zbus::Result<()> {
+        self.conn
+            .call_method(
+                Some(bus),
+                OBJECT_PATH,
+                Some(PROPERTIES_IFACE),
+                "Set",
+                &(PLAYER_IFACE, property, value),
+            )
+            .map(drop)
+    }
+
     fn playback_status(&self, bus: &str) -> zbus::Result<PlayState> {
         let value: OwnedValue = self
             .conn
@@ -208,6 +230,26 @@ fn is_player_error(e: &zbus::Error) -> bool {
         e,
         zbus::Error::MethodError(..) | zbus::Error::FDO(_) | zbus::Error::Variant(_)
     )
+}
+
+/// Whether the D-Bus error `name` says that a property cannot be set, now or later.
+fn is_read_only(name: &str) -> bool {
+    let error = name.strip_prefix("org.freedesktop.DBus.Error.");
+    matches!(
+        error,
+        Some("PropertyReadOnly" | "UnknownProperty" | "NotSupported" | "AccessDenied")
+    )
+}
+
+/// A volume in percent as MPRIS has it, from 0 to 1.
+fn volume_share(percent: u8) -> f64 {
+    f64::from(percent.min(100)) / 100.0
+}
+
+/// The volume in percent from that of MPRIS. Some players go beyond 1, which counts as full.
+fn volume_percent(share: f64) -> Option<u8> {
+    let percent = (share * 100.0).round();
+    (!percent.is_nan()).then(|| percent.clamp(0.0, 100.0) as u8)
 }
 
 fn micros(d: Duration) -> i64 {
@@ -271,6 +313,10 @@ pub fn properties(values: &HashMap<String, OwnedValue>) -> Properties {
         looping: get("LoopStatus")
             .and_then(text)
             .is_some_and(|s| s == "Track" || s == "Playlist"),
+        volume: get("Volume")
+            .filter(|_| !matches!(get("CanControl").map(unwrap), Some(Value::Bool(false))))
+            .and_then(number)
+            .and_then(volume_percent),
         metadata: get("Metadata").map(metadata).unwrap_or_default(),
     }
 }
@@ -347,6 +393,14 @@ fn integer(value: &Value<'_>) -> Option<i64> {
     }
 }
 
+/// A number, which some players send as an integer.
+fn number(value: &Value<'_>) -> Option<f64> {
+    match *unwrap(value) {
+        Value::F64(n) => Some(n),
+        _ => integer(value).map(|n| n as f64),
+    }
+}
+
 /// The state shown for a player with `props`, read at `polled_at`.
 pub fn player_state(props: &Properties, polled_at: Instant) -> PlayerState {
     let current = song_info(&props.metadata);
@@ -362,6 +416,7 @@ pub fn player_state(props: &Properties, polled_at: Instant) -> PlayerState {
         state: props.status,
         random: props.shuffle,
         repeat: props.looping,
+        volume: props.volume,
         elapsed_at_poll: elapsed,
         polled_at: Some(polled_at),
         ..PlayerState::default()
@@ -547,6 +602,7 @@ mod tests {
             position: Some(Duration::from_secs(50)),
             shuffle: true,
             looping: false,
+            volume: Some(43),
             metadata: meta("Song", "https://example.com/a"),
         };
         let state = player_state(&props, Instant::now() - Duration::from_secs(5));
@@ -556,6 +612,7 @@ mod tests {
         assert!((state.progress() - 0.25).abs() < 1e-6);
         assert!(state.random);
         assert!(!state.repeat);
+        assert_eq!(state.volume, Some(43));
         assert!(state.next.is_none());
 
         let playing = player_state(
@@ -629,6 +686,59 @@ mod tests {
         assert_eq!(m.artists, ["Solo"]);
         assert_eq!(m.length, None);
         assert_eq!(properties(&HashMap::new()).status, PlayState::Stopped);
+    }
+
+    #[test]
+    fn volume_from_dbus_values() {
+        let volume = |value: Option<Value<'_>>, control: Option<bool>| {
+            let volume = value.map(|v| ("Volume".to_owned(), owned(v)));
+            let control = control.map(|c| ("CanControl".to_owned(), owned(Value::from(c))));
+            properties(&volume.into_iter().chain(control).collect()).volume
+        };
+        for (value, percent) in [
+            (0.0, Some(0)),
+            (0.43, Some(43)),
+            (0.004, Some(0)),
+            (0.996, Some(100)),
+            (1.0, Some(100)),
+            // Beyond what MPRIS has.
+            (1.5, Some(100)),
+            (-0.1, Some(0)),
+            (f64::INFINITY, Some(100)),
+            (f64::NAN, None),
+        ] {
+            assert_eq!(volume(Some(Value::from(value)), None), percent, "{value}");
+            let told = volume(Some(Value::from(value)), Some(true));
+            assert_eq!(told, percent, "{value}");
+            // A player that takes no commands cannot be set either.
+            assert_eq!(volume(Some(Value::from(value)), Some(false)), None);
+        }
+        assert_eq!(volume(Some(Value::from(1i64)), None), Some(100));
+        assert_eq!(volume(Some(Value::from("loud")), None), None);
+        assert_eq!(volume(None, Some(true)), None);
+    }
+
+    #[test]
+    fn every_volume_comes_back_as_it_is_set() {
+        for percent in 0..=100 {
+            let share = volume_share(percent);
+            assert!((0.0..=1.0).contains(&share));
+            assert_eq!(volume_percent(share), Some(percent));
+        }
+        assert_eq!(volume_share(255), 1.0);
+    }
+
+    #[test]
+    fn a_volume_that_cannot_be_set_is_told_from_other_errors() {
+        for (error, fixed) in [
+            ("org.freedesktop.DBus.Error.PropertyReadOnly", true),
+            ("org.freedesktop.DBus.Error.NotSupported", true),
+            ("org.freedesktop.DBus.Error.NoReply", false),
+            ("org.freedesktop.DBus.Error.Failed", false),
+            ("PropertyReadOnly", false),
+        ] {
+            assert_eq!(is_read_only(error), fixed, "{error}");
+        }
     }
 
     #[test]

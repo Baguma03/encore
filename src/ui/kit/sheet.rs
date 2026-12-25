@@ -12,7 +12,7 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 2320];
+const SIZE: [u32; 2] = [1480, 2670];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
@@ -64,7 +64,19 @@ fn nav(ui: &mut Ui, t: &PanelTheme, showing: bool, on: bool) -> Response {
     nav_item(ui, t, &item)
 }
 
-const CONTROLS: [(&str, Draw); 21] = [
+/// A button of a floating bar, which has turned something `lit` on.
+fn bar(ui: &mut Ui, t: &PanelTheme, id: egui::Id, lit: bool, on: bool) -> Response {
+    let button = BarButton {
+        icon: Icon::Repeat,
+        side: 24.0,
+        on: lit,
+        enabled: on,
+    };
+    let place = square(ui, t);
+    bar_button(ui, t, place, id, &button)
+}
+
+const CONTROLS: [(&str, Draw); 25] = [
     ("Chip", |ui, t, _, on| chip(ui, t, "Classic", false, on)),
     ("Chip, selected", |ui, t, _, on| {
         chip(ui, t, "Classic", true, on)
@@ -105,6 +117,23 @@ const CONTROLS: [(&str, Draw); 21] = [
         let place = ui.allocate_space(size).1;
         seek_bar(ui, t, place, id, 0.4, on);
         ui.ctx().read_response(id).expect("seek bar")
+    }),
+    ("Bar button", |ui, t, id, on| bar(ui, t, id, false, on)),
+    ("Bar button, on", |ui, t, id, on| bar(ui, t, id, true, on)),
+    ("Tile", |ui, t, id, on| {
+        let size = Vec2::new(200.0, ACTION_HEIGHT) * t.scale;
+        let place = ui.allocate_space(size).1;
+        let response = hit_at(ui, place, id, on);
+        paint_tile(ui.painter(), t, place);
+        let hover = if response.hovered() { 1.0 } else { 0.0 };
+        paint_tile_line(ui.painter(), t, place, if on { 0.4 } else { 0.0 }, hover);
+        response
+    }),
+    ("Upright slider", |ui, t, id, _| {
+        let size = Vec2::new(CONTROL_HEIGHT, FULL_ROW) * t.scale;
+        let place = ui.allocate_space(size).1;
+        level_slider(ui, t, place, id, 0.4);
+        ui.ctx().read_response(id).expect("slider")
     }),
     ("Floating button", |ui, t, id, _| {
         let place = square(ui, t);
@@ -161,7 +190,7 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
         }
     });
     for (i, (kind, draw)) in CONTROLS.into_iter().enumerate() {
-        let height = if kind.starts_with("Full") {
+        let height = if kind.starts_with("Full") || kind == "Upright slider" {
             FULL_ROW + GAP_S
         } else {
             CELL_HEIGHT
@@ -172,8 +201,13 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
                 let size = Vec2::new(t.px(CELL), t.px(height));
                 let (place, _) = ui.allocate_exact_size(size, Sense::hover());
                 let missing = match state {
-                    State::Disabled => kind.starts_with("Field") || kind.starts_with("Floating"),
-                    State::Focused => kind.starts_with("Floating") || kind == "Seek bar",
+                    State::Disabled => ["Field", "Floating", "Upright"]
+                        .iter()
+                        .any(|k| kind.starts_with(k)),
+                    State::Focused => {
+                        let kinds = ["Floating", "Upright", "Seek", "Tile"];
+                        kinds.iter().any(|k| kind.starts_with(k))
+                    }
                     _ => false,
                 };
                 if missing {

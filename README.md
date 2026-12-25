@@ -1,6 +1,6 @@
 # Encore
 
-Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://www.musicpd.org) or any MPRIS player (Spotify, Firefox, VLC, mpv, Rhythmbox...) and shows the current song with its album art, colours drawn from the cover or the artist image behind it, time-synced lyrics and five layouts, plus a lyrics manager and lyric clip export. It displays and controls playback (play/pause, seek, previous/next); it is not a full player or MPD client.
+Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://www.musicpd.org) or any MPRIS player (Spotify, Firefox, VLC, mpv, Rhythmbox...) and shows the current song with its album art, colours drawn from the cover or the artist image behind it, time-synced lyrics and five layouts, plus a lyrics manager and lyric clip export. It displays and controls playback (play/pause, seek, previous/next, volume); it is not a full player or MPD client.
 
 ## Screenshots
 | Encore Classic                                                                                       | Classic                                                                                               | Vibrant                                                                          |

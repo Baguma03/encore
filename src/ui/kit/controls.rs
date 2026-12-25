@@ -63,6 +63,24 @@ const PLAY_PRESSED: f32 = 0.92;
 /// clicks.
 const SEEK_TRACK: f32 = 4.0;
 const SEEK_REACH: Vec2 = Vec2::new(6.0, 16.0);
+/// Size of the icon of a [`BarButton`] under the pointer and while it is pressed, and the radius of
+/// the dot below one that is on and how far below the middle that is.
+const BAR_BUTTON_LIT: f32 = 1.12;
+const BAR_BUTTON_PRESSED: f32 = 0.9;
+const ON_DOT: f32 = 2.0;
+const ON_DOT_DROP: f32 = 18.0;
+/// Corner radius of a tile, and opacity of its fill in dark and in light panels: so faint that it
+/// and the panel look like one surface.
+const TILE_RADIUS: f32 = 16.0;
+const TILE_FILL: [f32; 2] = [0.04, 0.36];
+/// Thickness of the line along the foot of a tile, at rest and under the pointer, and opacity of 255
+/// of the part ahead.
+const TILE_LINE: [f32; 2] = [3.0, 7.0];
+const TRACK: u8 = 34;
+/// Radius of the handle of such a line and of a [`level_slider`], the room between the slider's
+/// ends and its handle, and the slider's thickness.
+const HANDLE: f32 = 7.0;
+const LEVEL_TRACK: f32 = 4.0;
 /// Corner radius of a small cover.
 const COVER_RADIUS: f32 = 8.0;
 /// Opacity of 255 of a large cover's shadow, in dark and in light panels.
@@ -507,6 +525,104 @@ pub fn icon_button(
     icon.paint(painter, icon_place(t, rect), color);
     ring_focus(ui, t, &response, rect, radius);
     response
+}
+
+/// A button of a floating bar: a plain icon.
+#[derive(Clone, Copy, Debug)]
+pub struct BarButton {
+    pub icon: Icon,
+    /// Side of the icon's box.
+    pub side: f32,
+    /// What it turns on is on: it has the accent and a dot below it.
+    pub on: bool,
+    pub enabled: bool,
+}
+
+/// Draws `button` in the middle of `rect`, all of which takes clicks.
+pub fn bar_button(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, button: &BarButton) -> Response {
+    let BarButton { icon, on, .. } = *button;
+    let response = hit_at(ui, rect, id, button.enabled);
+    let touch = touch(ui, &response, button.enabled);
+    let on_t = ui.ctx().animate_bool_with_time(id.with("on"), on, EASE);
+    let color = if button.enabled {
+        let rest = t.text.lerp_to_gamma(t.heading, touch.hover);
+        rest.lerp_to_gamma(t.accent, on_t)
+    } else {
+        t.disabled_text()
+    };
+    let painter = ui.painter();
+    let hovered = lerp(1.0, BAR_BUTTON_LIT, touch.hover);
+    let side = t.px(button.side) * lerp(hovered, BAR_BUTTON_PRESSED, touch.press);
+    let place = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    icon.paint(painter, place, color);
+    if on_t > 0.0 {
+        let dot = rect.center() + Vec2::new(0.0, t.px(ON_DOT_DROP));
+        let color = color.gamma_multiply(on_t);
+        painter.circle_filled(dot, t.px(ON_DOT), color);
+    }
+    ring_focus(ui, t, &response, rect, rect.height() / 2.0);
+    response
+}
+
+/// The fill of a tile, a faint step lighter than the panel that it lies on.
+pub(super) fn tile_fill(t: &PanelTheme) -> Color32 {
+    let [dark, light] = TILE_FILL;
+    with_alpha(t.heading, dark).lerp_to_gamma(with_alpha(t.card, light), t.light)
+}
+
+/// Paints a tile over `rect`, on a floating bar.
+pub fn paint_tile(painter: &Painter, t: &PanelTheme, rect: Rect) {
+    painter.rect_filled(rect, t.px(TILE_RADIUS), tile_fill(t));
+}
+
+/// Paints how far something is, from 0 to 1, as a line along the foot of the tile over `rect`, cut
+/// off by its corners. Lit up by `hover`, up to 1, it is thicker and has a handle.
+pub fn paint_tile_line(painter: &Painter, t: &PanelTheme, rect: Rect, progress: f32, hover: f32) {
+    let [rest, hovered] = TILE_LINE;
+    let line = rect.with_min_y(rect.bottom() - lerp(t.px(rest), t.px(hovered), hover));
+    let end = line.left() + line.width() * progress.clamp(0.0, 1.0);
+    // The whole tile, of which only the line shows, so that the corners fit.
+    let part = |part: Rect, color| {
+        let clip = part.intersect(painter.clip_rect());
+        let painter = painter.with_clip_rect(clip);
+        painter.rect_filled(rect, t.px(TILE_RADIUS), color);
+    };
+    part(line.with_min_x(end), t.layer(TRACK));
+    part(line.with_max_x(end), t.accent);
+    if hover > 0.0 {
+        // It stays on the line where the corners cut that off.
+        let radius = t.px(HANDLE);
+        let x = end.clamp(
+            line.left() + radius,
+            (line.right() - radius).max(line.left() + radius),
+        );
+        painter.circle_filled(Pos2::new(x, line.center().y), radius * hover, t.accent);
+    }
+}
+
+/// An upright slider over `rect` that shows `level`, from 0 at the bottom to 1. Returns the level
+/// that the pointer sets while it holds the slider and as it lets go.
+pub fn level_slider(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, level: f32) -> Option<f32> {
+    let response = point(ui.interact(rect, id, Sense::DRAG | Sense::CLICK), true);
+    let touch = touch(ui, &response, true);
+    let size = Vec2::new(t.px(LEVEL_TRACK), rect.height() - 2.0 * t.px(HANDLE));
+    let track = Rect::from_center_size(rect.center(), size);
+    let held = response.is_pointer_button_down_on()
+        || response.dragged()
+        || response.drag_stopped()
+        || response.clicked();
+    let pointer = response.interact_pointer_pos().filter(|_| held);
+    let set = pointer.map(|at| ((track.bottom() - at.y) / track.height()).clamp(0.0, 1.0));
+    let level = set.unwrap_or(level).clamp(0.0, 1.0);
+
+    let painter = ui.painter();
+    let radius = track.width() / 2.0;
+    let y = lerp(track.bottom(), track.top(), level);
+    painter.rect_filled(track, radius, t.layer(TRACK));
+    painter.rect_filled(track.with_min_y(y), radius, t.accent);
+    let handle = t.px(HANDLE) * lerp(1.0, BAR_BUTTON_LIT, touch.hover);
+    painter.circle_filled(Pos2::new(track.center().x, y), handle, t.accent);
+    set
 }
 
 /// The round button that plays or, while `playing`, pauses, laid over `rect` and filled with the

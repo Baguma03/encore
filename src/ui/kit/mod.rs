@@ -737,6 +737,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_is_a_faint_step_lighter_and_its_texts_are_readable() {
+        for t in looks() {
+            for under in [t.base, t.foot] {
+                let fill = under.blend(controls::tile_fill(&t));
+                // It is lighter, by a step that one has to look for.
+                assert!(luminance(fill) > luminance(under), "{under:?} {fill:?}");
+                let step = contrast(fill, under);
+                assert!((1.02..=1.12).contains(&step), "{} {step}", t.light);
+                for (text, least) in [
+                    (t.heading, 7.0),
+                    (t.body, 4.5),
+                    (t.accent, 4.5),
+                    (t.muted, 3.5),
+                ] {
+                    let ratio = contrast(text, fill);
+                    assert!(ratio >= least, "{} {text:?} {fill:?} {ratio}", t.light);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn segments_are_drawn_readable() {
         for t in looks() {
             let drawn = shapes(|ui| {
@@ -832,8 +854,17 @@ mod tests {
                 takes_click(|ui| nudge(ui, &t, place, id, Icon::Plus, enabled)),
                 takes_click(|ui| nav(ui, &t, false, enabled)),
                 takes_click(|ui| play_button(ui, &t, place, id, true, enabled)),
+                takes_click(|ui| {
+                    let button = BarButton {
+                        icon: Icon::Next,
+                        side: ICON,
+                        on: false,
+                        enabled,
+                    };
+                    bar_button(ui, &t, place, id, &button)
+                }),
             ];
-            assert_eq!(taken, [enabled; 7]);
+            assert_eq!(taken, [enabled; 8]);
         }
     }
 

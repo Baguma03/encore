@@ -17,6 +17,8 @@ pub enum Action {
     TogglePause,
     /// Something that the player is to do.
     Playback(Command),
+    /// Sets the player's volume to this many percent.
+    Volume(u8),
     Quit,
     SeekBack,
     SeekForward,
@@ -173,6 +175,7 @@ pub fn chosen(choice: Choice) -> Action {
         Choice::Fullscreen => Action::Fullscreen,
         Choice::Quit => Action::Quit,
         Choice::Playback(command) => Action::Playback(command),
+        Choice::Volume(percent) => Action::Volume(percent),
         Choice::Set(change) => Action::Set(change),
         Choice::Close => Action::CloseWindow,
     }
