@@ -30,6 +30,8 @@ pub enum Action {
     Export,
     /// Stops the export that is running.
     CancelExport,
+    /// Saves the settings of the display in the config file.
+    SaveDefault,
     MarkIn,
     MarkOut,
     /// Opens the app window on its last page, or closes it.
@@ -178,6 +180,7 @@ pub fn chosen(choice: Choice) -> Action {
         Choice::Set(change) => Action::Set(change),
         Choice::Export => Action::Export,
         Choice::CancelExport => Action::CancelExport,
+        Choice::SaveDefault => Action::SaveDefault,
         Choice::Close => Action::CloseWindow,
     }
 }

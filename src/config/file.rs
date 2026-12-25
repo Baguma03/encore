@@ -1,12 +1,17 @@
 //! The optional configuration file, `$XDG_CONFIG_HOME/encore/config.toml`. Its settings sit
 //! between the built-in defaults and the environment variables: each key stands in for the
-//! variable of the same meaning when that variable is unset. The file is only read; settings
-//! changed while running are not written back.
+//! variable of the same meaning when that variable is unset. Settings changed while running are
+//! written back only when they are saved, which is done in [`save`](super::save).
+//!
+//! The file can hold a password, so nothing of its text is logged: a message names a line by its
+//! number and a setting by its key.
 
 use std::collections::HashMap;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use log::{info, warn};
+use toml::de::DeTable;
 use toml::{Table, Value};
 
 use super::{text_size, FontEntry, TextSizes};
@@ -27,8 +32,8 @@ const STARTER: &str = r#"# Encore configuration.
 #
 # Every setting is optional: remove the leading `#` to change one. Settings left commented out
 # use the default shown. An ENCORE_* or MPD_* environment variable overrides the matching
-# setting here. Encore only reads this file: changes made with the keyboard while it runs are
-# not saved.
+# setting here. Changes made while Encore runs last until it is closed, unless "Save as default"
+# on the Display page of its window writes them to this file.
 
 # Where playback comes from: "auto" (MPD while it is reachable, otherwise a desktop media player
 # over MPRIS), "mpd" or "mpris".
@@ -137,24 +142,26 @@ pub fn write_starter_if_missing(path: &Path) {
     if path.exists() {
         return;
     }
-    let result = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-        })
-        .and_then(|mut file| std::io::Write::write_all(&mut file, starter().as_bytes()));
-    match result {
-        Ok(()) => info!("wrote a starter config to {}", path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+    match write_starter(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => warn!(
             "could not write a starter config to {}: {e}",
             path.display()
         ),
     }
+}
+
+/// Writes [`starter`] to `path`, where nothing may be yet.
+pub fn write_starter(path: &Path) -> std::io::Result<()> {
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(starter().as_bytes())?;
+    info!("wrote a starter config to {}", path.display());
+    Ok(())
 }
 
 /// The kind of value a key takes.
@@ -221,6 +228,47 @@ const MPD_KEYS: &[(&str, &str, Kind)] = &[
     ("music_dir", "MPD_MUSIC_DIR", Kind::Text),
 ];
 
+/// The variable that the key `key` of the top level stands in for.
+pub fn variable(key: &str) -> Option<&'static str> {
+    let (_, variable, _) = TOP_KEYS.iter().find(|(k, ..)| *k == key)?;
+    Some(variable)
+}
+
+/// Why a text is not TOML that can be used. It holds nothing of the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broken {
+    /// The line with the mistake, counted from 1, where it is known.
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line {
+            Some(line) => write!(f, "line {line} is not valid TOML: {}", self.message),
+            None => write!(f, "it is not valid TOML: {}", self.message),
+        }
+    }
+}
+
+/// The tables of the TOML in `text`.
+pub fn table(text: &str) -> Result<Table, Broken> {
+    let line = |e: &toml::de::Error| {
+        let before = text.as_bytes().iter().take(e.span()?.start);
+        Some(1 + before.filter(|byte| **byte == b'\n').count())
+    };
+    // The messages of the parser are its own words. Those of the conversion below quote a number
+    // that is too large.
+    DeTable::parse(text).map_err(|e| Broken {
+        line: line(&e),
+        message: e.message().to_owned(),
+    })?;
+    text.parse().map_err(|e| Broken {
+        line: line(&e),
+        message: "a value is out of range".to_owned(),
+    })
+}
+
 /// What a config file sets.
 #[derive(Debug, Default)]
 pub struct FileSettings {
@@ -230,23 +278,36 @@ pub struct FileSettings {
     /// The entries of a `display_fonts` array, with sizes no variable can carry. The names of
     /// the list still come from `values`, where a variable can replace them.
     pub display_fonts: Vec<FontEntry>,
+    /// What is wrong with the file, without anything of its values.
+    problems: Vec<String>,
 }
 
 /// The file's settings. Unknown keys and bad values are logged and left out, so one mistake
 /// only drops that setting; a file that is not valid TOML gives no settings.
 pub fn parse(text: &str) -> FileSettings {
-    let table: Table = match text.parse() {
+    let settings = read(text);
+    for problem in &settings.problems {
+        warn!("{problem}");
+    }
+    settings
+}
+
+fn read(text: &str) -> FileSettings {
+    let mut out = FileSettings::default();
+    let table = match table(text) {
         Ok(t) => t,
         Err(e) => {
-            warn!("ignoring the config file, it is not valid TOML: {e}");
-            return FileSettings::default();
+            out.problems.push(format!("ignoring the config file: {e}"));
+            return out;
         }
     };
-    let mut out = FileSettings::default();
     read_table(&table, "", TOP_KEYS, &mut out);
     match table.get("mpd") {
         Some(Value::Table(mpd)) => read_table(mpd, "mpd.", MPD_KEYS, &mut out),
-        Some(other) => warn!("ignoring config key \"mpd\": expected a table, got {other}"),
+        Some(other) => out.problems.push(format!(
+            "ignoring config key \"mpd\": expected a table, got {}",
+            other.type_str()
+        )),
         None => {}
     }
     out
@@ -263,23 +324,28 @@ fn read_table(
             continue;
         }
         let Some((_, var, kind)) = keys.iter().find(|(k, ..)| k == key) else {
-            warn!("ignoring unknown config key \"{prefix}{key}\"");
+            let problem = format!("ignoring unknown config key \"{prefix}{key}\"");
+            out.problems.push(problem);
             continue;
         };
         let converted = match (kind, value) {
-            (Kind::FontList, Value::Array(items)) => font_entries(items).map(|entries| {
-                let names: Vec<_> = entries.iter().map(|e| e.font.as_str()).collect();
-                let names = names.join("\n");
-                out.display_fonts = entries;
-                names
-            }),
+            (Kind::FontList, Value::Array(items)) => {
+                font_entries(items, &mut out.problems).map(|entries| {
+                    let names: Vec<_> = entries.iter().map(|e| e.font.as_str()).collect();
+                    let names = names.join("\n");
+                    out.display_fonts = entries;
+                    names
+                })
+            }
             _ => convert(value, kind),
         };
         match converted {
             Some(v) => {
                 out.values.insert(*var, v);
             }
-            None => warn!("ignoring config key \"{prefix}{key}\": invalid value {value}"),
+            None => out.problems.push(format!(
+                "ignoring config key \"{prefix}{key}\": invalid value"
+            )),
         }
     }
 }
@@ -288,28 +354,31 @@ fn read_table(
 /// [`FileSettings::values`] so names holding commas, such as some font file names, survive; see
 /// [`crate::config::split_list`]. A table that cannot be used is skipped; `None` when no entry
 /// is left, or when one is neither a string nor a table.
-fn font_entries(items: &[Value]) -> Option<Vec<FontEntry>> {
+fn font_entries(items: &[Value], problems: &mut Vec<String>) -> Option<Vec<FontEntry>> {
     let mut entries = Vec::with_capacity(items.len());
-    for item in items {
+    for (i, item) in items.iter().enumerate() {
         match item {
             Value::String(name) => entries.extend(
                 Some(name.trim())
                     .filter(|n| !n.is_empty())
                     .map(FontEntry::plain),
             ),
-            Value::Table(table) => entries.extend(font_table(table)),
+            Value::Table(table) => entries.extend(font_table(table, i + 1, problems)),
             _ => return None,
         }
     }
     (!entries.is_empty()).then_some(entries)
 }
 
-/// A `display_fonts` table as an entry, or `None` without a usable `display_font`. An unknown
-/// key or a bad size only drops that key, the element keeping its default size.
-fn font_table(table: &Table) -> Option<FontEntry> {
+/// The `display_fonts` table at `place` of the list as an entry, or `None` without a usable
+/// `display_font`. An unknown key or a bad size only drops that key, the element keeping its
+/// default size.
+fn font_table(table: &Table, place: usize, problems: &mut Vec<String>) -> Option<FontEntry> {
     let name = table.get("display_font").and_then(Value::as_str);
     let Some(font) = name.map(str::trim).filter(|n| !n.is_empty()) else {
-        warn!("skipping a display_fonts entry without a usable display_font");
+        problems.push(format!(
+            "skipping entry {place} of display_fonts: no usable display_font"
+        ));
         return None;
     };
     let mut sizes = TextSizes::default();
@@ -321,13 +390,17 @@ fn font_table(table: &Table) -> Option<FontEntry> {
             "lyrics_size" => &mut sizes.lyrics,
             "clock_size" => &mut sizes.clock,
             _ => {
-                warn!("ignoring unknown key \"{key}\" of display font {font}");
+                problems.push(format!(
+                    "ignoring unknown key \"{key}\" in entry {place} of display_fonts"
+                ));
                 continue;
             }
         };
         match multiplier(value) {
             Some(v) => *size = v,
-            None => warn!("ignoring \"{key}\" of display font {font}: invalid value {value}"),
+            None => problems.push(format!(
+                "ignoring \"{key}\" in entry {place} of display_fonts: invalid value"
+            )),
         }
     }
     Some(FontEntry {
@@ -620,6 +693,64 @@ mod tests {
         assert!(parse("layout = \"vibrant\"\nthis is not toml")
             .values
             .is_empty());
+    }
+
+    #[test]
+    fn a_mistake_is_told_by_its_line_without_the_text() {
+        for (text, line) in [
+            ("layout = \"a\"\n[mpd]\nhost = hunter2@box\n", 3),
+            ("host = \"hunter2\n", 1),
+            ("\r\n\r\nhunter2\r\n", 3),
+            ("host = \"hunter2\"\nhost = \"hunter2\"\n", 2),
+            ("a = [\n\"hunter2\"\n[b]\n", 3),
+            // The parser takes it, and only the conversion does not.
+            ("a = 1\nb = 99999999999999999999\n", 2),
+        ] {
+            let broken = table(text).unwrap_err();
+            assert_eq!(broken.line, Some(line), "{text}");
+            let settings = read(text);
+            assert!(settings.values.is_empty());
+            let [problem] = &settings.problems[..] else {
+                panic!("{:?}", settings.problems);
+            };
+            assert!(problem.contains(&format!("line {line} ")), "{problem}");
+            for secret in ["hunter2", "box", "9999"] {
+                assert!(!problem.contains(secret), "{problem}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_setting_is_told_by_its_key_without_the_value() {
+        for (text, key) in [
+            ("mpd = \"hunter2@box\"", "mpd"),
+            ("[mpd]\nhost = [\"hunter2@box\"]", "mpd.host"),
+            ("[mpd]\nhots = \"hunter2@box\"", "mpd.hots"),
+            ("layout = \"hunter2\"", "layout"),
+            ("display_fonts = [\"hunter2\", 3]", "display_fonts"),
+            (
+                "display_fonts = [\"A\", { display_font = \"hunter2\", title_size = \"box\" }]",
+                "title_size",
+            ),
+            (
+                "display_fonts = [{ display_font = \"hunter2\", size = \"box\" }]",
+                "size",
+            ),
+            (
+                "display_fonts = [\"A\", { display_font = [\"hunter2\"] }]",
+                "entry 2 of display_fonts",
+            ),
+        ] {
+            let settings = read(text);
+            let [problem] = &settings.problems[..] else {
+                panic!("{text} {:?}", settings.problems);
+            };
+            assert!(problem.contains(key), "{problem}");
+            for secret in ["hunter2", "box"] {
+                assert!(!problem.contains(secret), "{problem}");
+            }
+        }
+        assert!(read(&starter()).problems.is_empty());
     }
 
     #[test]

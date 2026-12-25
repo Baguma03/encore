@@ -1,15 +1,19 @@
 //! The Display page: how the now playing display looks. It returns what is chosen, which the app
-//! applies like the key for the same setting.
+//! applies like the key for the same setting. What is chosen lasts until Encore is closed, unless
+//! the button at the foot of the page saves it.
 
-use egui::{Label, Ui};
+use egui::{Label, Rect, Ui, UiBuilder, Vec2};
 
+use super::export::{part, scrolled};
+use super::Choice;
 use crate::app::settings::{Change, Settings};
 use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting, WindowTheme};
 use crate::layout::Layout as Style;
 use crate::ui::fonts::{Entry, Status};
 use crate::ui::kit::{
-    beside_icons, muted, section, section_gaps, section_height, settings as rows, small_font,
-    switch_row, text_width, words, words_height, Icon, Setting, Word, COLUMN_GAP, GAP_S,
+    beside_icons, main_button, muted, section, section_gaps, section_height, settings as rows,
+    small_font, switch_row, text_width, words, words_height, Icon, Setting, Word, COLUMN_GAP,
+    GAP_L, GAP_S, GAP_XL, MAIN_HEIGHT, PAGE_PAD,
 };
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::{blend, encore_classic};
@@ -24,6 +28,9 @@ const THEMES: [(WindowTheme, &str); 3] = [
 const PART_GAP: f32 = 4.0;
 /// Most characters of a font's name.
 const NAME: usize = 32;
+/// The button that saves the settings, and what else there is to say about it.
+const SAVE: &str = "Save as default";
+const FOR_ALL_LAYOUTS: &str = "Alignment and artist background are saved for all layouts";
 /// What there is to say below a single font.
 const MORE_FONTS: &str = "List more under display_fonts in the config file";
 
@@ -311,10 +318,10 @@ fn on_display(settings: &Settings) -> Section {
     }
 }
 
-/// Draws `sections` one below the other with `gap` between them.
-fn column(ui: &mut Ui, t: &PanelTheme, sections: &[Section], gap: f32) -> Option<Change> {
+/// Draws the sections of `list` one below the other with `gap` between them.
+fn sections(ui: &mut Ui, t: &PanelTheme, list: &[Section], gap: f32) -> Option<Change> {
     let mut change = None;
-    for (i, section) in sections.iter().enumerate() {
+    for (i, section) in list.iter().enumerate() {
         if i > 0 {
             ui.add_space(gap);
         }
@@ -323,38 +330,116 @@ fn column(ui: &mut Ui, t: &PanelTheme, sections: &[Section], gap: f32) -> Option
     change
 }
 
-/// Draws the page in the width that `ui` has and a room `height` high, in `columns` one or two,
-/// and returns what is chosen.
+/// Draws the page over `panel` in `columns`, one or two, and returns what is chosen.
 pub fn show(
     ui: &mut Ui,
     t: &PanelTheme,
     settings: &Settings,
-    height: f32,
+    panel: Rect,
     columns: usize,
-) -> Option<Change> {
+) -> Option<Choice> {
+    let mut ui = part(ui, "display", panel);
+    ui.spacing_mut().item_spacing.y = 0.0;
     let left = [layouts(settings), lyrics(settings), fonts(settings)];
     let right = [themes(settings), picture(settings), on_display(settings)];
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let heights = |ui: &Ui, sections: &[Section], width: f32| -> Vec<f32> {
-        let heights = sections.iter().map(|section| section.height(ui, t, width));
-        heights.collect()
+    let (change, button) = if columns == 1 {
+        one_column(&mut ui, t, panel, &left, &right)
+    } else {
+        two_columns(&mut ui, t, panel, &left, &right)
     };
-    if columns == 1 {
-        let width = ui.available_width();
-        let all = [heights(ui, &left, width), heights(ui, &right, width)].concat();
-        let [gap] = section_gaps(t, height, [&all]);
-        let first = column(ui, t, &left, gap);
+    let child = UiBuilder::new().id_salt("save").max_rect(button);
+    let unsaved = !settings.unsaved().is_empty();
+    let save = main_button(&mut ui.new_child(child), t, SAVE, None, unsaved);
+    let save = save.on_hover_text(FOR_ALL_LAYOUTS).clicked();
+    change
+        .map(Choice::Set)
+        .or(save.then_some(Choice::SaveDefault))
+}
+
+/// The heights of `sections` in a column `width` wide.
+fn heights(ui: &Ui, t: &PanelTheme, sections: &[Section], width: f32) -> Vec<f32> {
+    let heights = sections.iter().map(|section| section.height(ui, t, width));
+    heights.collect()
+}
+
+/// All sections in one column, which scroll above the place of the button, and that place.
+fn one_column(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    panel: Rect,
+    left: &[Section],
+    right: &[Section],
+) -> (Option<Change>, Rect) {
+    let column = panel.shrink2(Vec2::new(t.px(PAGE_PAD), t.px(GAP_XL)));
+    let button = column.with_min_y(column.bottom() - t.px(MAIN_HEIGHT));
+    let view = panel.with_max_y(button.top() - t.px(GAP_L));
+    let all = [left, right].map(|part| heights(ui, t, part, column.width()));
+    let [gap] = section_gaps(t, view.height(), [&all.concat()]);
+    let mut change = None;
+    scrolled(ui, t, view, column.x_range(), |ui| {
+        ui.add_space(t.px(PAGE_PAD));
+        change = sections(ui, t, left, gap);
         ui.add_space(gap);
-        return first.or(column(ui, t, &right, gap));
+        change = change.or(sections(ui, t, right, gap));
+        ui.add_space(t.px(GAP_L));
+    });
+    (change, button)
+}
+
+/// The sections in two columns, the right one above the place of the button, and that place. Where
+/// the page is too low for them, both scroll above it.
+fn two_columns(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    panel: Rect,
+    left: &[Section],
+    right: &[Section],
+) -> (Option<Change>, Rect) {
+    let across = panel.shrink2(Vec2::new(t.px(PAGE_PAD), 0.0));
+    let width = (across.width() - t.px(COLUMN_GAP)) / 2.0;
+    let sizes = [left, right].map(|part| heights(ui, t, part, width));
+    let end = |i: usize, gap: f32| {
+        let sizes: &Vec<f32> = &sizes[i];
+        sizes.iter().sum::<f32>() + gap * (sizes.len() - 1) as f32
+    };
+    // The gaps with which both columns fit, level with each other if that is possible.
+    let fitting = |pad: f32| {
+        let room = panel.height() - 2.0 * t.px(pad);
+        let above = room - t.px(MAIN_HEIGHT + GAP_XL);
+        let level = section_gaps(t, above, [&sizes[0], &sizes[1]]);
+        let [first] = section_gaps(t, room, [&sizes[0]]);
+        let [second] = section_gaps(t, above, [&sizes[1]]);
+        let fits = |gaps: &[f32; 2], left: f32| end(0, gaps[0]) <= left && end(1, gaps[1]) <= above;
+        let gaps = Some(level).filter(|gaps| fits(gaps, above));
+        gaps.or(Some([first, second]).filter(|gaps| fits(gaps, room)))
+    };
+    // A low page has less room around it.
+    let fit = [PAGE_PAD, GAP_XL].into_iter();
+    let fit = fit.filter_map(|pad| Some((pad, fitting(pad)?))).next();
+    let pad = fit.map_or(GAP_XL, |(pad, _)| pad);
+    let page = across.shrink2(Vec2::new(0.0, t.px(pad)));
+    let button = page.with_min_x(page.right() - width);
+    let button = button.with_min_y(button.bottom() - t.px(MAIN_HEIGHT));
+    let both = |ui: &mut Ui, gaps: [f32; 2]| {
+        ui.spacing_mut().item_spacing.x = t.px(COLUMN_GAP);
+        ui.columns_const(|[ui_left, ui_right]| {
+            let change = sections(ui_left, t, left, gaps[0]);
+            change.or(sections(ui_right, t, right, gaps[1]))
+        })
+    };
+    if let Some((_, gaps)) = fit {
+        let child = UiBuilder::new().id_salt("settings").max_rect(page);
+        return (both(&mut ui.new_child(child), gaps), button);
     }
-    ui.spacing_mut().item_spacing.x = t.px(COLUMN_GAP);
-    ui.columns_const(|[ui_left, ui_right]| {
-        let width = ui_left.available_width();
-        let sizes = [&left[..], &right[..]].map(|part| heights(ui_left, part, width));
-        let gaps = section_gaps(t, height, [&sizes[0], &sizes[1]]);
-        let change = column(ui_left, t, &left, gaps[0]);
-        change.or(column(ui_right, t, &right, gaps[1]))
-    })
+    let view = panel.with_max_y(button.top() - t.px(GAP_L));
+    let gaps = section_gaps(t, view.height(), [&sizes[0], &sizes[1]]);
+    let mut change = None;
+    scrolled(ui, t, view, page.x_range(), |ui| {
+        ui.add_space(t.px(pad));
+        change = both(ui, gaps);
+        ui.add_space(t.px(GAP_L));
+    });
+    (change, button)
 }
 
 #[cfg(test)]

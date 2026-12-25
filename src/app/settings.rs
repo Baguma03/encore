@@ -3,9 +3,13 @@
 
 use std::collections::HashMap;
 
-use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting, WindowTheme};
+use toml::Value;
+
+use crate::config::{
+    Config, LyricsAlign, LyricsFlow, LyricsWriting, SaveError, Unsaved, WindowTheme,
+};
 use crate::layout::Layout;
-use crate::ui::fonts::{self, DisplayFonts, TextLook};
+use crate::ui::fonts::{self, DisplayFonts, FontSpec, TextLook, BUNDLED_NAME};
 use crate::ui::pages::export::LiveLook;
 
 /// A change of one setting.
@@ -72,6 +76,23 @@ pub struct Effect {
     pub install_fonts: bool,
 }
 
+/// The settings that Encore starts with, as far as they can be saved.
+struct Start {
+    layout: Layout,
+    lyrics_enabled: bool,
+    clock: bool,
+    motion: bool,
+    artist_bg: HashMap<Layout, bool>,
+    tint: bool,
+    skip_buttons: bool,
+    lyrics_align: HashMap<Layout, LyricsAlign>,
+    lyrics_flow: LyricsFlow,
+    lyrics_writing: LyricsWriting,
+    /// The display font shown, as it is configured.
+    font: String,
+    window_theme: WindowTheme,
+}
+
 pub struct Settings {
     pub layout: Layout,
     pub lyrics_enabled: bool,
@@ -95,20 +116,39 @@ pub struct Settings {
     /// The mouse cursor is turned on. Turned off, it still shows when it is needed; see
     /// [`MenuButton::show_cursor`](crate::ui::window::MenuButton::show_cursor).
     pub cursor: bool,
+    start: Start,
 }
 
 impl Settings {
     /// The settings that Encore starts with, where `text` has the font that `fonts` starts with.
     pub fn new(config: &Config, fonts: DisplayFonts, text: TextLook) -> Self {
-        Self {
+        let artist_bg: HashMap<_, _> = Layout::all().map(|l| (l, config.artist_bg(l))).collect();
+        let lyrics_align: HashMap<_, _> =
+            Layout::all().map(|l| (l, config.lyrics_align(l))).collect();
+        let start = Start {
             layout: config.layout,
             lyrics_enabled: config.lyrics_enabled,
             clock: config.clock,
             motion: config.motion,
-            artist_bg: Layout::all().map(|l| (l, config.artist_bg(l))).collect(),
+            artist_bg: artist_bg.clone(),
             tint: config.tint,
             skip_buttons: config.skip_buttons,
-            lyrics_align: Layout::all().map(|l| (l, config.lyrics_align(l))).collect(),
+            lyrics_align: lyrics_align.clone(),
+            lyrics_flow: config.lyrics_flow,
+            lyrics_writing: config.lyrics_writing,
+            font: fonts.configured().to_owned(),
+            window_theme: config.window_theme,
+        };
+        Self {
+            start,
+            layout: config.layout,
+            lyrics_enabled: config.lyrics_enabled,
+            clock: config.clock,
+            motion: config.motion,
+            artist_bg,
+            tint: config.tint,
+            skip_buttons: config.skip_buttons,
+            lyrics_align,
             lyrics_flow: config.lyrics_flow,
             lyrics_writing: config.lyrics_writing,
             text,
@@ -142,6 +182,95 @@ impl Settings {
             lyrics_writing: self.lyrics_writing,
             text: self.text.clone(),
         }
+    }
+
+    /// What differs from the settings that Encore starts with. The config file has one alignment
+    /// and one artist background for all layouts, so these two are compared for the current layout
+    /// alone, against what that one starts with, and only where it has them.
+    pub fn unsaved(&self) -> Unsaved {
+        let start = &self.start;
+        let layout = self.layout;
+        let switch = |key, now: bool, start: bool| (now != start).then_some((key, now.into()));
+        let choice = |key, now: &str, start: &str| (now != start).then(|| (key, now.into()));
+        let aligned = start.lyrics_align[&layout];
+        let aligned = choice("lyrics_align", self.lyrics_align().id(), aligned.id());
+        let artist = switch("artist_bg", self.artist_bg(), start.artist_bg[&layout]);
+        let font = self.fonts.configured();
+        let values: [Option<(&str, Value)>; 12] = [
+            choice("layout", layout.id, start.layout.id),
+            switch("lyrics", self.lyrics_enabled, start.lyrics_enabled),
+            aligned.filter(|_| layout.aligns_lyrics),
+            choice("lyrics_flow", self.lyrics_flow.id(), start.lyrics_flow.id()),
+            choice(
+                "lyrics_writing",
+                self.lyrics_writing.id(),
+                start.lyrics_writing.id(),
+            ),
+            switch("motion", self.motion, start.motion),
+            artist.filter(|_| layout.artist_image),
+            switch("tint", self.tint, start.tint),
+            choice(
+                "window_theme",
+                self.window_theme.id(),
+                start.window_theme.id(),
+            ),
+            switch("skip_buttons", self.skip_buttons, start.skip_buttons),
+            switch("clock", self.clock, start.clock),
+            choice("display_font", font, &start.font),
+        ];
+        Unsaved {
+            values: values.into_iter().flatten().collect(),
+            fonts: font_list(&start.font, font),
+        }
+    }
+
+    /// Has `write` save what differs, which from then on is what Encore starts with, and tells what
+    /// came of it. `write` returns the variables that override something it has saved. After a
+    /// failure everything is still to be saved.
+    pub fn save(
+        &mut self,
+        write: impl FnOnce(&Unsaved) -> Result<Vec<String>, SaveError>,
+    ) -> Result<Notice, Notice> {
+        const SAVED: &str = "Saved as default";
+        const FAILED: &str = "Could not save as default";
+        let overriding = write(&self.unsaved())
+            .map_err(|e| Notice::new(FAILED, FAILED).detail(e.to_string()))?;
+        self.start_with_these();
+        let notice = Notice::new(SAVED, SAVED);
+        Ok(match &overriding[..] {
+            [] => notice,
+            [one] => notice.detail(format!("But {one} is set, which overrides it")),
+            [rest @ .., last] => {
+                let names = format!("{} and {last}", rest.join(", "));
+                notice.detail(format!("But {names} are set, which override it"))
+            }
+        })
+    }
+
+    /// Takes the settings as those that Encore starts with.
+    fn start_with_these(&mut self) {
+        let (align, artist) = (self.lyrics_align(), self.artist_bg());
+        let current = self.layout;
+        let start = &mut self.start;
+        // Once in the config file, they are those of every layout that has them.
+        if current.aligns_lyrics && start.lyrics_align[&current] != align {
+            let all = Layout::all().filter(|layout| layout.aligns_lyrics);
+            start.lyrics_align.extend(all.map(|layout| (layout, align)));
+        }
+        if current.artist_image && start.artist_bg[&current] != artist {
+            let all = Layout::all().filter(|layout| layout.artist_image);
+            start.artist_bg.extend(all.map(|layout| (layout, artist)));
+        }
+        start.layout = current;
+        start.lyrics_enabled = self.lyrics_enabled;
+        start.clock = self.clock;
+        start.motion = self.motion;
+        start.tint = self.tint;
+        start.skip_buttons = self.skip_buttons;
+        start.lyrics_flow = self.lyrics_flow;
+        start.lyrics_writing = self.lyrics_writing;
+        start.font = self.fonts.configured().to_owned();
+        start.window_theme = self.window_theme;
     }
 
     pub fn apply(&mut self, change: Change) -> Effect {
@@ -253,6 +382,20 @@ impl Settings {
             install_fonts,
         }
     }
+}
+
+/// The list of display fonts to save with a change from the font `start` to `font` where none is
+/// configured. The list is then Figtree and the display font, which `start` would drop out of.
+fn font_list(start: &str, font: &str) -> Option<Vec<String>> {
+    let bundled = |font: &str| FontSpec::parse(font, None) == FontSpec::Bundled;
+    if start == font || bundled(start) {
+        return None;
+    }
+    let mut list = vec![BUNDLED_NAME.to_owned(), start.to_owned()];
+    if !bundled(font) {
+        list.push(font.to_owned());
+    }
+    Some(list)
 }
 
 /// Why `layout` has no artist background.
@@ -505,6 +648,203 @@ mod tests {
         // One that was not found changes nothing.
         assert_eq!(chosen.apply(Change::Font(2)), Effect::default());
         assert_eq!(chosen.text.font.name(), "Figtree");
+    }
+
+    /// The keys that are to be saved.
+    fn keys(s: &Settings) -> Vec<&'static str> {
+        s.unsaved().values.iter().map(|(key, _)| *key).collect()
+    }
+
+    fn saved(s: &mut Settings) {
+        let notice = s.save(|_| Ok(vec![]));
+        let title = "Saved as default";
+        assert_eq!(notice, Ok(Notice::new(title, title)));
+    }
+
+    #[test]
+    fn a_change_is_to_be_saved_until_it_is_or_is_taken_back() {
+        for (change, key, value) in [
+            (Change::Layout(layout("blend")), "layout", "blend".into()),
+            (Change::Lyrics, "lyrics", Value::Boolean(false)),
+            (Change::Clock, "clock", false.into()),
+            (Change::Motion, "motion", false.into()),
+            (Change::Tint, "tint", false.into()),
+            (Change::SkipButtons, "skip_buttons", false.into()),
+            (
+                Change::AlignLyrics(LyricsAlign::RightColumnLeftText),
+                "lyrics_align",
+                "right-left".into(),
+            ),
+            (
+                Change::FlowLyrics(LyricsFlow::Scrolling),
+                "lyrics_flow",
+                "scrolling".into(),
+            ),
+            (
+                Change::WriteLyrics(LyricsWriting::Live),
+                "lyrics_writing",
+                "live".into(),
+            ),
+            (
+                Change::WindowTheme(WindowTheme::Cover),
+                "window_theme",
+                "cover".into(),
+            ),
+        ] {
+            let mut s = settings(&["Figtree"]);
+            s.apply(Change::Cursor);
+            assert!(s.unsaved().is_empty());
+            s.apply(change);
+            assert_eq!(s.unsaved().values, [(key, value)]);
+            assert_eq!(s.unsaved().fonts, None);
+            saved(&mut s);
+            assert!(s.unsaved().is_empty(), "{key}");
+        }
+        let mut s = settings(&["Figtree"]);
+        let start = s.artist_bg();
+        s.apply(Change::ArtistBackground);
+        assert_eq!(s.unsaved().values, [("artist_bg", (!start).into())]);
+        s.apply(Change::ArtistBackground);
+        assert!(s.unsaved().is_empty());
+    }
+
+    #[test]
+    fn what_a_layout_has_of_its_own_is_compared_with_that_layout_alone() {
+        // The defaults of the layouts differ, which is no change of these settings.
+        let mut s = settings(&["Figtree"]);
+        let start = s.layout;
+        for layout in Layout::all().filter(|layout| *layout != start) {
+            s.apply(Change::Layout(layout));
+            assert_eq!(keys(&s), ["layout"], "{}", layout.name);
+        }
+        s.apply(Change::Layout(start));
+
+        // A change on one layout does not count on another one.
+        let blend = layout("blend");
+        assert!(start.aligns_lyrics && start.artist_image && !blend.artist_image);
+        s.apply(Change::AlignLyrics(LyricsAlign::Left));
+        s.apply(Change::ArtistBackground);
+        assert_eq!(keys(&s), ["lyrics_align", "artist_bg"]);
+        s.apply(Change::Layout(blend));
+        assert_eq!(keys(&s), ["layout"]);
+        s.apply(Change::Layout(start));
+
+        // Once saved, it is what every layout starts with that has the setting.
+        let artist = s.artist_bg();
+        saved(&mut s);
+        for layout in Layout::all().filter(|layout| *layout != start) {
+            s.apply(Change::Layout(layout));
+            let mut expected = vec!["layout"];
+            if layout.aligns_lyrics && s.lyrics_align() != LyricsAlign::Left {
+                expected.push("lyrics_align");
+            }
+            if layout.artist_image && s.artist_bg() != artist {
+                expected.push("artist_bg");
+            }
+            assert_eq!(keys(&s), expected, "{}", layout.name);
+        }
+        // One that was not saved is still that of each layout.
+        let mut s = settings(&["Figtree"]);
+        s.apply(Change::Tint);
+        saved(&mut s);
+        for layout in Layout::all().filter(|layout| *layout != start) {
+            s.apply(Change::Layout(layout));
+            assert_eq!(keys(&s), ["layout"], "{}", layout.name);
+        }
+    }
+
+    #[test]
+    fn the_alignment_is_compared_with_that_of_its_layout() {
+        let mut s = settings(&["Figtree"]);
+        let blend = layout("blend");
+        assert!(blend.aligns_lyrics && s.layout != blend);
+        // Blend starts with an alignment of its own.
+        s.start.lyrics_align.insert(blend, LyricsAlign::Left);
+        s.lyrics_align.insert(blend, LyricsAlign::Left);
+        s.apply(Change::Layout(blend));
+        assert_eq!(keys(&s), ["layout"]);
+        s.apply(Change::AlignLyrics(LyricsAlign::Right));
+        assert_eq!(keys(&s), ["layout", "lyrics_align"]);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_everything_to_be_saved() {
+        let mut s = settings(&["Figtree"]);
+        s.apply(Change::Tint);
+        s.apply(Change::AlignLyrics(LyricsAlign::Left));
+        let before = s.unsaved();
+        let notice = s.save(|unsaved| {
+            assert_eq!(*unsaved, before);
+            Err(SaveError::ReadOnly)
+        });
+        let notice = notice.unwrap_err();
+        assert_eq!(notice.title, "Could not save as default");
+        assert_eq!(
+            notice.detail.unwrap(),
+            "The config file is read-only. Allow changes to it and save again"
+        );
+        assert_eq!(s.unsaved(), before);
+        assert_eq!(keys(&s), ["lyrics_align", "tint"]);
+    }
+
+    #[test]
+    fn the_variables_that_override_a_saved_setting_are_told() {
+        for (names, detail) in [
+            (&["A"][..], "But A is set, which overrides it"),
+            (&["A", "B"], "But A and B are set, which override it"),
+            (
+                &["A", "B", "C"],
+                "But A, B and C are set, which override it",
+            ),
+        ] {
+            let mut s = settings(&["Figtree"]);
+            s.apply(Change::Tint);
+            let names = names.iter().map(|name| (*name).to_owned()).collect();
+            let notice = s.save(|_| Ok(names)).unwrap();
+            assert_eq!(notice.title, "Saved as default");
+            assert_eq!(notice.detail.unwrap(), detail);
+            assert!(s.unsaved().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_font_shown_is_saved_as_it_is_configured() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/font/LexendDeca-Regular.ttf"
+        );
+        let missing = "/nonexistent/Missing-Regular.ttf";
+        let mut s = settings(&["Figtree", file, missing]);
+        assert!(s.unsaved().is_empty());
+        // One still loading is chosen, but not shown.
+        s.apply(Change::Font(1));
+        assert!(s.unsaved().is_empty());
+        load(&mut s);
+        assert_eq!(s.unsaved().values, [("display_font", file.into())]);
+        // Figtree is in every list.
+        assert_eq!(s.unsaved().fonts, None);
+        saved(&mut s);
+        assert!(s.unsaved().is_empty());
+        // The font before it would drop out where none are listed.
+        s.apply(Change::Font(0));
+        assert_eq!(s.unsaved().values, [("display_font", "Figtree".into())]);
+        let list = ["Figtree", file].map(str::to_owned).to_vec();
+        assert_eq!(s.unsaved().fonts, Some(list));
+
+        // The bundled font that stands in for a missing one is no change.
+        let s = settings(&[missing, file]);
+        assert_eq!(s.text.font.name(), "Figtree");
+        assert!(s.unsaved().is_empty());
+    }
+
+    #[test]
+    fn the_list_of_fonts_has_every_font_once() {
+        let list = |fonts: &[&str]| Some(fonts.iter().map(|f| (*f).to_owned()).collect());
+        assert_eq!(font_list("A", "B"), list(&["Figtree", "A", "B"]));
+        assert_eq!(font_list("A", "figtree"), list(&["Figtree", "A"]));
+        assert_eq!(font_list("Figtree", "A"), None);
+        assert_eq!(font_list(" figtree", "A"), None);
+        assert_eq!(font_list("A", "A"), None);
     }
 
     #[test]

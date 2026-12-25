@@ -619,6 +619,8 @@ pub struct Entry<'a> {
 /// The display fonts to choose from, which `u` cycles through, looked up on a background thread.
 pub struct DisplayFonts {
     names: Vec<String>,
+    /// The family name or the path that each entry is configured with.
+    configured: Vec<String>,
     slots: Vec<Slot>,
     /// The text sizes of each entry.
     sizes: Vec<TextSizes>,
@@ -644,8 +646,10 @@ impl DisplayFonts {
             .map(|e| FontSpec::parse(&e.font, home))
             .collect();
         let mut sizes: Vec<TextSizes> = entries.iter().map(|e| e.sizes).collect();
+        let mut configured: Vec<String> = entries.iter().map(|e| e.font.clone()).collect();
         if specs.is_empty() {
             specs.push(FontSpec::Bundled);
+            configured.push(BUNDLED_NAME.to_owned());
             sizes.push(TextSizes::default());
         }
         let mut start = start.min(specs.len() - 1);
@@ -664,6 +668,7 @@ impl DisplayFonts {
                         specs.insert(start, FontSpec::Bundled);
                         slots.insert(start, Slot::Pending);
                         sizes.insert(start, TextSizes::default());
+                        configured.insert(start, BUNDLED_NAME.to_owned());
                         start
                     }
                 };
@@ -695,6 +700,7 @@ impl DisplayFonts {
         });
         Self {
             names,
+            configured,
             slots,
             sizes,
             selected: start,
@@ -709,6 +715,11 @@ impl DisplayFonts {
             Slot::Ready(font) => font.clone(),
             _ => DisplayFont::bundled(),
         }
+    }
+
+    /// What the installed display font is configured with: a family name or the path of a file.
+    pub fn configured(&self) -> &str {
+        &self.configured[self.shown]
     }
 
     /// The text sizes of the installed display font.

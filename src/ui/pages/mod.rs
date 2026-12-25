@@ -96,6 +96,8 @@ pub enum Choice {
     Export,
     /// Stop the export that is running.
     CancelExport,
+    /// Save the settings of the display in the config file.
+    SaveDefault,
     /// Close the window.
     Close,
 }

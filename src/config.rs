@@ -1,4 +1,5 @@
 mod file;
+mod save;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use log::warn;
 
 use crate::layout::Layout;
 use file::FileSettings;
+pub use save::{SaveError, Unsaved};
 
 const DEFAULT_HOST: &str = "localhost";
 const DEFAULT_PORT: u16 = 6600;
@@ -54,6 +56,16 @@ impl LyricsAlign {
             LyricsAlign::RightColumnLeftText => "Right, left-aligned",
         }
     }
+
+    /// Its value in the config file.
+    pub fn id(self) -> &'static str {
+        match self {
+            LyricsAlign::Left => "left",
+            LyricsAlign::Center => "center",
+            LyricsAlign::Right => "right",
+            LyricsAlign::RightColumnLeftText => "right-left",
+        }
+    }
 }
 
 /// How synced lyrics move in the layouts that follow it.
@@ -90,6 +102,15 @@ impl LyricsFlow {
             LyricsFlow::Classic => "Classic",
             LyricsFlow::Stacked => "Stacked",
             LyricsFlow::Scrolling => "Scrolling",
+        }
+    }
+
+    /// Its value in the config file.
+    pub fn id(self) -> &'static str {
+        match self {
+            LyricsFlow::Classic => "classic",
+            LyricsFlow::Stacked => "stacked",
+            LyricsFlow::Scrolling => "scrolling",
         }
     }
 }
@@ -130,6 +151,15 @@ impl LyricsWriting {
         }
     }
 
+    /// Its value in the config file.
+    pub fn id(self) -> &'static str {
+        match self {
+            LyricsWriting::Ahead => "ahead",
+            LyricsWriting::Highlight => "highlight",
+            LyricsWriting::Live => "live",
+        }
+    }
+
     /// What it does, for a notification.
     pub fn description(self) -> &'static str {
         match self {
@@ -148,6 +178,17 @@ pub enum WindowTheme {
     Light,
     /// Light while the song's cover is bright, otherwise dark.
     Cover,
+}
+
+impl WindowTheme {
+    /// Its value in the config file.
+    pub fn id(self) -> &'static str {
+        match self {
+            WindowTheme::Dark => "dark",
+            WindowTheme::Light => "light",
+            WindowTheme::Cover => "cover",
+        }
+    }
 }
 
 /// Where playback state comes from.
@@ -533,6 +574,16 @@ pub fn write_starter_config() {
     }
 }
 
+/// Saves `unsaved` in the config file and returns the variables that are set and override it.
+pub fn save_defaults(unsaved: &Unsaved) -> Result<Vec<String>, SaveError> {
+    let path = config_file_path().ok_or(SaveError::NoPlace);
+    let saved = path.and_then(|path| save::save(&path, &env_var, unsaved));
+    if let Err(e) = &saved {
+        warn!("settings not saved: {e}");
+    }
+    saved
+}
+
 /// The variable `key` of `env`, under its legacy name too, unless it is blank.
 fn env_value(env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
     lookup_with_legacy(env, key).filter(|v| !v.trim().is_empty())
@@ -555,10 +606,23 @@ const LEGACY_ENV_PREFIX: &str = "MPD_DISPLAY_";
 /// Looks up `key`; for an `ENCORE_*` key that is unset, the `MPD_DISPLAY_*` variable of the same
 /// name is used instead.
 fn lookup_with_legacy(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key).or_else(|| {
+    named_with_legacy(get, key).map(|(_, value)| value)
+}
+
+/// As [`lookup_with_legacy`], with the name of the variable that is used.
+fn named_with_legacy(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<(String, String)> {
+    let named = |name: String| get(&name).map(|value| (name, value));
+    named(key.to_owned()).or_else(|| {
         let rest = key.strip_prefix(ENV_PREFIX)?;
-        get(&format!("{LEGACY_ENV_PREFIX}{rest}"))
+        named(format!("{LEGACY_ENV_PREFIX}{rest}"))
     })
+}
+
+/// Name of the variable of `env` that overrides what the config file has for `key`. A blank one
+/// overrides nothing, and hides the one with the legacy name.
+fn overriding(env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    let (name, value) = named_with_legacy(env, key)?;
+    (!value.trim().is_empty()).then_some(name)
 }
 
 /// MPD config files in the order MPD itself searches them.
@@ -733,6 +797,26 @@ mod tests {
                 .map(|(_, v)| (*v).to_owned())
         };
         Config::from_sources(env, &file::parse(text), |_| None, None)
+    }
+
+    #[test]
+    fn what_is_saved_is_read_back() {
+        for align in LyricsAlign::ALL {
+            let cfg = from_file(&format!("lyrics_align = {:?}", align.id()), &[]);
+            assert_eq!(cfg.lyrics_align, Some(align));
+        }
+        for flow in LyricsFlow::ALL {
+            let cfg = from_file(&format!("lyrics_flow = {:?}", flow.id()), &[]);
+            assert_eq!(cfg.lyrics_flow, flow);
+        }
+        for writing in LyricsWriting::ALL {
+            let cfg = from_file(&format!("lyrics_writing = {:?}", writing.id()), &[]);
+            assert_eq!(cfg.lyrics_writing, writing);
+        }
+        for theme in [WindowTheme::Dark, WindowTheme::Light, WindowTheme::Cover] {
+            let cfg = from_file(&format!("window_theme = {:?}", theme.id()), &[]);
+            assert_eq!(cfg.window_theme, theme);
+        }
     }
 
     #[test]

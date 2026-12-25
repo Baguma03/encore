@@ -428,7 +428,7 @@ fn contents(
     }
     let columns = columns(t, page, place.page);
     let padding = t.px(match page {
-        Page::Display | Page::About => PAGE_PAD,
+        Page::About => PAGE_PAD,
         _ => GAP_XL,
     });
     let height = place.page.height() - 2.0 * padding;
@@ -437,8 +437,10 @@ fn contents(
     let area = ScrollArea::vertical()
         .id_salt(page.title())
         .auto_shrink(false);
-    // These two have their main button below what scrolls.
-    if page == Page::Export {
+    // These three have their main button below what scrolls.
+    if page == Page::Display {
+        chosen = display::show(&mut body, t, env.settings, place.page, columns);
+    } else if page == Page::Export {
         let place = export::Place {
             material,
             panel: place.page,
@@ -472,14 +474,10 @@ fn contents(
                         let under = home::Under { material, panel };
                         chosen = home::show(ui, t, under, env, height, columns);
                     }
-                    Page::Display => {
-                        chosen =
-                            display::show(ui, t, env.settings, height, columns).map(Choice::Set);
-                    }
                     Page::Shortcuts => shortcuts::show(ui, t, height),
                     Page::About => about::show(ui, t, env, height, columns),
                     // They are drawn above, on the whole panel.
-                    Page::Lyrics | Page::Export => {}
+                    Page::Display | Page::Lyrics | Page::Export => {}
                 });
         });
     }
@@ -590,14 +588,14 @@ mod snapshot {
     /// picture so many frames after the song before has ended. With `_SONG=off` nothing is playing,
     /// and with `_SONG=none` there is no player. `_ALBUM=off` leaves out the album, `_ALIGN=left`
     /// puts the lyrics on the left, `_TINT=off` turns the album colours off, and `_FONTS=one`
-    /// leaves one display font. `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress
-    /// of an export. `_PLAY=paused` pauses the song, `_MODES=on|off` turns shuffle and repeat both
-    /// on or off, where repeat alone is on by default, and `_TITLE=long` gives the songs long
-    /// titles and artists. `_VOLUME=<percent>` sets the volume, 40 by default, or `none` for a
-    /// player without one, and `_BAR=song` puts the pointer on the song in the controls,
-    /// `_BAR=play` on their play button and `_BAR=volume` opens the volume's slider. `_POINT=<x>,<y>`
-    /// puts it anywhere else, where it clicks and leaves with `_CLICK=on`, and `_HOLD=<key>` holds
-    /// that key down.
+    /// leaves one display font. With `_SAVED=on` the settings have no change to save.
+    /// `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress of an export.
+    /// `_PLAY=paused` pauses the song, `_MODES=on|off` turns shuffle and repeat both on or off,
+    /// where repeat alone is on by default, and `_TITLE=long` gives the songs long titles and
+    /// artists. `_VOLUME=<percent>` sets the volume, 40 by default, or `none` for a player without
+    /// one, and `_BAR=song` puts the pointer on the song in the controls, `_BAR=play` on their play
+    /// button and `_BAR=volume` opens the volume's slider. `_POINT=<x>,<y>` puts it anywhere else,
+    /// where it clicks and leaves with `_CLICK=on`, and `_HOLD=<key>` holds that key down.
     /// `_CLIP=<state>,...` is for the Export page: `other` plays another song than that of the
     /// clip, `gone` none, `long` has long lines, `untimed` lyrics without times, `none` no lyrics
     /// and `awaited` none yet, `far` is too long a clip, `sizes` has two of them ticked, `tail`
@@ -828,6 +826,9 @@ mod snapshot {
         };
         let material = Material::new(art, settings.tint);
         settings.window_theme = theme_named("ENCORE_WINDOW_SNAPSHOT_THEME");
+        if env("SAVED").is_some() {
+            settings.save(|_| Ok(vec![])).expect("nothing to go wrong");
+        }
         let light = is_light(settings.window_theme, &art);
         let size = Vec2::new(w as f32, h as f32);
         let theme = material.theme(light, size);
@@ -1014,12 +1015,12 @@ mod tests {
     use crate::app::settings::{Change, Settings};
     use crate::art::{self, ArtTextures, Cover};
     use crate::config::{
-        Config, FontEntry, LyricsAlign, LyricsFlow, LyricsWriting, Source, WindowTheme,
+        Config, FontEntry, LyricsAlign, LyricsFlow, LyricsWriting, SaveError, Source, WindowTheme,
     };
     use crate::layout::Layout;
     use crate::player::{Command, Neighbours, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
-    use crate::ui::kit::{Pane, COLUMN_GAP, GAP_L, NAV_HEIGHT, NAV_MIDDLE};
+    use crate::ui::kit::{Pane, COLUMN_GAP, GAP_L, MAIN_HEIGHT, NAV_HEIGHT, NAV_MIDDLE};
     use crate::ui::pages::lyrics::samples::Store;
     use crate::ui::pages::shortcuts::Group;
     use crate::ui::panel_theme::is_light;
@@ -2597,8 +2598,18 @@ mod tests {
                 let top = |text| text_at(&b, &drawn, text).top();
                 assert_eq!(top("Layout"), top("Window theme"), "{screen:?}");
             }
-            // Only switches and what is chosen are filled.
-            for (rect, clip) in drawn.solid.iter().filter(|(_, clip)| *clip == page) {
+            // Only switches and what is chosen are filled, and the button.
+            let button = save_button(&b, &drawn);
+            let mut buttons = 0;
+            for (rect, clip) in drawn
+                .solid
+                .iter()
+                .filter(|(_, clip)| page.contains_rect(*clip))
+            {
+                if *rect == button {
+                    buttons += 1;
+                    continue;
+                }
                 assert!(
                     rect.height() <= t.px(36.0) + 0.1,
                     "{screen:?} {rect:?} {clip:?}"
@@ -2607,6 +2618,116 @@ mod tests {
                 let right = second + (page.right() - t.px(PAGE_PAD) - second);
                 assert!(rect.right() <= right + 0.6, "{screen:?} {rect:?}");
             }
+            assert_eq!(buttons, 1, "{screen:?}");
+        }
+    }
+
+    /// The place of the button that saves the settings: at the foot of the Display page, as wide as
+    /// a column, without the room for icons.
+    fn save_button(b: &Bench, drawn: &Drawn) -> Rect {
+        let text = text_at(b, drawn, "Save as default");
+        let around = |(rect, _): &&(Rect, Rect)| rect.contains_rect(text.shrink(1.0));
+        let page = b.parts().page;
+        let on_page = drawn.solid.iter().filter(|(rect, _)| *rect != page);
+        let button = on_page
+            .filter(around)
+            .min_by(|a, b| a.0.area().total_cmp(&b.0.area()));
+        button.expect("a button").0
+    }
+
+    #[test]
+    fn the_button_that_saves_is_always_in_view_and_covers_nothing() {
+        let low = [[1366.0, 768.0], [1280.0, 560.0], [909.0, 600.0]];
+        for screen in SCREENS.into_iter().map(|(screen, ..)| screen).chain(low) {
+            for id in ["encore-classic", "vibrant"] {
+                let mut b = Bench::new(screen, Page::Display);
+                b.settings.layout = layout(id);
+                settle(&mut b);
+                let (t, page) = (theme(b.screen), b.parts().page);
+                let inner = page.shrink2(Vec2::new(t.px(PAGE_PAD), 0.0));
+                let two = columns(&t, Page::Display, page) == 2;
+                let width = if two {
+                    (inner.width() - t.px(COLUMN_GAP)) / 2.0
+                } else {
+                    inner.width()
+                };
+                let over = Event::PointerMoved(page.center());
+                let wheel = Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
+                    unit: MouseWheelUnit::Page,
+                    delta: Vec2::new(0.0, -10.0),
+                    phase: TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                };
+                let mut place = None;
+                for events in [vec![], vec![over, wheel]] {
+                    b.frame(events);
+                    settle(&mut b);
+                    let drawn = b.frame(vec![]);
+                    let button = save_button(&b, &drawn);
+                    assert_eq!(*place.get_or_insert(button), button);
+                    let off = [
+                        button.right() - inner.right(),
+                        button.width() - width,
+                        button.height() - t.px(MAIN_HEIGHT),
+                    ];
+                    assert!(off.iter().all(|off| off.abs() < 1.0), "{screen:?} {off:?}");
+                    let foot = page.bottom() - button.bottom();
+                    let pads = t.px(GAP_XL) - 1.0..t.px(PAGE_PAD) + 1.0;
+                    assert!(pads.contains(&foot), "{screen:?} {foot}");
+                    let texts = drawn.texts.iter().filter(|t| page.contains_rect(t.clip));
+                    for text in texts.filter(|t| t.text != "Save as default") {
+                        let seen = text.rect.intersect(text.clip);
+                        let over = seen.is_positive() && seen.intersects(button);
+                        assert!(!over, "{screen:?} {id} {}", text.text);
+                    }
+                }
+                // The last of what scrolls gets out from under it.
+                let drawn = b.frame(vec![]);
+                let last = drawn.on(page, "Mouse cursor").expect("the last switch");
+                assert!(last.clip.contains_rect(last.rect), "{screen:?} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_change_can_be_saved_and_only_once() {
+        for screen in [[1920.0, 1080.0], [640.0, 480.0]] {
+            let mut b = Bench::new(screen, Page::Display);
+            let save = |b: &mut Bench| click_on(b, "Save as default");
+            assert_eq!(save(&mut b), None);
+            // The cursor is not a setting of the file.
+            b.settings.apply(Change::Cursor);
+            assert_eq!(save(&mut b), None);
+            b.settings.apply(Change::Tint);
+            assert_eq!(save(&mut b), Some(Choice::SaveDefault));
+            assert_eq!(chosen(Choice::SaveDefault), Action::SaveDefault);
+            // After a failure it can be tried again.
+            let failed = b.settings.save(|_| Err(SaveError::ReadOnly));
+            assert!(failed.is_err());
+            assert_eq!(save(&mut b), Some(Choice::SaveDefault));
+            assert!(b.settings.save(|_| Ok(vec![])).is_ok());
+            assert_eq!(save(&mut b), None);
+            b.settings.apply(Change::Tint);
+            assert_eq!(save(&mut b), Some(Choice::SaveDefault));
+            b.settings.apply(Change::Tint);
+            assert_eq!(save(&mut b), None);
+        }
+    }
+
+    #[test]
+    fn the_button_that_saves_tells_what_is_for_all_layouts() {
+        let tip = "Alignment and artist background are saved for all layouts";
+        for change in [None, Some(Change::Tint)] {
+            let mut b = Bench::new([1920.0, 1080.0], Page::Display);
+            if let Some(change) = change {
+                b.settings.apply(change);
+            }
+            let drawn = b.frame(vec![]);
+            assert!(!drawn.has(tip));
+            let at = save_button(&b, &drawn).center();
+            b.frame(vec![Event::PointerMoved(at)]);
+            assert!((0..30).any(|_| b.frame(vec![]).has(tip)), "{change:?}");
         }
     }
 

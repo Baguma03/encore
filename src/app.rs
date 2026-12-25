@@ -12,7 +12,7 @@ use encore::lyrics::{Lyrics, LyricsConfig, LyricsProvider, LyricsState, SongKey}
 
 use crate::art::{self, ArtLoader};
 use crate::atlas::{self, Atlas};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::export::{self, ExportJob, ExportRequest, ExportStatus};
 use crate::layout::Layout;
 use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
@@ -27,7 +27,7 @@ use crate::ui::window::{close_slider, AppWindow, Choice, MenuButton, Playing};
 use crate::ui::{self, seek_target, ArtView, ColourSource, SongLyrics, View, SEEK_STEP};
 use keys::{Action, Keys, Open, Press};
 use playback::{Playback, Played};
-use settings::{Change, Effect, Settings};
+use settings::{Change, Effect, Notice, Settings};
 
 const PLAYING_FRAME: Duration = Duration::from_millis(33);
 const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -322,6 +322,7 @@ impl App {
             Action::Next => self.send(Command::Next, state),
             Action::Export => self.export_queue.extend(self.window.take_export()),
             Action::CancelExport => self.cancel_export(),
+            Action::SaveDefault => self.save_default(),
             Action::MarkIn => self.mark(Grab::Start, state),
             Action::MarkOut => self.mark(Grab::End, state),
         }
@@ -342,11 +343,25 @@ impl App {
             self.settings.text.install(ctx);
         }
         if let Some(notice) = effect.notice {
-            let mut toast = Toast::new(notice.title, NOTICE_TOAST);
-            if let Some(detail) = notice.detail {
-                toast = toast.detail(detail);
-            }
-            self.toasts.replace(notice.replaces, toast);
+            self.tell(notice, NOTICE_TOAST);
+        }
+    }
+
+    fn tell(&mut self, notice: Notice, ttl: Duration) {
+        let mut toast = Toast::new(notice.title, ttl);
+        if let Some(detail) = notice.detail {
+            toast = toast.detail(detail);
+        }
+        self.toasts.replace(notice.replaces, toast);
+    }
+
+    /// Saves the settings that differ from those Encore starts with in the config file.
+    fn save_default(&mut self) {
+        match self.settings.save(config::save_defaults) {
+            // What is said about variables takes longer to read.
+            Ok(notice) if notice.detail.is_some() => self.tell(notice, SAVED_TOAST),
+            Ok(notice) => self.tell(notice, NOTICE_TOAST),
+            Err(notice) => self.tell(notice, FAILED_TOAST),
         }
     }
 
