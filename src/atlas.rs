@@ -20,6 +20,10 @@ const LARGEST_PICTURE: usize = ARTIST_BG_MAX as usize;
 /// Texels by which the narrow variant of the atlas is narrower. A row of 64 texels takes 256
 /// bytes, the alignment of wgpu's copies, so rows of either variant are copied as they are.
 const NARROWER: usize = 64;
+/// Share of the atlas in use up to which a new song keeps it. The texture doubles in height as it
+/// fills up. An ordinary song adds a few hundredths to a kept atlas, so it stays below an eighth,
+/// where the texture would grow so large that the driver may need another block of memory for it.
+const KEPT: f32 = 3.0 / 32.0;
 /// Shorter side assumed before the first frame whose size is known.
 const FIRST_FRAME: f32 = 1080.0;
 /// Limit assumed for a device that has not said its own, as egui does.
@@ -51,11 +55,26 @@ pub fn largest_text(sizes: &TextSizes, up_next: f32) -> f32 {
         .fold(1.0, f32::max)
 }
 
-/// Sets the size of the window's atlas, and empties it for each new song.
+/// Share of the atlas of `ctx` that is in use, 0 before the first pass.
+pub fn filled(ctx: &egui::Context) -> f32 {
+    // Without a pass there are no fonts to ask, and egui panics.
+    if ctx.cumulative_pass_nr() == 0 {
+        return 0.0;
+    }
+    ctx.fonts(|fonts| fonts.font_atlas_fill_ratio())
+}
+
+/// Sets the size of the window's atlas, and empties it for a new song when it is more than
+/// [`KEPT`] full.
+///
+/// The first frame after that draws every letter of the song again, which can take longer than a
+/// frame may. Songs have most letters and sizes in common, so a new one usually finds what it
+/// needs in an atlas that is kept. Emptying it now and then keeps it from filling up in the
+/// middle of a song.
 ///
 /// egui has no call to empty the atlas. It builds a new one, with the fonts still parsed, when
 /// its text options differ from those of the last pass, and the width is one of them. So the
-/// width changes with the song, between the full one and one [`NARROWER`] texels less.
+/// width changes then, between the full one and one [`NARROWER`] texels less.
 pub struct Atlas {
     /// The largest texture of the device, once an input has told it.
     device: Option<usize>,
@@ -78,11 +97,19 @@ impl Default for Atlas {
 
 impl Atlas {
     /// Sets `max_texture_side` of the input of the next pass. `zoom` is the zoom factor of the
-    /// context, `text` the largest text size and `song` the file of the song playing.
+    /// context, `filled` the share of its atlas in use (see [`filled`]), `text` the largest text
+    /// size and `song` the file of the song playing.
     ///
-    /// Before the pass is the right time: the first frame of a new song then draws its letters
-    /// into the new atlas, once.
-    pub fn apply(&mut self, raw_input: &mut RawInput, zoom: f32, text: f32, song: Option<&str>) {
+    /// Before the pass is the right time to empty the atlas: the first frame of a new song then
+    /// draws its letters into the new one, once.
+    pub fn apply(
+        &mut self,
+        raw_input: &mut RawInput,
+        zoom: f32,
+        filled: f32,
+        text: f32,
+        song: Option<&str>,
+    ) {
         // The device's limit comes once. An input that no pass has used comes back with the value
         // set here, which is never above that limit.
         self.device = self.device.max(raw_input.max_texture_side);
@@ -101,7 +128,9 @@ impl Atlas {
 
         if self.song.as_deref() != song {
             self.song = song.map(str::to_owned);
-            self.narrow = !self.narrow;
+            if filled > KEPT {
+                self.narrow = !self.narrow;
+            }
         }
 
         let full = side(self.shorter, text, self.device.unwrap_or(UNKNOWN_DEVICE));
@@ -122,6 +151,8 @@ mod tests {
 
     const DEVICE: usize = 16384;
     const NARROW: usize = SIDE - NARROWER;
+    /// Share in use of an atlas that a new song empties.
+    const FULL: f32 = 0.8;
 
     /// An input for a frame of `size` physical pixels on a screen with `native` and a context
     /// with `zoom` pixels per point, from a `device` that says its limit.
@@ -143,9 +174,9 @@ mod tests {
         input([1920.0, 1080.0], 1.0, 1.0, Some(DEVICE))
     }
 
-    /// The value `atlas` sets on `raw_input`.
+    /// The value `atlas` sets on `raw_input` when the atlas is full.
     fn applied(atlas: &mut Atlas, mut raw_input: RawInput, text: f32, song: Option<&str>) -> usize {
-        atlas.apply(&mut raw_input, 1.0, text, song);
+        atlas.apply(&mut raw_input, 1.0, FULL, text, song);
         raw_input.max_texture_side.expect("a value")
     }
 
@@ -231,7 +262,7 @@ mod tests {
                     let mut raw_input = input([2560.0, shorter], native, zoom, Some(DEVICE));
                     let points = raw_input.screen_rect.expect("size").height();
                     above += usize::from(points * native * zoom > shorter);
-                    Atlas::default().apply(&mut raw_input, zoom, 1.0, None);
+                    Atlas::default().apply(&mut raw_input, zoom, 0.0, 1.0, None);
                     raw_input.max_texture_side
                 };
                 assert_eq!([1440.0, 1441.0].map(set), [Some(4096), Some(8192)]);
@@ -289,21 +320,21 @@ mod tests {
             let mut atlas = Atlas::default();
             let mut raw_input = full_hd();
             for song in songs {
-                atlas.apply(&mut raw_input, 1.0, 1.0, Some(song));
+                atlas.apply(&mut raw_input, 1.0, FULL, 1.0, Some(song));
             }
             let song = songs.last().copied();
             for _ in 0..100 {
-                atlas.apply(&mut raw_input, 1.0, 1.0, song);
+                atlas.apply(&mut raw_input, 1.0, FULL, 1.0, song);
                 assert_eq!(raw_input.max_texture_side, Some(small));
             }
             // The device's limit is still known.
-            atlas.apply(&mut raw_input, 1.0, 2.0, song);
+            atlas.apply(&mut raw_input, 1.0, FULL, 2.0, song);
             assert_eq!(raw_input.max_texture_side, Some(large));
         }
     }
 
     #[test]
-    fn each_song_changes_the_value_once() {
+    fn each_song_changes_the_value_of_a_full_atlas_once() {
         let mut atlas = Atlas::default();
         let mut set = |song| {
             let first = applied(&mut atlas, full_hd(), 1.0, Some(song));
@@ -319,6 +350,42 @@ mod tests {
         assert_eq!(set("c"), first);
     }
 
+    #[test]
+    fn a_new_song_changes_the_value_only_above_the_kept_share() {
+        for (filled, changes) in [
+            (0.0, false),
+            (0.01, false),
+            (KEPT, false),
+            (KEPT + 0.001, true),
+            (FULL, true),
+        ] {
+            let mut atlas = Atlas::default();
+            let mut set = |song| {
+                let mut raw_input = full_hd();
+                atlas.apply(&mut raw_input, 1.0, filled, 1.0, Some(song));
+                raw_input.max_texture_side.expect("a value")
+            };
+            let values = ["a", "b", "c"].map(&mut set);
+            for pair in values.windows(2) {
+                assert_eq!(pair[0] != pair[1], changes, "{filled}: {values:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_context_without_a_pass_has_an_empty_atlas() {
+        let ctx = context();
+        assert_eq!(filled(&ctx), 0.0);
+        let (_, after) = pass(
+            &ctx,
+            &mut Atlas::default(),
+            FULL_HD,
+            "a",
+            large_letters(300..320),
+        );
+        assert!(after > 0.0 && filled(&ctx) == after, "{after}");
+    }
+
     /// Runs a pass as the app does and draws `letters`, each with its font size. Returns the size
     /// of the atlas afterwards and how full it is.
     fn pass(
@@ -329,7 +396,13 @@ mod tests {
         letters: impl Iterator<Item = (&'static str, f32)>,
     ) -> ([usize; 2], f32) {
         let mut raw_input = input(frame, 1.0, 1.0, Some(DEVICE));
-        atlas.apply(&mut raw_input, ctx.zoom_factor(), text, Some(song));
+        atlas.apply(
+            &mut raw_input,
+            ctx.zoom_factor(),
+            super::filled(ctx),
+            text,
+            Some(song),
+        );
         let mut letters = Some(letters);
         let mut output = ctx.run_ui(raw_input, |ui| {
             for (letter, size) in letters.take().into_iter().flatten() {
@@ -361,26 +434,62 @@ mod tests {
     }
 
     #[test]
-    fn a_new_song_empties_the_atlas_before_it_is_drawn() {
+    fn a_new_song_empties_a_filled_atlas_before_it_is_drawn() {
         let (ctx, mut atlas) = (context(), Atlas::default());
         let mut draw = |song, letters| pass(&ctx, &mut atlas, FULL_HD, song, letters);
         let small = || large_letters(20..21);
 
-        let ([_, height], filled) = draw("a", large_letters(300..320));
-        assert!(height >= 512, "{height}");
+        let ([width, height], filled) = draw("a", large_letters(300..370));
+        assert!(filled > KEPT, "{filled}");
         // The letters stay in the atlas while other text is drawn.
         for _ in 0..3 {
-            assert_eq!(draw("a", small()).0[1], height);
+            assert_eq!(draw("a", small()), ([width, height], filled));
         }
-        let ([width, new_height], new_filled) = draw("b", small());
+        let ([new_width, new_height], new_filled) = draw("b", small());
         assert!(new_height < height && new_filled < filled, "{new_height}");
-        assert_eq!(width.abs_diff(draw("c", small()).0[0]), NARROWER);
+        assert_eq!(width.abs_diff(new_width), NARROWER);
+    }
+
+    #[test]
+    fn a_new_song_keeps_an_atlas_with_room() {
+        let (ctx, mut atlas) = (context(), Atlas::default());
+        let mut draw = |song, letters| pass(&ctx, &mut atlas, FULL_HD, song, letters);
+        let letters = || large_letters(300..310);
+
+        let drawn = draw("a", letters());
+        assert!(drawn.1 > 0.02 && drawn.1 < KEPT, "{drawn:?}");
+        // Neither the change nor the letters that are there already alter anything.
+        assert_eq!(draw("b", large_letters(0..0)), drawn);
+        assert_eq!(draw("c", letters()), drawn);
+    }
+
+    /// Songs that share no letters fill the atlas fastest.
+    #[test]
+    fn many_songs_leave_the_atlas_room_for_the_next() {
+        let (ctx, mut atlas) = (context(), Atlas::default());
+        let (mut before, mut emptied) = (0.0, 0);
+        for song in 0..30 {
+            let name = song.to_string();
+            let from = 200 + 15 * song;
+            let mut draw = |letters| pass(&ctx, &mut atlas, FULL_HD, &name, letters);
+            let drawn = draw(large_letters(from..from + 15));
+            // Nothing is cleared within the song.
+            assert_eq!(draw(large_letters(0..0)), drawn, "{song}");
+            let ([_, height], filled) = drawn;
+            emptied += u32::from(filled < before);
+            assert!(
+                filled <= KEPT + 0.25 && height <= SIDE / 2,
+                "{song}: {filled}"
+            );
+            before = filled;
+        }
+        assert!((3..30).contains(&emptied), "{emptied}");
     }
 
     #[test]
     fn the_atlas_never_grows_higher_than_its_full_width() {
         let (ctx, mut atlas) = (context(), Atlas::default());
-        for (song, width) in [("a", NARROW), ("b", SIDE)] {
+        for (song, width) in [("a", SIDE), ("b", NARROW)] {
             let mut highest = 0;
             for frame in 0..4 {
                 let from = 800 + 20 * frame;
@@ -394,7 +503,7 @@ mod tests {
     }
 
     /// The bundled fonts have no Chinese letters, so slightly different sizes of a wide one, as
-    /// large as those, stand in for a song of 500 of them.
+    /// large as those, stand in for a song of 500 of them. The song follows one whose letters stay.
     #[test]
     fn the_letters_of_a_chinese_song_stay_in_the_atlas() {
         const LETTERS: u16 = 500;
@@ -417,6 +526,16 @@ mod tests {
         for (frame, text) in [([2560.0, 1440.0], 1.0), ([1920.0, 1080.0], 2.0)] {
             for sizes in resting {
                 let (ctx, mut atlas) = (context(), Atlas::default());
+                // The song before has left as much as is kept, or nearly.
+                let mut left = 0.0;
+                for size in 100.. {
+                    let letter = large_letters(size..size + 1);
+                    left = pass(&ctx, &mut atlas, (frame, text), "before", letter).1;
+                    if left > 0.8 * KEPT {
+                        break;
+                    }
+                }
+                assert!((0.8 * KEPT..=KEPT).contains(&left), "{left}");
                 let mut draw = |letters: u16| {
                     let letters = sizes.iter().flat_map(|size| {
                         let size = size * frame[1] * text;
@@ -426,7 +545,7 @@ mod tests {
                     pass(&ctx, &mut atlas, (frame, text), "a", letters)
                 };
                 let drawn = draw(LETTERS);
-                assert!(drawn.1 > 0.05, "{frame:?}, {sizes:?}: {drawn:?}");
+                assert!(drawn.1 > left + 0.05, "{frame:?}, {sizes:?}: {drawn:?}");
                 // An atlas that was cleared would be empty in a frame without text; with the same
                 // letters drawn again it would look untouched.
                 for letters in [0, LETTERS, 0] {

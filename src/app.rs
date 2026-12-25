@@ -739,7 +739,9 @@ impl eframe::App for App {
         let text = atlas::largest_text(&text.sizes, text.up_next_size);
         let state = self.player.state();
         let song = state.current.as_ref().map(|song| song.file.as_str());
-        self.atlas.apply(raw_input, ctx.zoom_factor(), text, song);
+        let filled = atlas::filled(ctx);
+        self.atlas
+            .apply(raw_input, ctx.zoom_factor(), filled, text, song);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
