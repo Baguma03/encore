@@ -135,6 +135,17 @@ impl AppWindow {
         self.open.then(|| placement(ctx.content_rect(), t.scale))
     }
 
+    /// The side in pixels of the largest cover beside the current one on the Home page, or `None`
+    /// while nothing of the window is to be seen.
+    pub fn cover_side(&self, ctx: &Context, t: &PanelTheme) -> Option<u32> {
+        let page = self
+            .shows(ctx)
+            .then(|| placement(ctx.content_rect(), t.scale).page)?;
+        let room = page.size() - Vec2::splat(2.0 * t.px(GAP_XL));
+        let side = home::side_cover(t, room, columns(t, Page::Home, page));
+        Some((side * ctx.pixels_per_point()).ceil() as u32)
+    }
+
     /// Whether any of the window is to be seen, while it fades out as well.
     pub fn shows(&self, ctx: &Context) -> bool {
         self.open || ctx.animate_bool_with_time(Id::unique(ID), false, FADE) > 0.0
@@ -174,6 +185,7 @@ impl AppWindow {
         let id = Id::unique(ID);
         let shown = ease(ctx.animate_bool_with_time(id, self.open, FADE));
         if shown <= 0.0 {
+            home::forget(ctx);
             return None;
         }
         let place = placement(ctx.content_rect(), t.scale);
@@ -202,7 +214,7 @@ impl AppWindow {
                 ];
                 let bases = panels.map(|(rect, radius)| material.base(ctx, t, rect, radius));
                 ui.painter().extend(shadows_first(bases));
-                contents(ui, t, &place, self.page, env, playing)
+                contents(ui, t, material, &place, self.page, env, playing)
             });
             if modal.backdrop_response.clicked() {
                 return Some(Choice::Close);
@@ -236,9 +248,24 @@ fn part(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
     part
 }
 
+/// How many columns `page` has over `rect`.
+fn columns(t: &PanelTheme, page: Page, rect: Rect) -> usize {
+    let two = if page == Page::Display {
+        DISPLAY_COLUMNS
+    } else {
+        TWO_COLUMNS
+    };
+    if rect.width() < t.px(two) {
+        1
+    } else {
+        2
+    }
+}
+
 fn contents(
     ui: &mut Ui,
     t: &PanelTheme,
+    material: &Material<'_>,
     place: &Placement,
     page: Page,
     env: &Env<'_>,
@@ -255,12 +282,10 @@ fn contents(
     let ask = strip::show(&mut ui_strip, t, env.player, playing);
 
     let mut body = part(ui, "page", place.page);
-    let two = if page == Page::Display {
-        DISPLAY_COLUMNS
-    } else {
-        TWO_COLUMNS
-    };
-    let columns = if place.page.width() < t.px(two) { 1 } else { 2 };
+    if page != Page::Home {
+        home::forget(ui.ctx());
+    }
+    let columns = columns(t, page, place.page);
     let height = place.page.height() - 2.0 * t.px(GAP_XL);
     let mut chosen = None;
     // Each page keeps its place.
@@ -273,7 +298,9 @@ fn contents(
                 .inner_margin(padding)
                 .show(ui, |ui| match page {
                     Page::Home => {
-                        chosen = home::show(ui, t, env, height, columns);
+                        let panel = place.page;
+                        let under = home::Under { material, panel };
+                        chosen = home::show(ui, t, under, env, height, columns);
                     }
                     Page::Display => {
                         chosen =
@@ -304,11 +331,12 @@ mod snapshot {
 
     use super::*;
     use crate::app::keys::{chosen, steer};
+    use crate::app::playback::Played;
     use crate::app::settings::Settings;
     use crate::art;
     use crate::config::{Config, FontEntry, LyricsAlign, LyricsFlow, LyricsWriting};
     use crate::layout::Layout;
-    use crate::player::{Origin, PlayState, PlayerState, SongInfo};
+    use crate::player::{Neighbours, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
     use crate::ui::kit::{Glass, Screen, Script};
     use crate::ui::panel_theme::{is_light, theme_named};
@@ -350,18 +378,20 @@ mod snapshot {
     /// `window.png` in the temp folder. `ENCORE_WINDOW_SNAPSHOT_PAGE` names the page, `about` by
     /// default, or is `none` for a closed window. `_LAYOUT` gives the layout behind it by its id,
     /// `_FRAME=<width>x<height>` sets the size, 1920x1080 by default, `_COVER=<image file>` gives
-    /// the cover and `_THEME=dark|light|cover` picks the theme. `_NEXT=<image file>` gives the next
-    /// song a cover, and `_NEXT=off` leaves it out. `_SOURCE=mpris` takes a player that does not
-    /// tell what comes next. With `_SONG=off` nothing is playing, and with `_SONG=none` there is no
-    /// player. `_ALBUM=off` leaves out the album, `_ALIGN=left` puts the lyrics on the left,
-    /// `_TINT=off` turns the album colours off, and `_FONTS=one` leaves one display font.
-    /// `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress of an export. `_PLAY=paused`
-    /// pauses the song, `_MODES=on|off` turns shuffle and repeat both on or off, where repeat alone is
-    /// on by default, and `_TITLE=long` gives the song a long title and artist. `_VOLUME=<percent>`
-    /// sets the volume, 40 by default, or `none` for a player without one, and `_BAR=song` puts the
-    /// pointer on the song in the controls, `_BAR=play` on their play button and `_BAR=volume` opens
-    /// the volume's slider. With the window closed `_MENU=rest` shows the menu button, and
-    /// `_MENU=hovered` with the pointer on it.
+    /// the cover and `_THEME=dark|light|cover` picks the theme. `_BESIDE=<before>,<after>` tells
+    /// how many songs are around the current one, two each by default, `_COVERS=<image file>,...`
+    /// gives them covers, the next one first, then the one before, and `_MOVED=<frames>` takes the
+    /// picture so many frames after the song before has ended. With `_SONG=off` nothing is playing,
+    /// and with `_SONG=none` there is no player. `_ALBUM=off` leaves out the album, `_ALIGN=left`
+    /// puts the lyrics on the left, `_TINT=off` turns the album colours off, and `_FONTS=one`
+    /// leaves one display font. `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress
+    /// of an export. `_PLAY=paused` pauses the song, `_MODES=on|off` turns shuffle and repeat both
+    /// on or off, where repeat alone is on by default, and `_TITLE=long` gives the songs long
+    /// titles and artists. `_VOLUME=<percent>` sets the volume, 40 by default, or `none` for a
+    /// player without one, and `_BAR=song` puts the pointer on the song in the controls,
+    /// `_BAR=play` on their play button and `_BAR=volume` opens the volume's slider. With the
+    /// window closed `_MENU=rest` shows the menu button, and `_MENU=hovered` with the pointer on
+    /// it.
     #[test]
     #[ignore = "needs a GPU"]
     fn window_snapshot() {
@@ -415,7 +445,6 @@ mod snapshot {
             Some("paused") => PlayState::Paused,
             _ => PlayState::Playing,
         };
-        let next = env("NEXT");
         let mut player = PlayerState::snapshot(song.clone(), Duration::from_secs(41), play);
         player.queue_len = 48;
         player.source = Some("MPD".into());
@@ -426,23 +455,44 @@ mod snapshot {
             Some("none") => None,
             volume => Some(volume.map_or(40, |v| v.parse().expect("percent"))),
         };
-        if next.as_deref() != Some("off") {
-            player.next = Some(SongInfo {
-                id: 2,
-                file: "Ada Quill/Paper Maps/03 Everything North of Here.flac".into(),
-                title: "Everything North of Here".into(),
-                artist: "Ada Quill".into(),
-                album: "Paper Maps".into(),
-                duration: Some(Duration::from_secs(187)),
-                origin: Origin::Mpd,
-            });
-        }
-        if env("SOURCE").is_some() {
-            song.origin = Origin::Mpris { art_url: None };
-            player.current = Some(song.clone());
-            player.next = None;
-            player.source = Some("MPRIS: spotify".into());
-        }
+        let beside = env("BESIDE").map_or([2, 2], |beside| {
+            let (before, after) = beside.split_once(',').expect("<before>,<after>");
+            [before, after].map(|n| n.parse::<usize>().expect("a number"))
+        });
+        let named = |(id, title, artist): (u32, &str, &str)| SongInfo {
+            id,
+            file: format!("{title}.flac"),
+            title: if env("TITLE").is_some() {
+                format!("{title} and Other Songs from the Harbour")
+            } else {
+                title.into()
+            },
+            artist: artist.into(),
+            ..song.clone()
+        };
+        let before = [
+            (10, "Slow Harbour", "Ada Quill"),
+            (11, "Everything North of Here", "Ada Quill"),
+        ];
+        let after = [(12, "Lanterns", ""), (13, "Paper Boats", "Marlow Fern")];
+        let (before, after) = (before.map(named), after.map(named));
+        player.neighbours = Arc::new(Neighbours {
+            before: Some(before[..beside[0]].to_vec()),
+            after: after[..beside[1]].to_vec(),
+            played: vec![],
+        });
+        // The song before is in the middle until this one plays.
+        let moved: Option<i32> = env("MOVED").map(|n| n.parse().expect("frames"));
+        let mut earlier = player.clone();
+        earlier.current = Some(before[0].clone());
+        earlier.neighbours = Arc::new(Neighbours {
+            before: Some(vec![
+                before[1].clone(),
+                named((14, "Undertow", "Ada Quill")),
+            ]),
+            after: vec![song.clone(), after[0].clone()],
+            played: vec![],
+        });
         match env("SONG").as_deref() {
             Some("off") => player.current = None,
             Some("none") => player = PlayerState::default(),
@@ -475,12 +525,9 @@ mod snapshot {
         if env("ALIGN").is_some() {
             settings.lyrics_align.insert(layout, LyricsAlign::Left);
         }
-        let next_cover = next.filter(|next| next != "off").map(|path| {
-            let cover = image::open(path).expect("cover").thumbnail(192, 192);
-            let cover = art::cover_images(cover, None).cover;
-            let file = player.next.as_ref().map_or("", |next| &next.file);
-            art::upload_thumb(r.ctx(), file, cover)
-        });
+        let paths = env("COVERS");
+        let paths = paths.iter().flat_map(|paths| paths.split(','));
+        let songs = [&after[0], &before[0], &after[1], &before[1]];
         let cover = env("COVER").map(|path| {
             let cover = image::open(path).expect("cover");
             art::upload(r.ctx(), &song.file, art::cover_images(cover, None))
@@ -495,17 +542,30 @@ mod snapshot {
         let light = is_light(settings.window_theme, &art);
         let size = Vec2::new(w as f32, h as f32);
         let theme = material.theme(light, size);
-        let shown = Env {
+        let side = {
+            let page = placement(Rect::from_min_size(Pos2::ZERO, size), theme.scale).page;
+            let room = page.size() - Vec2::splat(2.0 * theme.px(GAP_XL));
+            home::side_cover(&theme, room, columns(&theme, Page::Home, page)).ceil() as u32
+        };
+        let covers = paths.zip(songs).map(|(path, song)| {
+            let picture = image::open(path).expect("cover");
+            art::cover_beside(r.ctx(), song, picture, side)
+        });
+        let covers: Vec<_> = covers.collect();
+        let played = Played::default();
+        let arounds = [&earlier, &player].map(|player| played.around(player));
+        let shown = |now: bool| Env {
             config: &config,
             settings: &settings,
-            player: &player,
+            player: if now { &player } else { &earlier },
             lyrics: Some(&lyrics),
             layout,
             font: "Figtree",
             fullscreen: true,
             art_file: cover.as_ref().map(|art| art.song_file.as_str()),
             art,
-            next_cover: next_cover.as_ref(),
+            around: &arounds[usize::from(now)],
+            covers: &covers,
         };
         let playing = Playing {
             position: player.elapsed(),
@@ -583,7 +643,8 @@ mod snapshot {
                 menu_button.show(&ctx, &theme, window.page().is_some());
                 glass.follow(&ctx, Some(&gpu), &theme, window.shows(&ctx));
                 let material = material.over(glass.pane());
-                window.show(&ctx, &theme, &material, &shown, &playing);
+                let now = moved.is_none_or(|moved| i >= 19 - moved);
+                window.show(&ctx, &theme, &material, &shown(now), &playing);
                 let page = window.place(&ctx, &theme).map(|place| place.page);
                 toasts.show(&ctx, &theme, page, progress.as_ref());
             });
@@ -594,6 +655,7 @@ mod snapshot {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use egui::{
@@ -604,11 +666,12 @@ mod tests {
 
     use super::*;
     use crate::app::keys::{chosen, key_action, Action, Open, Press};
+    use crate::app::playback::{Around, Played};
     use crate::app::settings::{Change, Settings};
-    use crate::art::Thumb;
+    use crate::art::{self, ArtTextures, Cover};
     use crate::config::{Config, FontEntry, LyricsFlow, LyricsWriting, Source, WindowTheme};
     use crate::layout::Layout;
-    use crate::player::{Command, Origin, PlayState, PlayerState, SongInfo};
+    use crate::player::{Command, Neighbours, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
     use crate::ui::kit::{Pane, GAP_L, NAV_HEIGHT};
     use crate::ui::pages::shortcuts::Group;
@@ -752,7 +815,9 @@ mod tests {
         fullscreen: bool,
         toasts: Toasts,
         progress: Option<Progress>,
-        next_cover: Option<Thumb>,
+        art: Option<ArtTextures>,
+        covers: Vec<Cover>,
+        played: Played,
         art_file: Option<String>,
         glass: Option<Pane>,
         /// Clicks that reached the layout.
@@ -790,6 +855,12 @@ mod tests {
             self.texts.iter().find(|t| t.text == text)
         }
 
+        /// As [`Self::find`], on the panel over `panel` alone.
+        fn on(&self, panel: Rect, text: &str) -> Option<&Text> {
+            let there = |t: &&Text| t.text == text && panel.contains_rect(t.clip);
+            self.texts.iter().find(there)
+        }
+
         fn has(&self, text: &str) -> bool {
             self.find(text).is_some()
         }
@@ -815,6 +886,9 @@ mod tests {
                         (brush.fill_texture_id, r.rect, brush.uv, fades)
                     };
                     self.parts.extend(r.brush.as_ref().map(part));
+                }
+                Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() => {
+                    self.pictures.push(mesh.texture_id);
                 }
                 _ => {}
             }
@@ -842,7 +916,9 @@ mod tests {
                 fullscreen: true,
                 toasts: Toasts::default(),
                 progress: None,
-                next_cover: None,
+                art: None,
+                covers: vec![],
+                played: Played::default(),
                 art_file: Some("Marlow Fern/Cover.flac".into()),
                 glass: None,
                 through: 0,
@@ -869,6 +945,11 @@ mod tests {
             let t = PanelTheme::new(None, light, self.screen);
             let mut drawn = Drawn::default();
             let lyrics = LyricsState::NotFound;
+            let around = self.played.around(&self.player);
+            let art = ArtView {
+                current: self.art.as_ref(),
+                ..Default::default()
+            };
             let mut output = self.ctx.run_ui(input, |ui| {
                 let layout = ui.interact(whole(self.screen), Id::unique("layout"), Sense::click());
                 self.through += usize::from(layout.clicked());
@@ -881,8 +962,9 @@ mod tests {
                     font: "Figtree",
                     fullscreen: self.fullscreen,
                     art_file: self.art_file.as_deref(),
-                    art: ArtView::default(),
-                    next_cover: self.next_cover.as_ref(),
+                    art,
+                    around: &around,
+                    covers: &self.covers,
                 };
                 let playing = Playing {
                     position: self.player.elapsed(),
@@ -1352,8 +1434,9 @@ mod tests {
                 let boxes = boxes.map(|(rect, _)| rect.top());
                 let tops = texts.iter().map(|t| t.rect.top()).chain(boxes);
                 let first = tops.fold(f32::INFINITY, f32::min);
+                // The cards of Home are in the middle of theirs.
                 assert!(
-                    (first - top).abs() < 1.5,
+                    (first - top).abs() < 1.5 || page == Page::Home,
                     "{screen:?} {page:?} {first} {top}"
                 );
                 // Where such a button would be.
@@ -1470,139 +1553,60 @@ mod tests {
         "Unaligned harbours and tides ".repeat(9).trim().to_owned()
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Queue {
-        Next,
-        End,
-        /// The player does not tell what comes next.
-        Untold,
-    }
-
-    /// Has `b` play a song called `title` with what comes next.
-    fn play(b: &mut Bench, title: &str, queue: Queue) {
-        let current = b.player.current.as_mut().expect("song");
-        current.title = title.to_owned();
-        current.artist = title.to_owned();
-        current.origin = match queue {
-            Queue::Untold => Origin::Mpris { art_url: None },
-            _ => Origin::Mpd,
-        };
-        b.player.next = (queue == Queue::Next).then(song);
-    }
-
-    /// The Home page as it is drawn.
-    struct Shown {
-        /// The song is below its cover, not beside it.
-        poster: bool,
-        cover: Rect,
-        /// From the end of what it shows to the end of the page.
-        empty: f32,
-    }
-
-    fn home(b: &mut Bench) -> Shown {
-        b.frame(vec![]);
-        let drawn = b.frame(vec![]);
-        let page = b.parts().page;
-        let title = &b.player.current.as_ref().expect("song").title;
-        let on_page = |text: &&Text| page.contains_rect(text.clip) && text.text == *title;
-        let title = drawn.texts.iter().find(on_page).expect("title").rect;
-        let boxes = drawn.solid.iter().filter(|(_, clip)| *clip == page);
-        let boxes: Vec<Rect> = boxes.map(|(rect, _)| *rect).collect();
-        let square = |r: &&Rect| (r.width() - r.height()).abs() < 1.5 && r.width() > 100.0;
-        let cover = boxes.iter().filter(square);
-        let cover = cover.min_by(|a, b| a.top().total_cmp(&b.top()));
-        let cover = *cover.expect("cover");
-        let end = boxes.iter().map(|r| r.bottom()).fold(0.0, f32::max);
-        Shown {
-            poster: title.top() > cover.bottom(),
-            cover,
-            empty: page.bottom() - end,
+    /// The song `id` of a queue, called `title`.
+    fn queued(id: u32, title: &str) -> SongInfo {
+        SongInfo {
+            id,
+            file: format!("{id}.flac"),
+            title: title.to_owned(),
+            artist: format!("Artist {id}"),
+            ..song()
         }
+    }
+
+    /// Has `b` play song 10 of a queue with `before` songs before it and `after` after it, whose
+    /// ids count on from it on both sides, all called `title`.
+    fn play(b: &mut Bench, title: &str, [before, after]: [u32; 2]) {
+        b.player.current = Some(queued(10, title));
+        b.player.neighbours = Arc::new(Neighbours {
+            before: Some((1..=before).map(|i| queued(10 - i, title)).collect()),
+            after: (1..=after).map(|i| queued(10 + i, title)).collect(),
+            played: vec![],
+        });
+        settle(b);
+    }
+
+    /// Lets the cards of Home come to rest.
+    fn settle(b: &mut Bench) {
+        for _ in 0..10 {
+            b.frame(vec![]);
+        }
+    }
+
+    /// The cards of Home, from the left to the right: how many places each is from the middle, and
+    /// what it covers.
+    fn cards(b: &Bench) -> Vec<(i32, Rect)> {
+        let t = theme(b.screen);
+        let page = b.parts().page;
+        let room = page.shrink(t.px(GAP_XL));
+        home::cards(&t, room, columns(&t, Page::Home, page))
     }
 
     #[test]
     fn home_fits_its_area_at_every_size() {
-        let screens = SCREENS.map(|(screen, ..)| screen);
-        let others = [
-            [860.0, 998.0],
-            [979.0, 998.0],
-            [981.0, 998.0],
-            [700.0, 1100.0],
-            [640.0, 1200.0],
-        ];
-        let mut posters = vec![];
-        for screen in screens.into_iter().chain(others) {
+        for (screen, ..) in SCREENS {
             for title in ["Lanterns Over Water", &endless()] {
-                for queue in [Queue::Next, Queue::End, Queue::Untold] {
+                for beside in [[2, 2], [2, 0], [0, 1], [0, 0]] {
                     let mut b = Bench::new(screen, Page::Home);
-                    play(&mut b, title, queue);
-                    let shown = home(&mut b);
-                    let t = theme(b.screen);
-                    if shown.poster {
-                        posters.push((screen, title.len() < 20, queue));
-                        // What comes next is at its end.
-                        let ends = shown.empty.abs() <= t.px(GAP_XL) + 1.0;
-                        assert!(ends || queue == Queue::Untold, "{screen:?}");
-                        let page = b.parts().page;
-                        assert!((shown.cover.center().x - page.center().x).abs() < 1.0);
-                        // Its shadow is whole.
-                        assert!(shown.cover.left() - page.left() >= t.px(GAP_XL) - 1.0);
-                    }
-                    let last = match queue {
-                        Queue::Next => "Up next",
-                        Queue::End => "This is the last song in the queue",
-                        Queue::Untold => title,
-                    };
-                    assert_page_fits(&mut b, last);
+                    play(&mut b, title, beside);
+                    assert_page_fits(&mut b, "Artist 10");
+                    // All of it shows at once.
+                    let page = b.parts().page;
+                    let shown = cards(&b);
+                    assert!(shown.iter().all(|(_, card)| page.contains_rect(*card)));
                 }
             }
         }
-        let is = |screen, short, queue| posters.contains(&(screen, short, queue));
-        for queue in [Queue::Next, Queue::End, Queue::Untold] {
-            for screen in [[909.0, 998.0], [860.0, 998.0], [979.0, 998.0]] {
-                assert!(is(screen, true, queue) && is(screen, false, queue));
-            }
-            assert!(is([981.0, 998.0], true, queue));
-            for screen in [[640.0, 480.0], [1280.0, 720.0], [1920.0, 1080.0]] {
-                assert!(!is(screen, true, queue) && !is(screen, false, queue));
-            }
-        }
-    }
-
-    #[test]
-    fn home_is_a_poster_from_its_limits_on() {
-        // Where the cover beside the song would leave a hole below it.
-        let mut b = Bench::new([909.0, 700.0], Page::Home);
-        play(&mut b, "Lanterns Over Water", Queue::Next);
-        let mut last: Option<Shown> = None;
-        let mut changes = 0;
-        for height in (700..=998).step_by(2) {
-            b.screen.y = height as f32;
-            let shown = home(&mut b);
-            let hole = 80.0 + GAP_XL;
-            if !shown.poster {
-                assert!(shown.empty < hole + 1.0, "{height} {}", shown.empty);
-            } else if last.as_ref().is_some_and(|last| !last.poster) {
-                changes += 1;
-                let before = last.as_ref().map_or(0.0, |last| last.empty);
-                assert!(before > hole - 4.0, "{height} {before}");
-            }
-            assert!(shown.poster || last.is_none_or(|last| !last.poster));
-            last = Some(shown);
-        }
-        assert_eq!(changes, 1);
-
-        // Where the texts leave it a large cover.
-        let mut b = Bench::new([981.0, 820.0], Page::Home);
-        play(&mut b, "Lanterns Over Water", Queue::Next);
-        let short = home(&mut b);
-        assert!(short.poster && short.cover.width() >= 300.0);
-        play(&mut b, &endless(), Queue::Next);
-        assert!(!home(&mut b).poster);
-        // With more height for them it has one again.
-        b.screen = Vec2::new(979.0, 998.0);
-        let tall = home(&mut b);
-        assert!(tall.poster && tall.cover.width() >= 300.0);
     }
 
     #[test]
@@ -2128,7 +2132,8 @@ mod tests {
                     fullscreen: true,
                     art_file: None,
                     art: ArtView::default(),
-                    next_cover: None,
+                    around: &Around::default(),
+                    covers: &[],
                 };
                 let playing = Playing {
                     position: Duration::from_secs(5),
@@ -2182,76 +2187,171 @@ mod tests {
     }
 
     #[test]
-    fn home_shows_the_song_and_what_comes_next() {
+    fn home_shows_the_songs_that_there_is_room_for() {
         for (screen, ..) in SCREENS {
-            let mut b = Bench::new(screen, Page::Home);
-            let page = b.parts().page;
-            let on_page = |b: &mut Bench| -> Vec<String> {
-                b.frame(vec![]);
-                let texts = b.frame(vec![]).texts.into_iter();
-                let texts = texts.filter(|t| page.contains_rect(t.clip));
-                texts.map(|t| t.text).collect()
-            };
-            let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
-            let current = b.player.current.as_mut().expect("song");
-            current.album = "Slow Harbour".into();
-            b.player.source = Some("MPD".into());
-
-            // At the end of the queue.
-            let end = "This is the last song in the queue";
-            let shown = on_page(&mut b);
-            for text in [
-                "Lanterns Over Water",
-                "Marlow Fern",
-                "Slow Harbour",
-                "Up next",
-                end,
-            ] {
-                assert!(has(&shown, text), "{screen:?} {text}");
+            for beside in [[2, 2], [1, 2], [2, 0], [0, 0]] {
+                let mut b = Bench::new(screen, Page::Home);
+                play(&mut b, "Lanterns", beside);
+                let page = b.parts().page;
+                let drawn = b.frame(vec![]);
+                let on_page = drawn.texts.iter().filter(|t| page.contains_rect(t.clip));
+                let mut shown: Vec<String> = on_page.map(|t| t.text.clone()).collect();
+                shown.retain(|text| text != "Lanterns");
+                shown.sort();
+                let room = cards(&b).len() as u32 / 2;
+                assert!(room >= 1, "{screen:?}");
+                let ids = 10 - beside[0].min(room)..=10 + beside[1].min(room);
+                let mut expected: Vec<_> = ids.map(|id| format!("Artist {id}")).collect();
+                expected.sort();
+                assert_eq!(shown, expected, "{screen:?} {beside:?}");
+                // The current one is in the middle, whatever is beside it.
+                let artist = drawn.on(page, "Artist 10");
+                let off = artist.expect("artist").rect.center().x - page.center().x;
+                assert!(off.abs() <= 1.0, "{screen:?} {off}");
             }
-
-            b.player.next = Some(SongInfo {
-                title: "Everything North of Here".into(),
-                artist: "Ada Quill".into(),
-                ..song()
-            });
-            let shown = on_page(&mut b);
-            for text in ["Up next", "Everything North of Here", "Ada Quill"] {
-                assert!(has(&shown, text), "{screen:?} {text}");
-            }
-            assert!(!has(&shown, end));
-
-            // A player that does not tell what comes next, and a song without an album.
-            b.player.next = None;
-            b.player.source = Some("MPRIS: spotify.instance7".into());
-            let current = b.player.current.as_mut().expect("song");
-            current.origin = Origin::Mpris { art_url: None };
-            current.album.clear();
-            let shown = on_page(&mut b);
-            for text in ["Slow Harbour", "Up next", end, ""] {
-                assert!(!has(&shown, text), "{screen:?} {text}");
-            }
-            for text in ["Lanterns Over Water", "Marlow Fern"] {
-                assert!(has(&shown, text), "{screen:?} {text}");
-            }
-            assert_page_fits(&mut b, "Marlow Fern");
         }
     }
 
     #[test]
-    fn the_cover_of_the_next_song_is_never_that_of_another() {
-        let mut b = Bench::new([1920.0, 1080.0], Page::Home);
-        let image = egui::ColorImage::filled([4, 4], egui::Color32::RED);
-        let thumb = crate::art::upload_thumb(&b.ctx, "next.flac", image);
-        let id = thumb.texture.id();
-        b.next_cover = Some(thumb);
-        for (file, shown) in [("next.flac", true), ("other.flac", false)] {
-            b.player.next = Some(SongInfo {
-                file: file.into(),
-                ..song()
-            });
-            assert_eq!(b.frame(vec![]).pictures.contains(&id), shown, "{file}");
+    fn a_click_on_what_shows_of_a_card_plays_its_song() {
+        for (screen, ..) in SCREENS {
+            let mut b = Bench::new(screen, Page::Home);
+            play(&mut b, "Lanterns", [2, 2]);
+            b.frame(vec![]);
+            let cards = cards(&b);
+            let middle = cards.len() / 2;
+            for (i, (place, card)) in cards.iter().enumerate() {
+                // From its outer edge to the card before it.
+                let shows = match i.cmp(&middle) {
+                    std::cmp::Ordering::Less => card.with_max_x(cards[i + 1].1.left()),
+                    std::cmp::Ordering::Greater => card.with_min_x(cards[i - 1].1.right()),
+                    std::cmp::Ordering::Equal => *card,
+                };
+                let song = Choice::PlaySong(10u32.saturating_add_signed(*place));
+                let expected = (*place != 0).then_some(song);
+                for across in [0.06, 0.5, 0.94] {
+                    for down in [0.1, 0.5, 0.9] {
+                        let at = shows.lerp_inside(Vec2::new(across, down));
+                        assert_eq!(b.click(at), expected, "{screen:?} {place} {across} {down}");
+                    }
+                }
+            }
+            // Beside the cards there is nothing to click.
+            let page = b.parts().page;
+            assert_eq!(b.click(page.center_top() + Vec2::new(0.0, 6.0)), None);
         }
+    }
+
+    #[test]
+    fn a_song_that_has_left_the_queue_takes_no_click() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::Home);
+        let left = cards(&b)[1].1;
+        let at = left.left_center() + Vec2::new(20.0, 0.0);
+        let mut mpd = Neighbours::default();
+        for id in [8, 9, 10] {
+            b.player.current = Some(queued(id, "Lanterns"));
+            b.player.neighbours = Arc::new(mpd.clone());
+            b.played.follow(&b.player);
+        }
+        settle(&mut b);
+        assert!(b.frame(vec![]).has("Artist 9"));
+        assert_eq!(b.click(at), None);
+        mpd.played = vec![9];
+        b.player.neighbours = Arc::new(mpd);
+        assert_eq!(b.click(at), Some(Choice::PlaySong(9)));
+        assert_eq!(chosen(Choice::PlaySong(9)), Action::PlaySong(9));
+    }
+
+    #[test]
+    fn the_cards_move_on_and_come_to_rest() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::Home);
+        b.player.state = PlayState::Paused;
+        play(&mut b, "Lanterns", [2, 2]);
+        let rest = Duration::from_secs(60);
+        assert!(b.frame(vec![]).repaint > rest);
+        let page = b.parts().page;
+        let middle = |drawn: &Drawn, id: u32| {
+            let artist = drawn.on(page, &format!("Artist {id}"));
+            artist.map(|text| text.rect.center().x)
+        };
+        let at = page.center().x;
+        // The next song, one that is two further on, and one from elsewhere.
+        for (from, to) in [(10, 11), (11, 13), (13, 40)] {
+            let ids = |to: u32| [[to - 1, to - 2], [to + 1, to + 2]];
+            let songs = |ids: [u32; 2]| ids.map(|id| queued(id, "Lanterns")).to_vec();
+            b.player.current = Some(queued(to, "Lanterns"));
+            b.player.neighbours = Arc::new(Neighbours {
+                before: Some(songs(ids(to)[0])),
+                after: songs(ids(to)[1]),
+                played: vec![],
+            });
+            let drawn = b.frame(vec![]);
+            // It begins where the cards are.
+            assert!((middle(&drawn, from).expect("the song before") - at).abs() < 2.0);
+            assert!(drawn.repaint < rest);
+            let mut last = f32::MAX;
+            // 50 ms each.
+            for _ in 0..6 {
+                let drawn = b.frame(vec![]);
+                assert!(drawn.repaint < rest, "{to}");
+                let now = middle(&drawn, to).expect("the new song");
+                assert!(now <= last && now >= at - 1.0, "{to} {now} {last} {at}");
+                last = now;
+            }
+            b.frame(vec![]);
+            b.frame(vec![]);
+            let drawn = b.frame(vec![]);
+            assert!(drawn.repaint > rest, "{to} {:?}", drawn.repaint);
+            assert!((middle(&drawn, to).expect("the new song") - at).abs() < 1.0);
+            assert_eq!(middle(&drawn, from.min(to - 3)), None);
+        }
+    }
+
+    #[test]
+    fn covers_are_wanted_at_the_size_of_their_cards_while_the_window_shows() {
+        for (screen, ..) in SCREENS {
+            let mut b = Bench::new(screen, Page::Home);
+            let t = theme(b.screen);
+            let side = b.window.cover_side(&b.ctx, &t).expect("a size") as f32;
+            // Beside the middle a card has its cover and the room at both sides of that.
+            let cards = cards(&b);
+            let card = cards[cards.len() / 2 + 1].1;
+            assert!((side + 2.0 * t.px(GAP_M) - card.width() / 0.753).abs() < 2.0);
+            b.window.close();
+            settle(&mut b);
+            assert_eq!(b.window.cover_side(&b.ctx, &t), None);
+        }
+    }
+
+    #[test]
+    fn each_card_has_the_cover_of_its_own_song() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::Home);
+        let ctx = b.ctx.clone();
+        let picture = |side| image::DynamicImage::new_rgb8(side, side);
+        play(&mut b, "Lanterns", [2, 2]);
+        let cover = |id: u32, side| {
+            let song = queued(id, "");
+            art::cover_beside(&ctx, &song, picture(side), 40)
+        };
+        // Two covers, a song without one, and one that is no longer there.
+        b.covers = vec![cover(11, 8), cover(9, 8), cover(12, 1), cover(40, 8)];
+        let ids: Vec<TextureId> = b.covers.iter().map(|c| c.texture.id()).collect();
+        let art = |file: &str| art::upload(&ctx, file, art::cover_images(picture(8), None));
+        b.art = Some(art("10.flac"));
+        let main = |b: &Bench| b.art.as_ref().expect("art").cover.id();
+        let drawn = b.frame(vec![]);
+        let has = |id: &TextureId| drawn.pictures.contains(id);
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| has(&ids[i])),
+            [true, true, false, false]
+        );
+        assert!(has(&main(&b)));
+        // The art of the song before is not taken for that of this one.
+        b.art = Some(art("9.flac"));
+        b.covers.clear();
+        let drawn = b.frame(vec![]);
+        let shown = drawn.pictures.iter().filter(|id| **id == main(&b));
+        assert_eq!(shown.count(), 1);
     }
 
     #[test]

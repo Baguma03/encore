@@ -1,32 +1,15 @@
-//! The Home page: the song with its cover, and what comes next.
+//! The Home page: the covers of the current song and of those around it.
 
-use egui::emath::GuiRounding;
-use egui::{Align, Align2, Layout, Sense, Ui, UiBuilder, Vec2};
+mod carousel;
+
+use egui::{Ui, Vec2};
 
 use super::{Choice, Env, Page};
 use crate::config::Source;
-use crate::player::{Origin, PlayerState, SongInfo};
-use crate::ui::kit::{
-    body_font, card, control_font, empty_state, heading, lead_font, lead_line_font, muted,
-    paint_large_cover, paint_thumb, small_font, Clamped, Icon, RowsAt, GAP_L, GAP_M, GAP_S, GAP_XL,
-};
+use crate::ui::kit::{empty_state, Icon};
 use crate::ui::panel_theme::PanelTheme;
 
-/// Side of the cover as a share of the page's width, with the song beside it.
-const COVER_SHARE: f32 = 0.64;
-/// Least side of the cover, however low the page is.
-const MIN_COVER: f32 = 176.0;
-/// The page is a poster, with the cover above the song, where that cover has at least this side and
-/// the song beside it would leave at least this height empty.
-const POSTER_COVER: f32 = 300.0;
-const POSTER_EMPTY: f32 = 80.0;
-/// Side of the next song's cover.
-const THUMB: f32 = 44.0;
-/// Between the next song's title and its artist.
-const LINE_GAP: f32 = 2.0;
-/// Most rows of the title, and of the artist and of the album.
-const TITLE_ROWS: usize = 3;
-const LINE_ROWS: usize = 2;
+pub use carousel::{forget, Under};
 
 /// Name of the player followed, from its label such as `MPRIS: spotify`.
 fn player_name(source: &str) -> String {
@@ -73,241 +56,39 @@ fn waiting(env: &Env<'_>) -> (String, String) {
     }
 }
 
-/// The song that comes next, or that there is none, where the player tells.
-enum Next<'a> {
-    Song(&'a SongInfo),
-    End,
+/// How many cards a page with this many `columns` has room for on each side of the current song.
+fn beside(columns: usize) -> usize {
+    columns.min(2)
 }
 
-fn next(player: &PlayerState) -> Option<Next<'_>> {
-    let tells = player.current.as_ref().map(|song| &song.origin) == Some(&Origin::Mpd);
-    let song = player.next.as_ref().map(Next::Song);
-    song.or(tells.then_some(Next::End))
+/// The side of the largest cover beside the current one, in a page with this `room` and `columns`.
+pub fn side_cover(t: &PanelTheme, room: Vec2, columns: usize) -> f32 {
+    carousel::side_cover(t, room, beside(columns))
 }
 
-/// Draws the page in the width that `ui` has and a room `height` high, in `columns` one or two, and
-/// returns what is chosen.
+/// The places and rects of the cards in `room`, from the left to the right.
+#[cfg(test)]
+pub fn cards(t: &PanelTheme, room: egui::Rect, columns: usize) -> Vec<(i32, egui::Rect)> {
+    carousel::cards(t, room, beside(columns))
+}
+
+/// Draws the page on the panel `under` it, in the width that `ui` has and a room `height` high, in
+/// `columns` one or two, and returns what is chosen.
 pub fn show(
     ui: &mut Ui,
     t: &PanelTheme,
+    under: Under<'_>,
     env: &Env<'_>,
     height: f32,
     columns: usize,
 ) -> Option<Choice> {
     let Some(song) = &env.player.current else {
+        forget(ui.ctx());
         let (title, hint) = waiting(env);
         let about = (!env.player.connected).then_some("Open About");
         let clicked = empty_state(ui, t, height, Icon::Song, &title, &hint, about);
         return clicked.then_some(Choice::Page(Page::About));
     };
-    ui.spacing_mut().item_spacing = Vec2::splat(t.px(GAP_M));
-    let next = next(env.player);
-    let next = next.as_ref();
-    let plan = Beside::fitting(ui, t, next, height, columns);
-    let poster_plan = Poster::fitting(ui, t, song, next, height);
-    match poster_plan.filter(|_| plan.empty >= t.px(POSTER_EMPTY)) {
-        Some(plan) => poster(ui, t, env, next, plan),
-        None => beside(ui, t, env, song, next, &plan, columns),
-    }
-    None
-}
-
-/// The page with the song beside its cover.
-struct Beside {
-    /// Side of the cover.
-    side: f32,
-    /// Height that the page leaves empty at its end.
-    empty: f32,
-}
-
-impl Beside {
-    /// How it fits a room `height` high. With one column, what comes `next` has room below the
-    /// cover.
-    fn fitting(
-        ui: &Ui,
-        t: &PanelTheme,
-        next: Option<&Next<'_>>,
-        height: f32,
-        columns: usize,
-    ) -> Self {
-        let gap = t.px(GAP_M);
-        let next = next.filter(|_| columns == 1);
-        let room = height - next.map_or(0.0, |_| next_height(ui, t) + gap);
-        let share = COVER_SHARE * ui.available_width();
-        let side = share.min(room).max(t.px(MIN_COVER)).floor();
-        Self {
-            side,
-            empty: room - side,
-        }
-    }
-}
-
-/// Draws the page with the song beside its cover, as `plan` says.
-fn beside(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    env: &Env<'_>,
-    song: &SongInfo,
-    next: Option<&Next<'_>>,
-    plan: &Beside,
-    columns: usize,
-) {
-    let gap = t.px(GAP_M);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = t.px(if columns > 1 { GAP_XL } else { GAP_L });
-        let (cover, _) = ui.allocate_exact_size(Vec2::splat(plan.side), Sense::hover());
-        paint_large_cover(ui.painter(), t, cover, &env.art);
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            texts(ui, t, texts_of(ui, t, song, Align::Min));
-            if let Some(next) = next.filter(|_| columns > 1) {
-                // It ends level with the cover.
-                let height = next_height(ui, t);
-                let top = ui.next_widget_position().y;
-                ui.add_space((cover.bottom() - height - top).max(gap));
-                up_next(ui, t, env, next, height);
-            }
-        });
-    });
-    if let Some(next) = next.filter(|_| columns == 1) {
-        let height = next_height(ui, t);
-        up_next(ui, t, env, next, height);
-    }
-}
-
-/// The page as a poster: the cover above the song, and what comes next at its end.
-struct Poster<'a> {
-    /// Height of the page, and the side of the cover.
-    height: f32,
-    side: f32,
-    texts: Vec<Clamped<'a>>,
-    /// Height of the card at its end, or 0 without one.
-    card: f32,
-}
-
-impl<'a> Poster<'a> {
-    /// The poster of `song` on a page `height` high, where its cover gets large enough.
-    fn fitting(
-        ui: &Ui,
-        t: &PanelTheme,
-        song: &'a SongInfo,
-        next: Option<&Next<'_>>,
-        height: f32,
-    ) -> Option<Self> {
-        let width = ui.available_width();
-        let card = next.map_or(0.0, |_| next_height(ui, t));
-        let texts = texts_of(ui, t, song, Align::Center);
-        let room = height - texts_height(t, &texts) - card - 2.0 * t.px(GAP_XL);
-        let side = width.min(room).floor();
-        (side >= t.px(POSTER_COVER)).then_some(Self {
-            height,
-            side,
-            texts,
-            card,
-        })
-    }
-}
-
-/// Draws the page as the poster `plan`.
-fn poster(ui: &mut Ui, t: &PanelTheme, env: &Env<'_>, next: Option<&Next<'_>>, plan: Poster<'_>) {
-    let size = Vec2::new(ui.available_width(), plan.height);
-    let (page, _) = ui.allocate_exact_size(size, Sense::hover());
-    let cover = Align2::CENTER_TOP
-        .align_size_within_rect(Vec2::splat(plan.side), page)
-        .round_ui();
-    paint_large_cover(ui.painter(), t, cover, &env.art);
-
-    let below = page.with_min_y(cover.bottom() + t.px(GAP_XL));
-    let layout = Layout::top_down(Align::Center);
-    let mut middle = ui.new_child(UiBuilder::new().max_rect(below).layout(layout));
-    texts(&mut middle, t, plan.texts);
-
-    if let Some(next) = next {
-        let card = page.with_min_y((page.bottom() - plan.card).round_ui());
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(card));
-        up_next(&mut ui, t, env, next, plan.card);
-    }
-}
-
-/// The title of `song`, large, and who it is by and where it is from, as far as that is known, in
-/// the width of `ui`.
-fn texts_of<'a>(ui: &Ui, t: &PanelTheme, song: &'a SongInfo, align: Align) -> Vec<Clamped<'a>> {
-    let width = ui.available_width();
-    let lines = [
-        (&song.title, lead_font(t), t.heading, TITLE_ROWS),
-        (&song.artist, lead_line_font(t), t.text, LINE_ROWS),
-        (&song.album, body_font(t), t.body, LINE_ROWS),
-    ];
-    let lines = lines.into_iter().enumerate();
-    lines
-        .filter(|(i, (text, ..))| *i == 0 || !text.is_empty())
-        .map(|(_, (text, font, color, rows))| {
-            Clamped::new(ui, text, font, color, rows, align, width)
-        })
-        .collect()
-}
-
-fn texts_height(t: &PanelTheme, texts: &[Clamped<'_>]) -> f32 {
-    let gap = t.px(GAP_S);
-    texts.iter().map(|text| text.height() + gap).sum::<f32>() - gap
-}
-
-fn texts(ui: &mut Ui, t: &PanelTheme, texts: Vec<Clamped<'_>>) {
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = t.px(GAP_S);
-        for text in texts {
-            text.show(ui);
-        }
-    });
-}
-
-/// Height that the card of [`up_next`] has besides the next song's row.
-fn next_room(ui: &Ui, t: &PanelTheme) -> f32 {
-    let heading = ui.fonts_mut(|fonts| fonts.row_height(&control_font(t)));
-    RowsAt::Neither.room(t) + heading + t.px(GAP_M)
-}
-
-/// Least height of the card of [`up_next`].
-fn next_height(ui: &Ui, t: &PanelTheme) -> f32 {
-    next_room(ui, t) + t.px(THUMB)
-}
-
-/// What comes next, on a card `height` high, which the song's cover fills.
-fn up_next(ui: &mut Ui, t: &PanelTheme, env: &Env<'_>, next: &Next<'_>, height: f32) {
-    let side = (height - next_room(ui, t)).floor();
-    card(ui, t, None, |ui| {
-        heading(ui, t, "Up next");
-        let size = Vec2::new(ui.available_width(), side);
-        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
-        let Next::Song(song) = next else {
-            // As near to the heading on a higher card as on others.
-            let row = row.with_max_y(row.top() + t.px(THUMB));
-            let middle = Layout::left_to_right(Align::Center);
-            let mut ui = ui.new_child(UiBuilder::new().max_rect(row).layout(middle));
-            ui.label(muted(t, "This is the last song in the queue", body_font(t)));
-            return;
-        };
-        let (thumb, texts) = row.split_left_right_at_x(row.left() + side);
-        let cover = env.next_cover.filter(|thumb| thumb.song_file == song.file);
-        paint_thumb(ui.painter(), t, thumb, cover.map(|thumb| &thumb.texture));
-        let texts = texts.with_min_x(texts.left() + t.px(GAP_M));
-        let lines = [
-            (&song.title, control_font(t), t.heading),
-            (&song.artist, small_font(t), t.body),
-        ];
-        let lines = lines.into_iter().filter(|(text, ..)| !text.is_empty());
-        let lines: Vec<_> = lines
-            .map(|(text, font, color)| {
-                Clamped::new(ui, text, font, color, 1, Align::Min, texts.width())
-            })
-            .collect();
-        let gap = t.px(LINE_GAP);
-        let height = lines.iter().map(|line| line.height() + gap).sum::<f32>() - gap;
-        let top = (texts.center().y - height / 2.0).round_ui();
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(texts.with_min_y(top)));
-        ui.spacing_mut().item_spacing.y = gap;
-        for line in lines {
-            line.show(&mut ui);
-        }
-    });
+    let clicked = carousel::show(ui, t, under, song, env, height, beside(columns));
+    clicked.map(Choice::PlaySong)
 }

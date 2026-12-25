@@ -19,6 +19,8 @@ pub enum Action {
     Playback(Command),
     /// Sets the player's volume to this many percent.
     Volume(u8),
+    /// Plays the song of the queue that has this id.
+    PlaySong(u32),
     Quit,
     SeekBack,
     SeekForward,
@@ -176,6 +178,7 @@ pub fn chosen(choice: Choice) -> Action {
         Choice::Quit => Action::Quit,
         Choice::Playback(command) => Action::Playback(command),
         Choice::Volume(percent) => Action::Volume(percent),
+        Choice::PlaySong(id) => Action::PlaySong(id),
         Choice::Set(change) => Action::Set(change),
         Choice::Close => Action::CloseWindow,
     }

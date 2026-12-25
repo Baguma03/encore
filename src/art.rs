@@ -25,6 +25,8 @@ const COVER_MAX: u32 = 1024;
 const ART_DOWNLOAD_MAX: u64 = 20 * 1024 * 1024;
 /// Longer side of the next song's cover thumbnail.
 const THUMB_MAX: u32 = 192;
+/// Size of the grey picture that stands for a cover that a song does not have.
+pub const NO_COVER: [usize; 2] = [1, 1];
 /// Longer side of the small copy of a cover.
 const SMALL_COVER: u32 = 96;
 /// Longer side of the artist image, and the largest side of any picture loaded as a texture.
@@ -185,9 +187,32 @@ pub struct Thumb {
     pub texture: TextureHandle,
 }
 
+/// Cover of a song beside the playing one, cut to a square.
+pub struct Cover {
+    key: ArtKey,
+    /// A single pixel for a song that has none.
+    pub texture: TextureHandle,
+    /// The side in pixels that it was loaded for, or 0 for the texture that the song had while it
+    /// played, which stands in until its own is loaded.
+    side: u32,
+}
+
+impl Cover {
+    pub fn is_of(&self, song: &SongInfo) -> bool {
+        self.key.0 == song.file && self.key.1 == song.origin
+    }
+
+    /// Whether it is sharp at `side` pixels, and not much larger.
+    fn suits(&self, side: u32) -> bool {
+        self.side >= side && self.side <= 2 * side
+    }
+}
+
 enum Request {
     Art(SongInfo),
     Thumb(SongInfo),
+    /// The cover of a song beside the playing one, for a square with this side in pixels.
+    Cover(SongInfo, u32),
     /// Reload only the artist image of the song with this art, for an image downloaded after
     /// its art was loaded.
     Artist(ArtKey, String),
@@ -204,12 +229,13 @@ fn art_key(song: &SongInfo) -> ArtKey {
 enum Loaded {
     Art(ArtKey, Box<ArtImages>),
     Thumb(ArtKey, ColorImage),
+    Cover(ArtKey, u32, ColorImage),
     Artist(ArtKey, Option<Box<ArtistImage>>),
 }
 
-/// Loads album art, artist backgrounds and the next song's cover on a worker thread; textures
-/// are created on the UI thread. Artist images missing locally are looked up online on a
-/// separate thread, see [`ArtistFetcher`].
+/// Loads album art, artist backgrounds, the next song's cover and those of the songs beside the
+/// playing one on a worker thread; textures are created on the UI thread. Artist images missing
+/// locally are looked up online on a separate thread, see [`ArtistFetcher`].
 pub struct ArtLoader {
     tx: mpsc::Sender<Request>,
     rx: mpsc::Receiver<Loaded>,
@@ -221,6 +247,9 @@ pub struct ArtLoader {
     requested_thumb: RefCell<Option<ArtKey>>,
     art: CrossFade<ArtTextures>,
     thumb: Option<Thumb>,
+    covers: Vec<Cover>,
+    /// The cover being loaded for `covers`, one at a time.
+    requested_cover: Option<ArtKey>,
 }
 
 /// What is shown, with what it replaced kept while the cross-fade between them runs.
@@ -269,17 +298,18 @@ impl<T> CrossFade<T> {
 
 /// The most recent request of each kind, which is all that matters after rapid skips, in the
 /// order they are served: a song's art comes before the next thumbnail, whose cover replaces the
-/// bytes kept for it.
+/// bytes kept for it, and the covers beside it come last.
 fn latest_of_each(requests: impl Iterator<Item = Request>) -> impl Iterator<Item = Request> {
-    let (mut art, mut thumb, mut artist) = (None, None, None);
+    let (mut art, mut thumb, mut cover, mut artist) = (None, None, None, None);
     for req in requests {
         match req {
             Request::Art(_) => art = Some(req),
             Request::Thumb(_) => thumb = Some(req),
+            Request::Cover(..) => cover = Some(req),
             Request::Artist(..) => artist = Some(req),
         }
     }
-    [art, artist, thumb].into_iter().flatten()
+    [art, artist, thumb, cover].into_iter().flatten()
 }
 
 impl ArtLoader {
@@ -308,6 +338,10 @@ impl ArtLoader {
                                 let image = worker.thumb(&song);
                                 Loaded::Thumb(art_key(&song), image)
                             }
+                            Request::Cover(song, side) => {
+                                let image = worker.beside(&song, side);
+                                Loaded::Cover(art_key(&song), side, image)
+                            }
                             Request::Artist(key, artist) => {
                                 Loaded::Artist(key, artist_image(&artist).map(Box::new))
                             }
@@ -332,6 +366,8 @@ impl ArtLoader {
             requested_thumb: RefCell::new(None),
             art: CrossFade::new(),
             thumb: None,
+            covers: vec![],
+            requested_cover: None,
         }
     }
 
@@ -380,6 +416,51 @@ impl ArtLoader {
         }
     }
 
+    /// Keeps the covers of `songs`, those beside the playing one, and no others, and has the first
+    /// that is missing loaded for a square of `side` pixels once the art of the playing song is
+    /// there. Called every frame.
+    pub fn want_covers<'a>(&mut self, songs: impl Iterator<Item = &'a SongInfo>, side: u32) {
+        let songs: Vec<&SongInfo> = songs.collect();
+        let requested = self.requested.borrow();
+        let current = self.art.current.as_ref();
+        let playing = requested
+            .as_ref()
+            .filter(|key| current.is_none_or(|art| art.song_file != key.0));
+        // A song that has moved on from beside the playing one keeps its cover until its art is
+        // loaded.
+        let any = !songs.is_empty();
+        self.covers.retain(|cover| {
+            songs.iter().any(|song| cover.is_of(song)) || any && playing == Some(&cover.key)
+        });
+        for song in &songs {
+            let shown = [current, self.art.previous.as_ref()];
+            let mut shown = shown.into_iter().flatten();
+            let shown = shown.find(|art| art.song_file == song.file);
+            if let Some(art) = shown.filter(|_| !self.covers.iter().any(|c| c.is_of(song))) {
+                self.covers.push(Cover {
+                    key: art_key(song),
+                    texture: art.cover.clone(),
+                    side: 0,
+                });
+            }
+        }
+        if playing.is_some() || current.is_none() || self.requested_cover.is_some() {
+            return;
+        }
+        let there = |song: &SongInfo| self.covers.iter().any(|c| c.is_of(song) && c.suits(side));
+        if let Some(song) = songs.into_iter().find(|song| !there(song)) {
+            self.requested_cover = Some(art_key(song));
+            if self.tx.send(Request::Cover(song.clone(), side)).is_err() {
+                warn!("art loader thread is gone");
+            }
+        }
+    }
+
+    /// The covers loaded for the songs last passed to [`Self::want_covers`].
+    pub fn covers(&self) -> &[Cover] {
+        &self.covers
+    }
+
     /// Uploads finished images as textures. Returns true if the current art changed.
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         self.art.settle(Instant::now());
@@ -409,6 +490,16 @@ impl ArtLoader {
                 Loaded::Thumb(key, image) => {
                     if self.requested_thumb.borrow().as_ref() == Some(&key) {
                         self.thumb = Some(upload_thumb(ctx, &key.0, image));
+                    }
+                }
+                Loaded::Cover(key, side, image) => {
+                    self.requested_cover = None;
+                    let old = self.covers.iter_mut().find(|cover| cover.key == key);
+                    match old {
+                        // A player can take the picture of a song away once it has played.
+                        Some(old) if image.size == NO_COVER => old.side = side,
+                        Some(old) => *old = upload_cover(ctx, key, side, image),
+                        None => self.covers.push(upload_cover(ctx, key, side, image)),
                     }
                 }
                 Loaded::Artist(key, Some(artist)) => {
@@ -496,6 +587,42 @@ pub fn upload_thumb(ctx: &egui::Context, song_file: &str, image: ColorImage) -> 
         texture: ctx.load_texture(format!("thumb:{song_file}"), image, TextureOptions::LINEAR),
         song_file: song_file.to_owned(),
     }
+}
+
+/// Uploads the cover of the song with this `key`, loaded for a square of `side` pixels.
+fn upload_cover(ctx: &egui::Context, key: ArtKey, side: u32, image: ColorImage) -> Cover {
+    Cover {
+        texture: ctx.load_texture(format!("beside:{}", key.0), image, TextureOptions::LINEAR),
+        key,
+        side,
+    }
+}
+
+/// `picture` as the cover of `song` for a square of `side` pixels.
+#[cfg(test)]
+pub fn cover_beside(
+    ctx: &egui::Context,
+    song: &SongInfo,
+    picture: DynamicImage,
+    side: u32,
+) -> Cover {
+    upload_cover(ctx, art_key(song), side, square(picture, side))
+}
+
+/// The middle of `cover` as a square with this `side`, or with its own shorter one if that is less.
+fn square(cover: DynamicImage, side: u32) -> ColorImage {
+    let own = cover.width().min(cover.height());
+    let (x, y) = ((cover.width() - own) / 2, (cover.height() - own) / 2);
+    let cut = if own == cover.width().max(cover.height()) {
+        cover
+    } else {
+        cover.crop_imm(x, y, own, own)
+    };
+    to_color_image(if own > side {
+        cut.resize_exact(side, side, FilterType::Triangle)
+    } else {
+        cut
+    })
 }
 
 /// Loads the art for `song` synchronously, the same way the background loader does.
@@ -603,6 +730,14 @@ impl Worker {
             }
         });
         to_color_image(cover.thumbnail(THUMB_MAX, THUMB_MAX))
+    }
+
+    /// The cover of `song` for a square of `side` pixels beside the playing one. The kept bytes stay
+    /// for when their song plays.
+    fn beside(&self, song: &SongInfo, side: u32) -> ColorImage {
+        let kept = self.kept.as_ref().filter(|kept| kept.key == art_key(song));
+        let kept = kept.and_then(|kept| image::load_from_memory(&kept.bytes).ok());
+        square(kept.unwrap_or_else(|| self.cover(song).0), side)
     }
 
     fn load(&mut self, song: &SongInfo) -> ArtImages {
@@ -1071,6 +1206,8 @@ mod tests {
             requested_thumb: RefCell::new(None),
             art: CrossFade::new(),
             thumb: None,
+            covers: vec![],
+            requested_cover: None,
         };
         (loader, requests, loaded)
     }
@@ -1289,16 +1426,18 @@ mod tests {
             Request::Art(mpd_song("a")),
             Request::Thumb(mpd_song("c")),
             Request::Artist(art_key(&mpd_song("b")), "Artist".into()),
+            Request::Cover(mpd_song("d"), 40),
             Request::Art(mpd_song("b")),
         ];
         let served: Vec<String> = latest_of_each(batch.into_iter())
             .map(|req| match req {
                 Request::Art(song) => format!("art {}", song.file),
                 Request::Thumb(song) => format!("thumb {}", song.file),
+                Request::Cover(song, side) => format!("cover {} {side}", song.file),
                 Request::Artist(key, _) => format!("artist {}", key.0),
             })
             .collect();
-        assert_eq!(served, ["art b", "artist b", "thumb c"]);
+        assert_eq!(served, ["art b", "artist b", "thumb c", "cover d 40"]);
     }
 
     #[test]
@@ -1473,5 +1612,140 @@ mod tests {
         let out = backdrop(&img);
         assert_eq!((out.width(), out.height()), (256, 128));
         assert!(out.pixels().all(|p| p.0[0] <= 111));
+    }
+
+    /// Files of the songs whose covers have been asked for since the last call.
+    fn asked(requests: &mpsc::Receiver<Request>) -> Vec<String> {
+        let asked = requests.try_iter().filter_map(|request| match request {
+            Request::Cover(song, side) => Some(format!("{} {side}", song.file)),
+            _ => None,
+        });
+        asked.collect()
+    }
+
+    fn picture(side: u32) -> ColorImage {
+        to_color_image(split_cover(20, 220, side, side))
+    }
+
+    /// Has the art of `song` asked for and loaded.
+    fn play(loader: &mut ArtLoader, loaded: &mpsc::Sender<Loaded>, song: &SongInfo) {
+        loader.request(song);
+        let images = cover_images(split_cover(20, 220, 8, 8), None);
+        loaded
+            .send(Loaded::Art(art_key(song), Box::new(images)))
+            .unwrap();
+        loader.poll(&egui::Context::default());
+    }
+
+    fn files(loader: &ArtLoader) -> Vec<&str> {
+        loader.covers().iter().map(|c| c.key.0.as_str()).collect()
+    }
+
+    #[test]
+    fn covers_beside_the_song_are_asked_for_once_and_one_at_a_time() {
+        let ctx = egui::Context::default();
+        let (mut loader, requests, loaded) = loader();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(mpd_song);
+        // Not before the art of the playing song.
+        loader.request(&a);
+        loader.want_covers([&b, &c].into_iter(), 40);
+        assert!(asked(&requests).is_empty());
+        play(&mut loader, &loaded, &a);
+        for (song, file) in [(&b, "b 40"), (&c, "c 40")] {
+            loader.want_covers([&b, &c].into_iter(), 40);
+            loader.want_covers([&b, &c].into_iter(), 40);
+            assert_eq!(asked(&requests), [file]);
+            loaded
+                .send(Loaded::Cover(art_key(song), 40, picture(40)))
+                .unwrap();
+            loader.poll(&ctx);
+        }
+        loader.want_covers([&b, &c].into_iter(), 40);
+        assert!(asked(&requests).is_empty());
+        assert_eq!(files(&loader), ["b", "c"]);
+
+        // One that leaves is let go, and the others are not loaded again.
+        loader.want_covers([&c, &d].into_iter(), 40);
+        assert_eq!(files(&loader), ["c"]);
+        assert_eq!(asked(&requests), ["d 40"]);
+        // So is one that is loaded too late.
+        loader.want_covers([&c].into_iter(), 40);
+        loaded
+            .send(Loaded::Cover(art_key(&d), 40, picture(40)))
+            .unwrap();
+        loader.poll(&ctx);
+        loader.want_covers([&c].into_iter(), 40);
+        assert_eq!(files(&loader), ["c"]);
+        // Larger cards need larger ones, once.
+        loader.want_covers([&c].into_iter(), 60);
+        loader.want_covers([&c].into_iter(), 60);
+        assert_eq!(asked(&requests), ["c 60"]);
+        assert_eq!(files(&loader), ["c"]);
+        // With the window closed there are none.
+        loader.want_covers(std::iter::empty(), 0);
+        assert!(loader.covers().is_empty());
+    }
+
+    #[test]
+    fn a_song_keeps_its_cover_as_it_moves_to_or_from_the_middle() {
+        let ctx = egui::Context::default();
+        let (mut loader, requests, loaded) = loader();
+        let [a, b, c] = ["a", "b", "c"].map(mpd_song);
+        play(&mut loader, &loaded, &a);
+        loader.want_covers([&b].into_iter(), 40);
+        loaded
+            .send(Loaded::Cover(art_key(&b), 40, picture(40)))
+            .unwrap();
+        loader.poll(&ctx);
+        asked(&requests);
+
+        // The next song plays, and its art takes a while.
+        loader.request(&b);
+        loader.want_covers([&c, &a].into_iter(), 40);
+        assert_eq!(files(&loader), ["b", "a"]);
+        assert_eq!(loader.covers()[1].texture.size(), [8, 8]);
+        assert!(asked(&requests).is_empty());
+        play(&mut loader, &loaded, &b);
+        loader.want_covers([&c, &a].into_iter(), 40);
+        assert_eq!(files(&loader), ["a"]);
+        assert_eq!(asked(&requests), ["c 40"]);
+        loaded
+            .send(Loaded::Cover(art_key(&c), 40, picture(40)))
+            .unwrap();
+        loader.poll(&ctx);
+        // The song before gets a smaller one of its own, unless there is none any more.
+        loader.want_covers([&c, &a].into_iter(), 40);
+        assert_eq!(asked(&requests), ["a 40"]);
+        loaded
+            .send(Loaded::Cover(art_key(&a), 40, picture(1)))
+            .unwrap();
+        loader.poll(&ctx);
+        assert_eq!(loader.covers()[0].texture.size(), [8, 8]);
+        loader.want_covers([&c, &a].into_iter(), 40);
+        assert!(asked(&requests).is_empty());
+    }
+
+    #[test]
+    fn a_cover_beside_the_song_is_no_larger_than_it_is_drawn() {
+        let size = |w, h, side| square(split_cover(20, 220, w, h), side).size;
+        assert_eq!(size(90, 90, 40), [40, 40]);
+        assert_eq!(size(300, 90, 40), [40, 40]);
+        assert_eq!(size(50, 200, 60), [50, 50]);
+        assert_eq!(size(1, 1, 60), NO_COVER);
+        // It is the middle of a wide one.
+        let halves = square(split_cover(20, 220, 300, 90), 40);
+        assert_eq!((halves.pixels[0].r(), halves.pixels[39].r()), (20, 220));
+    }
+
+    #[test]
+    fn the_next_songs_cover_serves_its_card_and_its_art() {
+        let pictures = vec![("readpicture", "a", png(10)), ("readpicture", "b", png(90))];
+        let (mut worker, calls) = worker(pictures);
+        worker.thumb(&mpd_song("a"));
+        assert_eq!(worker.beside(&mpd_song("a"), 4).pixels[0].r(), 10);
+        assert_eq!(worker.beside(&mpd_song("b"), 4).pixels[0].r(), 90);
+        assert_eq!(shade(&worker.load(&mpd_song("a"))), 10);
+        assert_eq!(taken(&calls), ["readpicture a", "readpicture b"]);
+        assert_eq!(worker.beside(&mpd_song("none"), 4).size, NO_COVER);
     }
 }

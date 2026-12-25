@@ -1,8 +1,8 @@
 //! The glass that the panels are made of: the display behind them, small and blurred. The shapes
 //! that the layout has drawn in this frame are drawn once more with the app's own renderer, into a
 //! texture of a few hundred pixels, which two passes blur so far that no text or shape can be made
-//! out. The display's own text is left out. [`super::Material::base`] paints the part that lies behind a panel, below a tint that is
-//! almost opaque.
+//! out. The display's own text is left out. [`super::Material::base`] paints the part that lies
+//! behind a panel, below a tint that is almost opaque.
 
 use egui::epaint::ClippedShape;
 use egui::layers::PaintList;

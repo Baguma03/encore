@@ -36,6 +36,9 @@ use super::{font_bold, font_light};
 /// other side notes.
 const LEAD: f32 = 30.0;
 const LEAD_LINE: f32 = 18.0;
+/// Size of a song's title and of its artist on the card of the current song, and on others.
+const SONG: [f32; 2] = [19.0, BODY];
+const OTHER_SONG: [f32; 2] = [16.0, SMALL];
 const TITLE: f32 = 22.0;
 const CONTROL: f32 = 14.0;
 const BODY: f32 = 14.0;
@@ -88,6 +91,12 @@ pub fn lead_font(t: &PanelTheme) -> FontId {
 
 pub fn lead_line_font(t: &PanelTheme) -> FontId {
     font_light(t.px(LEAD_LINE))
+}
+
+/// The fonts of a song's title and of its artist on its card, which is the `main` one or beside it.
+pub fn song_fonts(t: &PanelTheme, main: bool) -> [FontId; 2] {
+    let [title, artist] = if main { SONG } else { OTHER_SONG };
+    [font_bold(t.px(title)), font_light(t.px(artist))]
 }
 
 pub fn title_font(t: &PanelTheme) -> FontId {
@@ -212,11 +221,6 @@ impl RowsAt {
             ..margin(t, GAP_L, 0.0)
         }
     }
-
-    /// Height that a card adds to its contents.
-    pub fn room(self, t: &PanelTheme) -> f32 {
-        self.margin(t).sum().y
-    }
 }
 
 /// Room between the edge of a card and its contents.
@@ -315,44 +319,6 @@ pub fn fact(ui: &mut Ui, t: &PanelTheme, label: &str, value: &str) {
         let value = RichText::new(value).font(body_font(t)).color(t.text);
         ui.add(Label::new(value).wrap());
     });
-}
-
-/// A text in a limited number of rows, whose height is known before it is drawn. What is cut off is
-/// in a tooltip.
-pub struct Clamped<'a> {
-    text: &'a str,
-    galley: Arc<Galley>,
-}
-
-impl<'a> Clamped<'a> {
-    /// `text` in at most `rows` rows in `width`, with its rows at `align`.
-    pub fn new(
-        ui: &Ui,
-        text: &'a str,
-        font: FontId,
-        color: Color32,
-        rows: usize,
-        align: Align,
-        width: f32,
-    ) -> Self {
-        let mut job = LayoutJob::simple(text.to_owned(), font, color, width);
-        job.wrap.max_rows = rows;
-        job.halign = align;
-        let galley = ui.painter().layout_job(job);
-        Self { text, galley }
-    }
-
-    pub fn height(&self) -> f32 {
-        self.galley.size().y
-    }
-
-    pub fn show(self, ui: &mut Ui) {
-        let cut = self.galley.elided;
-        let shown = ui.add(Label::new(self.galley).selectable(false));
-        if cut {
-            shown.on_hover_text(self.text);
-        }
-    }
 }
 
 /// What a page shows while it has nothing: what is missing, and in `hint` what to do about it, in
@@ -1216,7 +1182,7 @@ mod tests {
             let (_, plain) = measure(RowsAt::Neither, true);
             let (height, rows) = measure(RowsAt::Both, false);
             let (_, headed) = measure(RowsAt::Bottom, true);
-            let expected = RowsAt::Both.room(&t) + t.px(COMPACT_ROW);
+            let expected = RowsAt::Both.margin(&t).sum().y + t.px(COMPACT_ROW);
             assert!((height - expected).abs() < 0.1, "{height} {expected}");
             for (rows, plain) in [
                 (rows[0], plain[0]),

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use encore::lyrics::SongKey;
 use log::{debug, info, warn};
 use mpd::error::Error as MpdError;
-use mpd::song::Song;
+use mpd::song::{Id, Song};
 use mpd::status::State;
 use mpd::Client;
 
@@ -27,6 +27,11 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 /// Delay between MPD connection attempts in auto mode, which polls MPRIS players meanwhile.
 const AUTO_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many songs of the queue are known on each side of the current one.
+pub const NEIGHBOURS: usize = 2;
+/// How many of the songs that played last are watched for leaving MPD's queue.
+const WATCHED: usize = 4;
 
 /// Where a song is played from, which decides where its cover and local files are found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -110,11 +115,24 @@ pub enum PlayState {
     Stopped,
 }
 
+/// The songs around the current one in the player's queue, as far as the player tells them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Neighbours {
+    /// The songs before the current one, nearest first, or `None` where the queue does not tell
+    /// what played before: with shuffle, with songs removed after playing, and without a queue.
+    pub before: Option<Vec<SongInfo>>,
+    /// The songs that come next, nearest first. With shuffle only the first of them is known.
+    pub after: Vec<SongInfo>,
+    /// Ids of the songs that played last and are still in the queue, kept where `before` is `None`.
+    pub played: Vec<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlayerState {
     pub connected: bool,
     pub current: Option<SongInfo>,
     pub next: Option<SongInfo>,
+    pub neighbours: Arc<Neighbours>,
     pub state: PlayState,
     pub queue_len: u32,
     pub random: bool,
@@ -136,6 +154,7 @@ impl Default for PlayerState {
             connected: false,
             current: None,
             next: None,
+            neighbours: Arc::default(),
             state: PlayState::Stopped,
             queue_len: 0,
             random: false,
@@ -206,6 +225,7 @@ impl PlayerState {
             self.source.as_deref(),
             self.current.as_ref().map(|s| (s.id, &s.origin)),
             self.next.as_ref().map(|s| s.id),
+            &self.neighbours,
             self.state,
             self.queue_len,
             self.random,
@@ -231,6 +251,8 @@ enum Request {
     Playback(Command),
     /// Sets the volume in percent, up to 100.
     Volume(u8),
+    /// Plays the song of the queue that has this id.
+    Song(u32),
 }
 
 /// The next of the requests in `queue`. A volume right before another is left out, as it would
@@ -297,6 +319,11 @@ impl Player {
     /// Sets the volume in percent, up to 100.
     pub fn set_volume(&self, percent: u8) {
         self.request(Request::Volume(percent));
+    }
+
+    /// Plays the song of the queue that has this id.
+    pub fn play_song(&self, id: u32) {
+        self.request(Request::Song(id));
     }
 
     fn request(&self, request: Request) {
@@ -472,6 +499,8 @@ impl Worker {
             let result = match request {
                 Request::Playback(cmd) => mpris.apply(cmd, &current),
                 Request::Volume(percent) => mpris.set_volume(percent),
+                // These players have no queue to pick from.
+                Request::Song(_) => Ok(()),
             };
             if let Err(e) = result {
                 warn!("MPRIS player rejected {request:?}: {e}");
@@ -549,11 +578,84 @@ impl<S: Write> Write for Tap<S> {
     }
 }
 
+/// The order in which MPD plays its queue, and where it is in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Order {
+    /// Grows with every change of the queue.
+    version: u32,
+    len: u32,
+    /// Place and id of the current song.
+    pos: u32,
+    id: u32,
+    random: bool,
+    repeat: bool,
+    /// Songs leave the queue once they have played.
+    consume: bool,
+    /// Id of the song that comes next.
+    next: Option<u32>,
+}
+
+impl Order {
+    /// The places before and after the current song that belong beside it, nearest first and each
+    /// only once. With repeat the queue goes on at its other end, and the nearer of two songs
+    /// comes first, the next one before the previous one.
+    fn beside(&self) -> [Vec<u32>; 2] {
+        let len = i64::from(self.len);
+        let place = |steps: i64| {
+            let to = i64::from(self.pos) + steps;
+            let to = if self.repeat && len > 0 {
+                to.rem_euclid(len)
+            } else {
+                to
+            };
+            (0..len).contains(&to).then_some(to as u32)
+        };
+        let [mut before, mut after] = [vec![], vec![]];
+        for steps in 1..=NEIGHBOURS as i64 {
+            for (side, steps) in [(1, steps), (0, -steps)] {
+                // Songs behind this one are gone, or were passed over and did not play.
+                if side == 0 && self.consume {
+                    continue;
+                }
+                let known = |to: &u32| *to == self.pos || before.contains(to) || after.contains(to);
+                if let Some(to) = place(steps).filter(|to| !known(to)) {
+                    [&mut before, &mut after][side].push(to);
+                }
+            }
+        }
+        [before, after]
+    }
+}
+
+/// The ranges, each from its first place to the one after its last, that hold the places `wanted`:
+/// one where they are close together around `pos`, or two where they are at both ends of a queue.
+fn ranges(mut wanted: Vec<u32>, pos: u32) -> Vec<(u32, u32)> {
+    wanted.push(pos);
+    wanted.sort_unstable();
+    let mut ranges: Vec<(u32, u32)> = vec![];
+    for place in wanted {
+        match ranges.last_mut() {
+            // Reading a song more is quicker than asking again.
+            Some((_, end)) if place <= *end + 1 => *end = place + 1,
+            _ => ranges.push((place, place + 1)),
+        }
+    }
+    // The current song is known.
+    ranges.retain(|range| *range != (pos, pos + 1));
+    ranges
+}
+
 /// A connection to MPD.
 struct Mpd<S: Read + Write = TcpStream> {
     client: Client<Tap<S>>,
     /// A volume was part of what MPD said since this was last reset.
     volume_told: Arc<AtomicBool>,
+    /// The songs around the current one, with the order that they were read in.
+    neighbours: Option<(Order, Arc<Neighbours>)>,
+    /// Ids of the songs that played last, latest first, which were in the queue at the version
+    /// with it.
+    played: VecDeque<u32>,
+    played_at: u32,
 }
 
 impl<S: Read + Write> Mpd<S> {
@@ -567,7 +669,91 @@ impl<S: Read + Write> Mpd<S> {
         Ok(Self {
             client: Client::new(tap)?,
             volume_told,
+            neighbours: None,
+            played: VecDeque::new(),
+            played_at: 0,
         })
+    }
+
+    /// The songs around the current one, of which `next` comes next. MPD is asked only when
+    /// `order` is not the one that they were last read in.
+    fn neighbours(
+        &mut self,
+        order: Order,
+        next: Option<&SongInfo>,
+    ) -> Result<Arc<Neighbours>, MpdError> {
+        let last = self.neighbours.as_ref();
+        if let Some((_, known)) = last.filter(|(read, _)| *read == order) {
+            return Ok(Arc::clone(known));
+        }
+        let left = last.map(|(read, _)| *read).filter(|r| r.id != order.id);
+        if let Some(left) = left {
+            self.played.retain(|id| *id != left.id);
+            self.played.push_front(left.id);
+            self.played.truncate(WATCHED);
+            // It was in the queue then.
+            if self.played.len() == 1 {
+                self.played_at = left.version;
+            }
+        }
+        let read = match self.read_neighbours(order, next) {
+            // The queue has changed since the status was read, which the next one tells.
+            Err(MpdError::Server(e)) => {
+                debug!("MPD did not list the songs around the current one: {e}");
+                return Ok(Arc::default());
+            }
+            read => Arc::new(read?),
+        };
+        self.neighbours = Some((order, Arc::clone(&read)));
+        Ok(read)
+    }
+
+    fn read_neighbours(
+        &mut self,
+        order: Order,
+        next: Option<&SongInfo>,
+    ) -> Result<Neighbours, MpdError> {
+        let mut read = Neighbours::default();
+        if order.random {
+            read.after = next
+                .filter(|song| song.id != order.id)
+                .cloned()
+                .into_iter()
+                .collect();
+        } else {
+            let [before, after] = order.beside();
+            let mut songs = vec![];
+            for (start, end) in ranges([&before[..], &after[..]].concat(), order.pos) {
+                songs.extend(self.client.songs(start..end)?);
+            }
+            let at = |place: &u32| -> Option<SongInfo> {
+                let is_there = |song: &&Song| song.place.is_some_and(|p| p.pos == *place);
+                let song = songs.iter().find(is_there)?.clone();
+                Some(SongInfo::from_song(song, 0))
+            };
+            read.after = after.iter().filter_map(at).collect();
+            read.before = (!order.consume).then(|| before.iter().filter_map(at).collect());
+        }
+        if read.before.is_none() {
+            if order.version != self.played_at {
+                self.forget_removed()?;
+                self.played_at = order.version;
+            }
+            read.played = self.played.iter().copied().collect();
+        }
+        Ok(read)
+    }
+
+    /// Drops the songs from `played` that are no longer in the queue.
+    fn forget_removed(&mut self) -> Result<(), MpdError> {
+        for id in std::mem::take(&mut self.played) {
+            match self.client.playlistid(Id(id)) {
+                Ok(Some(_)) => self.played.push_back(id),
+                Ok(None) | Err(MpdError::Server(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Has MPD do what `request` says; `current` is its last polled state.
@@ -586,6 +772,14 @@ impl<S: Read + Write> Mpd<S> {
                 // An output can turn a volume down, which says nothing about the connection.
                 Err(MpdError::Server(e)) => {
                     warn!("MPD did not set the volume: {e}");
+                    Ok(())
+                }
+                result => result,
+            },
+            Request::Song(id) => match client.switch(Id(id)) {
+                // The song can have left the queue in the meantime.
+                Err(MpdError::Server(e)) => {
+                    warn!("MPD did not play the song: {e}");
                     Ok(())
                 }
                 result => result,
@@ -622,10 +816,26 @@ impl<S: Read + Write> Mpd<S> {
             None => None,
         };
 
+        let order = status.song.map(|place| Order {
+            version: status.queue_version,
+            len: status.queue_len,
+            pos: place.pos,
+            id: place.id.0,
+            random: status.random,
+            repeat: status.repeat,
+            consume: status.consume,
+            next: status.nextsong.map(|place| place.id.0),
+        });
+        let neighbours = match order {
+            Some(order) => self.neighbours(order, next.as_ref())?,
+            None => Arc::default(),
+        };
+
         Ok(PlayerState {
             connected: true,
             current,
             next,
+            neighbours,
             state: match status.state {
                 State::Play => PlayState::Playing,
                 State::Pause => PlayState::Paused,
@@ -858,5 +1068,249 @@ mod tests {
         assert!(state.change_key() == louder.change_key());
         louder.volume = Some(40);
         assert!(state.change_key() != louder.change_key());
+    }
+
+    /// The second song of a queue of five.
+    const ORDER: Order = Order {
+        version: 7,
+        len: 5,
+        pos: 1,
+        id: 11,
+        random: false,
+        repeat: false,
+        consume: false,
+        next: Some(12),
+    };
+
+    #[test]
+    fn the_songs_beside_the_current_one_are_those_around_it_in_the_queue() {
+        let beside = |pos, len, repeat, consume| {
+            Order {
+                pos,
+                len,
+                repeat,
+                consume,
+                ..ORDER
+            }
+            .beside()
+        };
+        for (pos, len, repeat, consume, before, after) in [
+            // The first, a middle and the last song.
+            (0, 5, false, false, vec![], vec![1, 2]),
+            (2, 5, false, false, vec![1, 0], vec![3, 4]),
+            (4, 5, false, false, vec![3, 2], vec![]),
+            (3, 5, false, false, vec![2, 1], vec![4]),
+            // With repeat the ends of the queue meet.
+            (0, 9, true, false, vec![8, 7], vec![1, 2]),
+            (8, 9, true, false, vec![7, 6], vec![0, 1]),
+            // In a short queue the next songs come first.
+            (0, 1, true, false, vec![], vec![]),
+            (0, 1, false, false, vec![], vec![]),
+            (1, 2, true, false, vec![], vec![0]),
+            (1, 2, false, false, vec![0], vec![]),
+            (1, 3, true, false, vec![0], vec![2]),
+            (1, 4, true, false, vec![0], vec![2, 3]),
+            // What is before one that leaves the queue did not play.
+            (2, 5, false, true, vec![], vec![3, 4]),
+            (4, 5, true, true, vec![], vec![0, 1]),
+        ] {
+            let expected = [before, after];
+            assert_eq!(beside(pos, len, repeat, consume), expected, "{pos} {len}");
+        }
+        for len in 0..8 {
+            for pos in 0..len {
+                for mode in 0..4 {
+                    let mut places = beside(pos, len, mode & 1 > 0, mode & 2 > 0).concat();
+                    places.push(pos);
+                    let count = places.len();
+                    places.sort_unstable();
+                    places.dedup();
+                    assert_eq!(places.len(), count, "{pos} {len} {mode}");
+                    assert!(places.iter().all(|place| *place < len));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_places_are_read_in_as_few_ranges_as_possible() {
+        assert_eq!(ranges(vec![1, 0, 3, 4], 2), [(0, 5)]);
+        assert_eq!(ranges(vec![1, 2], 0), [(0, 3)]);
+        assert_eq!(ranges(vec![1, 2, 8, 7], 0), [(0, 3), (7, 9)]);
+        assert_eq!(ranges(vec![0, 1], 9), [(0, 2)]);
+        assert_eq!(ranges(vec![], 0), []);
+    }
+
+    /// What MPD answers about its status, with the song at `pos` of a queue of `len`, whose ids
+    /// count on from 10.
+    fn status(version: u32, pos: u32, len: u32, modes: &str) -> String {
+        let id = 10 + pos;
+        let next = if pos + 1 < len {
+            format!("nextsong: {}\nnextsongid: {}\n", pos + 1, id + 1)
+        } else {
+            String::new()
+        };
+        format!(
+            "{modes}playlist: {version}\nplaylistlength: {len}\nstate: play\nsong: {pos}\n\
+             songid: {id}\n{next}OK\n"
+        )
+    }
+
+    /// What MPD answers about the songs at `places`.
+    fn songs(places: std::ops::Range<u32>) -> String {
+        let song = |pos| {
+            format!(
+                "file: {pos}.flac\nTitle: T{pos}\nPos: {pos}\nId: {}\n",
+                10 + pos
+            )
+        };
+        places.map(song).collect::<String>() + "OK\n"
+    }
+
+    /// How many commands ask for the status, which MPD answers at once.
+    const STATUS: usize = 4;
+
+    /// The commands sent, without quotes.
+    fn commands(sent: &Mutex<Vec<u8>>) -> Vec<String> {
+        let sent = std::mem::take(&mut *sent.lock().unwrap());
+        let sent = String::from_utf8(sent).unwrap().replace('"', "");
+        sent.lines().map(str::to_owned).collect()
+    }
+
+    fn ids(songs: &[SongInfo]) -> Vec<u32> {
+        songs.iter().map(|song| song.id).collect()
+    }
+
+    #[test]
+    fn mpd_is_asked_for_the_songs_around_only_when_they_can_have_changed() {
+        let one = |pos: u32| songs(pos..pos + 1);
+        let replies = [
+            &[status(7, 2, 9, ""), one(2), one(3), songs(0..5)][..],
+            &[status(7, 2, 9, ""), one(2), one(3)],
+            // Another song, another queue, and another mode.
+            &[status(7, 3, 9, ""), one(3), one(4), songs(1..6)],
+            &[status(8, 3, 9, ""), one(3), one(4), songs(1..6)],
+            &[status(8, 3, 9, "repeat: 1\n"), one(3), one(4), songs(1..6)],
+            &[status(8, 3, 9, "repeat: 1\n"), one(3), one(4)],
+        ];
+        let all = replies.concat();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let (mut mpd, sent) = mpd(&all, 4096);
+        for (i, replies) in replies.iter().enumerate() {
+            let state = mpd.state().unwrap();
+            let around = if i < 2 {
+                [[11, 10], [13, 14]]
+            } else {
+                [[12, 11], [14, 15]]
+            };
+            let before = state.neighbours.before.as_deref().unwrap();
+            assert_eq!([ids(before), ids(&state.neighbours.after)], around, "{i}");
+            assert_eq!(
+                state.neighbours.after[0].title,
+                format!("T{}", around[1][0] - 10)
+            );
+            let sent = commands(&sent);
+            assert_eq!(sent.len(), STATUS + replies.len() - 1, "{i} {sent:?}");
+            let asked = sent.iter().filter(|line| line.starts_with("playlistinfo"));
+            let range = ["playlistinfo 0:5", "playlistinfo 1:6"][usize::from(i > 1)];
+            assert!(
+                asked.eq([range].iter().take(replies.len() - 3)),
+                "{i} {sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_shuffle_the_next_song_is_known_and_those_that_played() {
+        let random = "random: 1\n";
+        let one = |pos: u32| songs(pos..pos + 1);
+        let gone = "ACK [50@0] {playlistid} No such song\n".to_owned();
+        let replies = [
+            vec![status(7, 5, 9, random), one(5), one(6)],
+            // Song 15 has played. It is in the queue as long as that is the same.
+            vec![status(7, 2, 9, random), one(2), one(3)],
+            vec![status(7, 4, 9, random), one(4), one(5)],
+            // Then one of the two is removed.
+            vec![status(8, 4, 9, random), one(4), one(5), one(2), gone],
+            vec![status(8, 4, 9, random), one(4), one(5)],
+        ];
+        let all = replies.concat();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let (mut mpd, sent) = mpd(&all, 4096);
+        for (replies, (next, played)) in replies.iter().zip([
+            (16, vec![]),
+            (13, vec![15]),
+            (15, vec![12, 15]),
+            (15, vec![12]),
+            (15, vec![12]),
+        ]) {
+            let around = mpd.state().unwrap().neighbours;
+            assert_eq!(ids(&around.after), [next]);
+            assert_eq!((&around.before, &around.played), (&None, &played));
+            let sent = commands(&sent);
+            assert_eq!(sent.len(), STATUS + replies.len() - 1, "{sent:?}");
+            assert!(!sent.iter().any(|line| line.starts_with("playlistinfo")));
+        }
+    }
+
+    #[test]
+    fn songs_removed_after_playing_are_not_in_the_queue_any_more() {
+        let consume = "consume: 1\n";
+        let one = |id: u32| format!("file: {id}.flac\nPos: {}\nId: {id}\nOK\n", id - 10);
+        let gone = "ACK [50@0] {playlistid} No such song\n";
+        let first = status(7, 0, 2, consume);
+        let second = "consume: 1\nplaylist: 8\nplaylistlength: 1\nstate: play\nsong: 0\n\
+                      songid: 11\nOK\n";
+        let last = "file: 11.flac\nPos: 0\nId: 11\nOK\n";
+        let replies = [&first, &one(10), &one(11), &songs(0..2), second, last, gone];
+        let (mut mpd, _) = mpd(&replies, 4096);
+        let around = mpd.state().unwrap().neighbours;
+        assert_eq!((ids(&around.after), &around.before), (vec![11], &None));
+        let around = mpd.state().unwrap().neighbours;
+        assert_eq!(*around, Neighbours::default());
+    }
+
+    #[test]
+    fn a_queue_that_has_just_changed_keeps_the_connection() {
+        let refused = "ACK [2@0] {playlistinfo} Bad song index\n";
+        let (status, one) = (status(7, 0, 9, ""), |pos: u32| songs(pos..pos + 1));
+        let replies = [
+            &status,
+            &one(0),
+            &one(1),
+            refused,
+            &status,
+            &one(0),
+            &one(1),
+            &songs(0..3),
+        ];
+        let (mut mpd, _) = mpd(&replies, 4096);
+        assert_eq!(*mpd.state().unwrap().neighbours, Neighbours::default());
+        // It is asked again.
+        assert_eq!(ids(&mpd.state().unwrap().neighbours.after), [11, 12]);
+    }
+
+    #[test]
+    fn mpd_is_sent_the_song_to_play() {
+        let state = PlayerState::default();
+        let (mut there, sent) = mpd(&["OK\n"], 4096);
+        there.apply(Request::Song(12), &state).unwrap();
+        assert_eq!(commands(&sent), ["playid 12"]);
+        // One that has left the queue says nothing about the connection.
+        let (mut gone, _) = mpd(&["ACK [50@0] {playid} No such song\n"], 4096);
+        assert!(gone.apply(Request::Song(12), &state).is_ok());
+        let (mut lost, _) = mpd(&[], 4096);
+        assert!(lost.apply(Request::Song(12), &state).is_err());
+    }
+
+    #[test]
+    fn a_change_around_the_song_is_shown_at_once() {
+        let state = PlayerState::snapshot(song(100), Duration::ZERO, PlayState::Paused);
+        let mut other = state.clone();
+        other.neighbours = Arc::new(Neighbours {
+            after: vec![song(90)],
+            ..Neighbours::default()
+        });
+        assert!(state.change_key() != other.change_key());
     }
 }

@@ -1,8 +1,9 @@
-//! Where the song is, and how loud, while a seek or a volume is on its way to the player.
+//! Where the song is, and how loud, while a seek or a volume is on its way to the player, and the
+//! songs that play around it.
 
 use std::time::{Duration, Instant};
 
-use crate::player::{Command, PlayState, PlayerState, SongInfo};
+use crate::player::{Command, Origin, PlayState, PlayerState, SongInfo, NEIGHBOURS};
 use crate::ui::{pending_position, SEEK_HOLD};
 
 /// The least time between two volumes sent to the player.
@@ -13,6 +14,8 @@ const VOLUME_STEP: Duration = Duration::from_millis(50);
 const VOLUME_SETTLE: Duration = Duration::from_millis(300);
 const VOLUME_HOLD: Duration = Duration::from_secs(1);
 const VOLUME_ROUNDING: u8 = 1;
+/// Most songs that are remembered of those that played.
+const REMEMBERED: usize = 8;
 
 /// The latest seek and volume for the player, until the player has caught up with them.
 #[derive(Debug, Default)]
@@ -146,10 +149,117 @@ impl Playback {
     }
 }
 
+/// The songs that played while Encore has been running.
+#[derive(Debug, Default)]
+pub struct Played {
+    playing: Option<SongInfo>,
+    /// Those before it, the latest last.
+    before: Vec<SongInfo>,
+}
+
+/// A song beside the current one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Neighbour<'a> {
+    pub song: &'a SongInfo,
+    /// It is in the player's queue, so the player can jump to it.
+    pub queued: bool,
+}
+
+/// The songs on each side of the current one, nearest first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Around<'a> {
+    pub before: Vec<Neighbour<'a>>,
+    pub after: Vec<Neighbour<'a>>,
+}
+
+impl Around<'_> {
+    /// The songs in the order in which they matter: the next one, the previous one, and so on.
+    pub fn songs(&self) -> impl Iterator<Item = &SongInfo> {
+        (0..NEIGHBOURS)
+            .flat_map(|i| [self.after.get(i), self.before.get(i)])
+            .flatten()
+            .map(|neighbour| neighbour.song)
+    }
+}
+
+/// Whether both are the same place in the queue.
+pub fn same_place(a: &SongInfo, b: &SongInfo) -> bool {
+    a.id == b.id && a.file == b.file
+}
+
+impl Played {
+    /// Notes what plays in `state`.
+    pub fn follow(&mut self, state: &PlayerState) {
+        let song = state.current.as_ref();
+        let Some(song) = song.filter(|_| state.state != PlayState::Stopped) else {
+            return;
+        };
+        match &mut self.playing {
+            Some(playing) if same_place(playing, song) => {
+                // Tags and the cover's address can come later than the song.
+                if playing != song {
+                    playing.clone_from(song);
+                }
+            }
+            playing => {
+                let left = playing.replace(song.clone());
+                if self
+                    .before
+                    .last()
+                    .is_some_and(|last| same_place(last, song))
+                {
+                    // Back to the song before.
+                    self.before.pop();
+                } else {
+                    self.before.extend(left);
+                    let over = self.before.len().saturating_sub(REMEMBERED);
+                    self.before.drain(..over);
+                }
+            }
+        }
+    }
+
+    /// The songs around the current one in `state`: those of the queue, and where the queue does
+    /// not tell what was before, those that played. No place in the queue is there twice.
+    pub fn around<'a>(&'a self, state: &'a PlayerState) -> Around<'a> {
+        let Some(current) = &state.current else {
+            return Around::default();
+        };
+        let mut around = Around::default();
+        let mut taken = vec![current];
+        let mut take = |side: &mut Vec<Neighbour<'a>>, song: &'a SongInfo, queued| {
+            if side.len() < NEIGHBOURS && !taken.iter().any(|other| same_place(other, song)) {
+                taken.push(song);
+                side.push(Neighbour { song, queued });
+            }
+        };
+        let neighbours = &state.neighbours;
+        for song in &neighbours.after {
+            take(&mut around.after, song, true);
+        }
+        match &neighbours.before {
+            Some(before) => {
+                for song in before {
+                    take(&mut around.before, song, true);
+                }
+            }
+            None => {
+                for song in self.before.iter().rev() {
+                    let queued = song.origin == Origin::Mpd && neighbours.played.contains(&song.id);
+                    take(&mut around.before, song, queued);
+                }
+            }
+        }
+        around
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::player::Origin;
+    use crate::player::Neighbours;
     use crate::ui::{seek_target, SEEK_STEP};
 
     fn song(id: u32, file: &str) -> SongInfo {
@@ -411,5 +521,139 @@ mod tests {
         assert_eq!(playback.position(&state, now), s(10));
         assert_eq!(playback.volume(&state, now), Some(70));
         assert_eq!(playback.wait(now), Some(ms(400)));
+    }
+
+    /// Song `id` playing, with what the player tells of the songs around it.
+    fn playing(id: u32, neighbours: Neighbours) -> PlayerState {
+        let song = song(id, &format!("{id}.flac"));
+        let mut state = PlayerState::snapshot(song, s(5), PlayState::Playing);
+        state.neighbours = Arc::new(neighbours);
+        state
+    }
+
+    fn named(ids: &[u32]) -> Vec<SongInfo> {
+        ids.iter()
+            .map(|id| song(*id, &format!("{id}.flac")))
+            .collect()
+    }
+
+    /// Ids of the songs on both sides, with those that take no click below zero.
+    fn beside(played: &Played, state: &PlayerState) -> [Vec<i32>; 2] {
+        let around = played.around(state);
+        [around.before, around.after].map(|side| {
+            let id = |n: &Neighbour<'_>| n.song.id as i32 * if n.queued { 1 } else { -1 };
+            side.iter().map(id).collect()
+        })
+    }
+
+    #[test]
+    fn a_queue_tells_the_songs_on_both_sides() {
+        let mut played = Played::default();
+        for id in [30, 31, 20] {
+            played.follow(&playing(id, Neighbours::default()));
+        }
+        let queue = |before: &[u32], after: &[u32]| {
+            let neighbours = Neighbours {
+                before: Some(named(before)),
+                after: named(after),
+                played: vec![],
+            };
+            playing(20, neighbours)
+        };
+        assert_eq!(
+            beside(&played, &queue(&[19, 18], &[21, 22])),
+            [[19, 18], [21, 22]]
+        );
+        // Before the first song of a queue there is none, whatever played earlier.
+        assert_eq!(beside(&played, &queue(&[], &[21])), [vec![], vec![21]]);
+        assert!(beside(&played, &queue(&[], &[])).concat().is_empty());
+        // No place twice.
+        assert_eq!(
+            beside(&played, &queue(&[21, 20], &[21, 20])),
+            [vec![], vec![21]]
+        );
+        let order = queue(&[19, 18], &[21, 22]);
+        let around = played.around(&order);
+        let order: Vec<u32> = around.songs().map(|song| song.id).collect();
+        assert_eq!(order, [21, 19, 22, 18]);
+        assert_eq!(played.around(&PlayerState::default()), Around::default());
+    }
+
+    #[test]
+    fn songs_that_played_are_on_the_left_where_the_queue_does_not_tell() {
+        let mut played = Played::default();
+        let shuffled = |id, next: &[u32], queued: &[u32]| {
+            let neighbours = Neighbours {
+                before: None,
+                after: named(next),
+                played: queued.to_vec(),
+            };
+            playing(id, neighbours)
+        };
+        let mut at = |id, next: &[u32], queued: &[u32]| {
+            let state = shuffled(id, next, queued);
+            played.follow(&state);
+            played.follow(&state);
+            beside(&played, &state)
+        };
+        assert_eq!(at(1, &[5], &[]), [vec![], vec![5]]);
+        assert_eq!(at(5, &[3], &[1]), [vec![1], vec![3]]);
+        // One of them is no longer in the queue, so the player cannot jump to it.
+        assert_eq!(at(3, &[8], &[5]), [vec![5, -1], vec![8]]);
+        assert_eq!(at(8, &[], &[]), [vec![-3, -5], vec![]]);
+        // Back to the song before: the later one is not before it.
+        assert_eq!(at(3, &[8], &[8, 5, 1]), [vec![5, 1], vec![8]]);
+        // The next song has played already.
+        assert_eq!(at(4, &[3], &[3, 5]), [vec![5, -1], vec![3]]);
+    }
+
+    #[test]
+    fn a_player_without_a_queue_takes_no_click_on_the_songs_that_played() {
+        let mut played = Played::default();
+        for id in [1, 2, 3] {
+            let mut state = playing(id, Neighbours::default());
+            let current = state.current.as_mut().unwrap();
+            current.origin = Origin::Mpris { art_url: None };
+            played.follow(&state);
+            // The cover's address comes later.
+            let art_url = Some(format!("file:///{id}.jpg"));
+            state.current.as_mut().unwrap().origin = Origin::Mpris { art_url };
+            played.follow(&state);
+            if id == 3 {
+                assert_eq!(beside(&played, &state), [vec![-2, -1], vec![]]);
+                let around = played.around(&state);
+                let art_url = Some("file:///2.jpg".to_owned());
+                assert_eq!(around.before[0].song.origin, Origin::Mpris { art_url });
+                // MPD has a song with the same id.
+                state.neighbours = Arc::new(Neighbours {
+                    played: vec![2, 1],
+                    ..Neighbours::default()
+                });
+                assert_eq!(beside(&played, &state), [vec![-2, -1], vec![]]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_never_played_is_not_remembered() {
+        let mut played = Played::default();
+        let mut stopped = playing(1, Neighbours::default());
+        stopped.state = PlayState::Stopped;
+        played.follow(&stopped);
+        for id in 2..40 {
+            played.follow(&playing(id, Neighbours::default()));
+            assert!(played.before.len() <= REMEMBERED);
+        }
+        let none = PlayerState::default();
+        played.follow(&none);
+        assert_eq!(
+            beside(&played, &playing(39, Neighbours::default()))[0],
+            [-38, -37]
+        );
+        let mut played = Played::default();
+        played.follow(&stopped);
+        let second = playing(2, Neighbours::default());
+        played.follow(&second);
+        assert!(beside(&played, &second).concat().is_empty());
     }
 }

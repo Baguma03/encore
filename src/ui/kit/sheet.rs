@@ -20,8 +20,8 @@ const CELL_HEIGHT: f32 = 48.0;
 /// Width of an icon's column, and the icons side by side.
 const ICON_CELL: f32 = 69.0;
 const ICON_COLUMNS: usize = 20;
-/// Side of a large cover.
-const SONG: f32 = 240.0;
+/// Height of an empty state.
+const EMPTY: f32 = 240.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -348,39 +348,11 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
     });
 }
 
-/// A song as large as a page shows it, beside one without a cover.
-fn song(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
-    ui.spacing_mut().item_spacing.x = t.px(GAP_XL);
-    ui.horizontal_top(|ui| {
-        for current in [cover, None] {
-            let art = ArtView {
-                current,
-                fade: 1.0,
-                ..Default::default()
-            };
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(t.px(SONG)), Sense::hover());
-            paint_large_cover(ui.painter(), t, rect, &art);
-        }
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = t.px(GAP_S);
-            let long = "Lanterns over water, or what the harbour kept until the morning";
-            let width = ui.available_width();
-            for (text, font, color, rows) in [
-                (long, lead_font(t), t.heading, 3),
-                ("Marlow Fern", lead_line_font(t), t.text, 1),
-                (long, body_font(t), t.body, 1),
-            ] {
-                Clamped::new(ui, text, font, color, rows, Align::Min, width).show(ui);
-            }
-        });
-    });
-}
-
 /// A page without anything to show, with what to do about it and without.
 fn nothing(ui: &mut Ui, t: &PanelTheme) {
     let hint = "Play a song in an app that has media controls, such as a browser.";
     ui.columns_const(|[left, right]| {
-        let height = t.px(SONG);
+        let height = t.px(EMPTY);
         empty_state(
             left,
             t,
@@ -425,10 +397,7 @@ fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &
             });
         }
     });
-    ui.columns_const(|[left, right]| {
-        card(left, t, None, |ui| song(ui, t, cover));
-        nothing(right, t);
-    });
+    nothing(ui, t);
 }
 
 /// Hands the queued events to egui, which the renderer has no way to.

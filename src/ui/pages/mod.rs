@@ -11,8 +11,9 @@ use encore::lyrics::LyricsState;
 
 use super::kit::Icon;
 use super::ArtView;
+use crate::app::playback::Around;
 use crate::app::settings::{Change, Settings};
-use crate::art::Thumb;
+use crate::art::Cover;
 use crate::config::Config;
 use crate::layout::Layout;
 use crate::player::{Command, PlayerState};
@@ -94,6 +95,8 @@ pub enum Choice {
     Playback(Command),
     /// Set the player's volume to this many percent.
     Volume(u8),
+    /// Play the song of the queue that has this id.
+    PlaySong(u32),
     /// Change a setting of the display.
     Set(Change),
     /// Close the window.
@@ -115,6 +118,7 @@ pub struct Env<'a> {
     /// The song file that the art shown belongs to.
     pub art_file: Option<&'a str>,
     pub art: ArtView<'a>,
-    /// Cover of a queued song, possibly not of the next one yet.
-    pub next_cover: Option<&'a Thumb>,
+    /// The songs beside the current one, and the covers loaded for them.
+    pub around: &'a Around<'a>,
+    pub covers: &'a [Cover],
 }

@@ -2,7 +2,7 @@
 //! where there is none, opaque with the cover in it, the faint steps on it, and the fill of the main
 //! controls.
 
-use egui::epaint::{CornerRadius, RectShape, Shadow};
+use egui::epaint::{CornerRadius, Mesh, RectShape, Shadow, Vertex, WHITE_UV};
 use egui::{
     Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
     TextureHandle, TextureId, TextureOptions, Vec2,
@@ -108,6 +108,41 @@ impl<'a> Material<'a> {
         shapes.push(RectShape::stroke(rect, radius, edge, StrokeKind::Inside).into());
         Shape::Vec(shapes)
     }
+
+    /// The face of what floats over `panel`, which has a base of this material: solid, with the look
+    /// that the panel has there, and `step`, a translucent colour, on it. `around` is its outline,
+    /// as for [`filled`].
+    pub fn face(
+        &self,
+        t: &PanelTheme,
+        panel: Rect,
+        around: &[Pos2],
+        step: Color32,
+        soft: f32,
+    ) -> Shape {
+        let plain = |color: &dyn Fn(Pos2) -> Color32| {
+            let white = TextureId::default();
+            Shape::mesh(filled(white, around, soft, |i| {
+                (WHITE_UV, color(around[i]))
+            }))
+        };
+        let mut shapes = vec![plain(&|_| t.base)];
+        if let Some(glass) = self.glass {
+            let part = glass.behind(panel);
+            let behind = filled(glass.texture, around, soft, |i| {
+                let at = (around[i] - panel.min) / panel.size();
+                (part.lerp_inside(at), Color32::WHITE)
+            });
+            shapes.push(Shape::mesh(behind));
+        }
+        let tint = with_alpha(t.base, t.tint());
+        shapes.push(plain(&|at| {
+            let down = (at.y - panel.top()) / panel.height();
+            let foot = with_alpha(t.foot, FOOT * down.clamp(0.0, 1.0));
+            tint.blend(foot).blend(step)
+        }));
+        Shape::Vec(shapes)
+    }
 }
 
 /// The cover `art` in the base over `rect`, below its tint, with `opacity` over what is there: its
@@ -145,9 +180,43 @@ fn strength(art: &ArtTextures) -> f32 {
     lerp(DARK_COVER, MOST_COVER, share.sqrt())
 }
 
+/// A convex shape filled with a texture, with edges as `soft` as a pixel is wide. The outline
+/// `around` goes clockwise from its left end along the top and back along the bottom, with as many
+/// points on both, each above its counterpart. `look` gives each its place in the texture and its
+/// colour.
+pub fn filled(
+    texture: TextureId,
+    around: &[Pos2],
+    soft: f32,
+    look: impl Fn(usize) -> (Pos2, Color32),
+) -> Mesh {
+    let n = around.len();
+    let mut mesh = Mesh::with_texture(texture);
+    for (i, at) in around.iter().enumerate() {
+        let way = (around[(i + 1) % n] - around[(i + n - 1) % n]).normalized();
+        let out = Vec2::new(way.y, -way.x) * soft / 2.0;
+        let (uv, color) = look(i);
+        for (pos, color) in [(*at - out, color), (*at + out, Color32::TRANSPARENT)] {
+            mesh.vertices.push(Vertex { pos, uv, color });
+        }
+    }
+    let [inner, outer] = [|i: usize| 2 * i as u32, |i: usize| 2 * i as u32 + 1];
+    for i in 0..n {
+        let next = (i + 1) % n;
+        mesh.add_triangle(inner(i), outer(i), outer(next));
+        mesh.add_triangle(inner(i), outer(next), inner(next));
+    }
+    for top in 0..n / 2 - 1 {
+        let bottom = n - 1 - top;
+        mesh.add_triangle(inner(top), inner(top + 1), inner(bottom));
+        mesh.add_triangle(inner(top + 1), inner(bottom), inner(bottom - 1));
+    }
+    mesh
+}
+
 /// The part of an image of size `image` that fills an area of size `target` without being
 /// distorted.
-pub(super) fn crop(image: Vec2, target: Vec2) -> Rect {
+pub fn crop(image: Vec2, target: Vec2) -> Rect {
     let cover = cover_rect(image, Rect::from_min_size(Pos2::ZERO, target));
     Rect::from_center_size(FULL_UV.center(), target / cover.size())
 }
@@ -636,5 +705,55 @@ mod tests {
             "{uv:?}"
         );
         assert!((uv.width() - 1.0).abs() < 1e-6 && uv.center() == FULL_UV.center());
+    }
+
+    #[test]
+    fn what_floats_over_a_panel_is_solid_and_looks_like_it() {
+        let t = PanelTheme::default();
+        let panel = Rect::from_min_size(Pos2::new(300.0, 100.0), Vec2::new(900.0, 700.0));
+        let glass = Pane {
+            texture: TextureId::User(3),
+            over: Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)),
+        };
+        let material = Material::default().over(Some(glass));
+        let place = Rect::from_min_size(Pos2::new(400.0, 200.0), Vec2::new(200.0, 300.0));
+        let around = [
+            place.left_top(),
+            place.right_top(),
+            place.right_bottom(),
+            place.left_bottom(),
+        ];
+        let Shape::Vec(layers) = material.face(&t, panel, &around, t.step, 1.0) else {
+            panic!("one shape for each layer");
+        };
+        let layers = layers.iter().map(|layer| match layer {
+            Shape::Mesh(mesh) => mesh,
+            _ => panic!("a mesh"),
+        });
+        let [solid, behind, tint] = layers.collect::<Vec<_>>()[..] else {
+            panic!("three layers");
+        };
+        // Nothing shows through but at the soft edge around it.
+        for pair in solid.vertices.chunks(2) {
+            assert_eq!((pair[0].color, pair[1].color.a()), (t.base, 0));
+        }
+        let area = |i: &[u32]| {
+            let [a, b, c] = [0, 1, 2].map(|k| solid.vertices[i[k] as usize].pos);
+            let [b, c] = [b - a, c - a];
+            (b.x * c.y - b.y * c.x).abs() / 2.0
+        };
+        let all: f32 = solid.indices.chunks(3).map(area).sum();
+        assert!(
+            all >= place.area() && all < place.expand(1.0).area(),
+            "{all}"
+        );
+        // The glass is the part behind it.
+        for (at, vertex) in around.iter().zip(behind.vertices.iter().step_by(2)) {
+            let expected = glass.behind(Rect::from_min_max(*at, *at)).min;
+            assert!((vertex.uv - expected).length() < 1e-4, "{at}");
+        }
+        // The tint hides as much of it as that of the panel, or more with the step on it.
+        let hides = f32::from(tint.vertices[0].color.a()) / 255.0;
+        assert!(hides >= t.tint() && hides < 0.95, "{hides}");
     }
 }

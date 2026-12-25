@@ -27,7 +27,7 @@ use crate::ui::toasts::{self, Clicked, Progress, Toast, Toasts};
 use crate::ui::window::{close_slider, AppWindow, Choice, MenuButton, Playing};
 use crate::ui::{self, seek_target, ArtView, ColourSource, SongLyrics, View, SEEK_STEP};
 use keys::{Action, Keys, Open, Press};
-use playback::Playback;
+use playback::{Playback, Played};
 use settings::{Change, Effect, Settings};
 
 const PLAYING_FRAME: Duration = Duration::from_millis(33);
@@ -180,6 +180,7 @@ pub struct App {
     menu_button: MenuButton,
     lyrics_panel: Option<LyricsPanel>,
     playback: Playback,
+    played: Played,
 }
 
 impl App {
@@ -256,6 +257,7 @@ impl App {
             menu_button: MenuButton::default(),
             lyrics_panel: None,
             playback: Playback::default(),
+            played: Played::default(),
         }
     }
 
@@ -314,6 +316,7 @@ impl App {
                 self.playback.set_volume(percent, state, Instant::now());
                 self.send_volume();
             }
+            Action::PlaySong(id) => self.player.play_song(id),
             Action::SeekBack | Action::SeekForward => {
                 if let Some(song) = &state.current {
                     let from = self.position(state);
@@ -704,6 +707,7 @@ impl App {
         position: Duration,
         volume: Option<u8>,
     ) -> Option<Choice> {
+        let around = self.played.around(state);
         let env = pages::Env {
             config: &self.config,
             player: state,
@@ -714,7 +718,8 @@ impl App {
             fullscreen: self.fullscreen,
             art_file: self.art.current().map(|art| art.song_file.as_str()),
             art: self.art_view(),
-            next_cover: self.art.next_cover(),
+            around: &around,
+            covers: self.art.covers(),
         };
         let playing = Playing {
             position,
@@ -744,6 +749,7 @@ impl eframe::App for App {
         }
         let state = self.player.state();
         self.track_marks(&state);
+        self.played.follow(&state);
         let effect = self.settings.poll_fonts();
         self.finish(&ctx, effect);
         self.handle_keys(&ctx, &state);
@@ -778,6 +784,12 @@ impl eframe::App for App {
             .follow(&ctx, frame.wgpu_render_state(), &theme, over);
         let volume = self.playback.volume(&state, Instant::now());
         let choice = self.show_window(&ctx, &theme, &state, &lyrics.state, position, volume);
+        // After the cards have been drawn, as one that leaves takes its cover along.
+        let around = self.played.around(&state);
+        match self.window.cover_side(&ctx, &theme) {
+            Some(side) => self.art.want_covers(around.songs(), side),
+            None => self.art.want_covers(std::iter::empty(), 0),
+        }
         if let Some(choice) = choice {
             self.run_action(&ctx, keys::chosen(choice), &state);
         }

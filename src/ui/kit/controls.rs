@@ -6,19 +6,19 @@ use egui::emath::GuiRounding;
 use egui::epaint::RectShape;
 use egui::{
     Align2, Color32, CursorIcon, FontId, Frame, Id, Painter, Pos2, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, TextEdit, TextureHandle, Ui, Vec2,
+    Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 
 use super::super::panel_theme::PanelTheme;
 use super::super::scheme::Ink;
 use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
-use super::super::{font_light, with_alpha, ArtView};
+use super::super::{font_light, with_alpha};
 use super::surface::crop;
 use super::{
     body_font, control_font, fill_accent, margin, raised, shadow, wrapping, Icon, ACTION_HEIGHT,
-    CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
+    CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
 };
-use crate::art::ArtTextures;
+use crate::art::{ArtTextures, NO_COVER};
 
 /// How long a control takes to show that it is hovered, pressed or selected, in seconds.
 pub const EASE: f32 = 0.12;
@@ -41,8 +41,8 @@ const SWITCH: Vec2 = Vec2::new(40.0, 24.0);
 const INSET: f32 = 3.0;
 /// Room between a control and the ring around it while it has the keyboard, and the ring's
 /// thickness.
-const FOCUS_GAP: f32 = 2.0;
-const FOCUS_STROKE: f32 = 1.5;
+pub const FOCUS_GAP: f32 = 2.0;
+pub const FOCUS_STROKE: f32 = 1.5;
 /// Size of the text on a key cap, the cap's height, which is its least width too, the room beside
 /// its text, its corner radius and the room at both sides of what joins two caps.
 const CAP_TEXT: f32 = 13.0;
@@ -78,10 +78,6 @@ const HANDLE: f32 = 7.0;
 const LEVEL_TRACK: f32 = 4.0;
 /// Corner radius of a small cover.
 const COVER_RADIUS: f32 = 8.0;
-/// Opacity of 255 of a large cover's shadow, in dark and in light panels.
-const COVER_SHADOW: [f32; 2] = [110.0, 60.0];
-/// Side of the note in place of a large cover, relative to the cover's.
-const LARGE_NOTE: f32 = 0.16;
 
 fn sense(enabled: bool) -> Sense {
     if enabled {
@@ -669,60 +665,16 @@ pub fn seek_bar(
 /// Paints a small copy of a song's `cover` over the square `rect`, or a note on a quiet square for
 /// a song without one.
 pub fn paint_cover(painter: &Painter, t: &PanelTheme, rect: Rect, cover: Option<&ArtTextures>) {
-    // One grey pixel stands for a cover that a song does not have; its small copy is larger.
-    let cover = cover.filter(|art| art.cover.size() != [1, 1]);
-    paint_thumb(painter, t, rect, cover.map(|art| &art.small));
-}
-
-/// As [`paint_cover`], from the `picture` of a song that has no other art loaded.
-pub fn paint_thumb(painter: &Painter, t: &PanelTheme, rect: Rect, picture: Option<&TextureHandle>) {
     let radius = t.px(COVER_RADIUS);
-    if !paint_picture(painter, rect, radius, picture) {
+    // The small copy of a missing cover is larger than the pixel that stands for it.
+    let Some(cover) = cover.filter(|art| art.cover.size() != NO_COVER) else {
         painter.rect_filled(rect, radius, t.layer(14));
         Icon::Song.paint(painter, icon_place(t, rect), t.muted);
-    }
-}
-
-/// Paints the cover of `art` large over the square `rect`, with its cross-fade from the song
-/// before, or a large note for a song without one.
-pub fn paint_large_cover(painter: &Painter, t: &PanelTheme, rect: Rect, art: &ArtView<'_>) {
-    let radius = t.px(CARD_RADIUS);
-    let [dark, light] = COVER_SHADOW;
-    let alpha = lerp(dark, light, t.light).round() as u8;
-    painter.add(shadow(t, 10.0, 24.0, alpha).as_shape(rect, radius));
-    let paint = |painter: &Painter, art: Option<&ArtTextures>| {
-        if !paint_picture(painter, rect, radius, art.map(|art| &art.cover)) {
-            // It lies on its own shadow and, as the covers fade, on another one.
-            painter.extend(raised(t, rect, radius, t.card));
-            let side = Vec2::splat((LARGE_NOTE * rect.width()).round_ui());
-            let place = Rect::from_center_size(rect.center(), side);
-            Icon::Song.paint(painter, place, t.muted);
-        }
+        return;
     };
-    let previous = art.previous.filter(|_| art.fade < 1.0);
-    let mut painter = painter.clone();
-    if previous.is_some() {
-        paint(&painter, previous);
-        painter.multiply_opacity(art.fade);
-    }
-    paint(&painter, art.current);
-}
-
-/// Paints `picture` over `rect`, cropped to its shape, and returns whether there is one.
-fn paint_picture(
-    painter: &Painter,
-    rect: Rect,
-    radius: f32,
-    picture: Option<&TextureHandle>,
-) -> bool {
-    // One grey pixel stands for a cover that a song does not have.
-    let Some(picture) = picture.filter(|picture| picture.size() != [1, 1]) else {
-        return false;
-    };
-    let uv = crop(picture.size_vec2(), rect.size());
+    let uv = crop(cover.small.size_vec2(), rect.size());
     let shape = RectShape::filled(rect, radius, Color32::WHITE);
-    painter.add(shape.with_texture(picture.id(), uv));
-    true
+    painter.add(shape.with_texture(cover.small.id(), uv));
 }
 
 /// A square button that floats over the display, laid over `rect`. It never has the keyboard.
