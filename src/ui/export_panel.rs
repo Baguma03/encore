@@ -2073,8 +2073,8 @@ mod snapshot {
     use encore::lyrics::lrc::parse_lrc;
 
     use super::*;
-    use crate::export::render::Renderer;
     use crate::player::{Origin, PlayState, PlayerState};
+    use crate::ui::kit::{Glass, Screen};
     use crate::ui::panel_theme::{is_light, theme_named};
     use crate::ui::toasts::{Progress, Toast, Toasts};
     use crate::ui::{classic, ArtView, View};
@@ -2203,7 +2203,8 @@ mod snapshot {
         let frame = frame.unwrap_or_else(|_| "1920x1080".into());
         let (w, h) = frame.split_once('x').expect("<width>x<height>");
         let (w, h): (u32, u32) = (w.parse().expect("width"), h.parse().expect("height"));
-        let mut r = Renderer::new([w, h]).expect("renderer");
+        let r = Screen::new([w, h]);
+        let (gpu, mut glass) = (r.state(), Glass::default());
         if let Ok(entry) = std::env::var("ENCORE_EXPORT_PANEL_DISPLAY_FONT") {
             let spec = crate::ui::fonts::FontSpec::parse(&entry, None);
             let font = crate::ui::fonts::resolve(&spec).expect("display font");
@@ -2229,43 +2230,38 @@ mod snapshot {
         let light = is_light(theme_named("ENCORE_EXPORT_PANEL_THEME"), &art);
         let window = Vec2::new(w as f32, h as f32);
         let theme = material.theme(light, window);
-        let mut pixels = Vec::new();
         for i in 0..15 {
-            let px = r
-                .render_frame(f64::from(i) / 30.0, 1.0 / 30.0, |ui| {
-                    let view = View {
-                        player: &player,
-                        art,
-                        next_cover: None,
-                        artist_bg: false,
-                        show_clock: true,
-                        lyrics_enabled: true,
-                        lyrics: lyrics.clone(),
-                        singers: None,
-                        notes: None,
-                        notes_missing: false,
-                        now: chrono::Local::now(),
-                        capture: false,
-                        motion: false,
-                        tint,
-                        skip_buttons: true,
-                        lyrics_align: LyricsAlign::Right,
-                        lyrics_flow: LyricsFlow::Stacked,
-                        lyrics_writing: LyricsWriting::Ahead,
-                        sizes: Default::default(),
-                        up_next_size: 1.0,
-                    };
-                    classic::draw(ui, &view);
-                    let ctx = ui.ctx().clone();
-                    panel.show(&ctx, &theme, &material, &mut formats, &mut quality);
-                    toasts.show(&ctx, &theme, None, Some(&progress));
-                })
-                .expect("frame");
-            pixels = px.to_vec();
+            r.frame(f64::from(i) / 30.0, |ui| {
+                let view = View {
+                    player: &player,
+                    art,
+                    next_cover: None,
+                    artist_bg: false,
+                    show_clock: true,
+                    lyrics_enabled: true,
+                    lyrics: lyrics.clone(),
+                    singers: None,
+                    notes: None,
+                    notes_missing: false,
+                    now: chrono::Local::now(),
+                    capture: false,
+                    motion: false,
+                    tint,
+                    skip_buttons: true,
+                    lyrics_align: LyricsAlign::Right,
+                    lyrics_flow: LyricsFlow::Stacked,
+                    lyrics_writing: LyricsWriting::Ahead,
+                    sizes: Default::default(),
+                    up_next_size: 1.0,
+                };
+                classic::draw(ui, &view);
+                let ctx = ui.ctx().clone();
+                glass.follow(&ctx, Some(&gpu), &theme, true);
+                let material = material.over(glass.pane());
+                panel.show(&ctx, &theme, &material, &mut formats, &mut quality);
+                toasts.show(&ctx, &theme, None, Some(&progress));
+            });
         }
-        image::RgbaImage::from_raw(w, h, pixels)
-            .expect("image")
-            .save(&out)
-            .expect("save");
+        r.picture().save(&out).expect("save");
     }
 }

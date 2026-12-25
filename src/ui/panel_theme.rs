@@ -1,9 +1,8 @@
 //! Colours and scale of the panels drawn over the layouts (the app window, the clip export panel,
-//! the lyrics manager, the notifications): opaque surfaces in a few steps of lightness, tinted with
-//! the cover's hue, dark or light, with the cover's colour as the accent. Without a cover, or with
-//! album colours off, they are neutral grey.
+//! the lyrics manager, the notifications): glass with an almost opaque tint in the hue of the cover, and
+//! faint steps of lightness on it, dark or light, with the cover's colour as the accent. Without a
+//! cover, or with album colours off, they are neutral grey.
 
-use std::ops::RangeInclusive;
 use std::time::Instant;
 
 use egui::emath::GuiRounding;
@@ -16,28 +15,33 @@ use crate::art::ART_FADE;
 use crate::config::WindowTheme;
 
 /// Opacity of the gradient to the foot's colour at the bottom of the base.
-pub const FOOT: f32 = 0.5;
+pub const FOOT: f32 = 0.2;
 
-/// The brightest grey that a cover's texture reads as under the tint of dark panels.
-pub const BRIGHTEST_TEXEL: u8 = 100;
+/// The brightest grey that shows through the tint of dark panels, and the darkest one through that of
+/// light ones.
+pub const BRIGHTEST_TEXEL: u8 = 150;
+pub const DARKEST_TEXEL: u8 = 160;
+
+/// Opacity of the tint. The light of the display is only just felt through it, and the faint steps
+/// on it stay visible.
+const TINT: f32 = 0.86;
+
+/// Contrast of a step with what it lies on, over a middle tone, so faint that the two look like one
+/// surface at first.
+const STEP_CONTRAST: f32 = 1.085;
+/// The most opacity of the white that a step is made of, of 255.
+const MOST_STEP: u8 = 128;
 
 /// What sets dark and light panels apart. Lightness and saturation are those of HSL.
 struct Mode {
-    /// Lightness of the levels: the base at its top and at its foot, the lists and text boxes let
-    /// into a card, the cards, and the controls on them.
+    /// Lightness of the tint at the top and at the foot of a panel.
     base: f32,
     foot: f32,
-    recess: f32,
-    card: f32,
-    control: f32,
-    /// Saturation of the base at its top, of its foot and of the other levels, for a cover full of
-    /// colour.
+    /// Saturation of both, and of other dark tones, for a cover full of colour.
     base_saturation: f32,
     foot_saturation: f32,
     saturation: f32,
-    /// Opacity of the base's colour over the cover, and the darkest and the lightest grey that the
-    /// cover's texture can have under it.
-    tint: f32,
+    /// The darkest and the lightest grey of what is behind the tint.
     texels: [u8; 2],
     /// Weight of the heading colour in each text role, the rest being the card.
     text: f32,
@@ -50,21 +54,15 @@ struct Mode {
     accent_saturation: f32,
     /// Contrast of the accent, a fill under text and a colour of its own.
     accent_contrast: f32,
-    /// How much lighter the other end of the accent's gradient is, or darker.
-    accent_step: f32,
     warning: Color32,
 }
 
 const DARK: Mode = Mode {
-    base: 0.085,
-    foot: 0.1,
-    recess: 0.115,
-    card: 0.16,
-    control: 0.19,
-    base_saturation: 0.55,
-    foot_saturation: 0.85,
+    base: 0.145,
+    foot: 0.12,
+    base_saturation: 0.38,
+    foot_saturation: 0.6,
     saturation: 0.48,
-    tint: 0.62,
     texels: [0, BRIGHTEST_TEXEL],
     text: 0.9,
     body: 0.79,
@@ -73,21 +71,16 @@ const DARK: Mode = Mode {
     accent: [0.92, 0.68],
     accent_saturation: 0.85,
     accent_contrast: 6.0,
-    accent_step: 0.07,
     warning: Color32::from_rgb(240, 190, 100),
 };
 
 const LIGHT: Mode = Mode {
-    base: 0.91,
-    foot: 0.89,
-    recess: 0.93,
-    card: 0.955,
-    control: 0.985,
-    base_saturation: 0.35,
-    foot_saturation: 0.75,
+    base: 0.9,
+    foot: 0.88,
+    base_saturation: 0.5,
+    foot_saturation: 0.7,
     saturation: 0.6,
-    tint: 0.84,
-    texels: [0, 255],
+    texels: [DARKEST_TEXEL, 255],
     text: 0.92,
     body: 0.82,
     muted: 0.66,
@@ -95,7 +88,6 @@ const LIGHT: Mode = Mode {
     accent: [0.2, 0.42],
     accent_saturation: 0.85,
     accent_contrast: 4.5,
-    accent_step: -0.07,
     warning: Color32::from_rgb(170, 84, 0),
 };
 
@@ -108,12 +100,6 @@ const VIVID_FULL: f32 = 0.5;
 /// it that the accent has at least, for a cover whose average is dull.
 const LEAD_SATURATION: f32 = 0.18;
 const LEAD_SHARE: f32 = 0.3;
-/// How far the hues of the accent's two tones are apart, in degrees.
-const ACCENT_TURN: f32 = 14.0;
-/// The hues from orange to yellow, and the turn of the lighter tone for them: towards red, since
-/// further on it would be a lemon yellow.
-const WARM_HUES: RangeInclusive<f32> = 20.0..=70.0;
-const WARM_TURN: f32 = -10.0;
 
 /// WCAG contrast ratios each role keeps against every surface it can be on.
 const HEADING_CONTRAST: f32 = 9.0;
@@ -126,27 +112,30 @@ const ON_ACCENT_CONTRAST: f32 = 4.5;
 /// Text of a control that cannot be used, against the control's fill.
 const DISABLED_CONTRAST: f32 = 3.0;
 
-/// How far the fill of a disabled control is from the card to the controls that can be used, in dark
-/// panels, and the weight of the heading colour in it in light ones, the rest being the card.
+/// How much of a step the fill of a disabled control is in dark panels, and the opacity of the heading
+/// colour that it is in light ones.
 const DISABLED_STEP: f32 = 0.5;
 const DISABLED_WEIGHT: f32 = 0.08;
-/// Weight of the heading colour when the control is selected or a primary button, in dark and in
-/// light panels.
+/// Opacity of the heading colour when the control is selected or a primary button, in dark and in light
+/// panels.
 const DISABLED_ON_WEIGHT: [f32; 2] = [0.07, 0.14];
-/// Weight of the accent in a selection in dark panels, the rest being the controls' level.
-const SELECTED_WEIGHT: f32 = 0.09;
-/// Lightness of a selection in light panels, and its saturation for a cover full of colour: level
-/// with the base, and more of the cover's hue than any other level has.
-const SELECTED_LIGHTNESS: f32 = 0.9;
-const SELECTED_SATURATION: f32 = 0.8;
-/// Weights in a control under the pointer: of the accent in one filled with a level, in dark and in
-/// light panels, and of [`glare`] in one filled with the accent.
-const LIT_WEIGHT: [f32; 2] = [0.05, 0.12];
+/// Weight of the accent in a selection, the rest being the panel, in dark and in light panels.
+const SELECTED_WEIGHT: [f32; 2] = [0.12, 0.13];
+/// Weight of the accent in a control under the pointer that is filled with a level, in dark and in
+/// light panels.
+const LIT_WEIGHT: [f32; 2] = [0.05, 0.1];
+/// Weight of white in the accent under the pointer, and of black in it while it is pressed.
 const LIT_ACCENT_WEIGHT: f32 = 0.12;
-/// The steps of lightness in which the cards and controls of dark panels get darker for the texts
-/// on them, and how many there are at most.
+/// The steps of lightness in which the tint of dark panels gets darker for the texts on them, and
+/// how many there are at most.
 const LEVEL_STEP: f32 = 0.002;
-const LEVEL_STEPS: u8 = 8;
+const LEVEL_STEPS: u8 = 25;
+/// The steps in which the accent of light panels gets darker for the white text on it.
+const ACCENT_STEP: f32 = 0.03;
+/// Opacity of the edge around what rests on a panel.
+const STEP_EDGE: f32 = 0.06;
+/// Lightness of the scrim.
+const SCRIM_LIGHTNESS: f32 = 0.05;
 /// Weight of white in the top edge of a surface, in dark and in light panels.
 const EDGE_WEIGHT: [f32; 2] = [0.08, 0.7];
 
@@ -154,17 +143,21 @@ const EDGE_WEIGHT: [f32; 2] = [0.08, 0.7];
 const REFERENCE: Vec2 = Vec2::new(1920.0, 1080.0);
 const MAX_SCALE: f32 = 2.0;
 
-/// Colour roles shared by every panel, all opaque; translucent layers come from
+/// Colour roles shared by every panel, all opaque but for `step`; other translucent layers come from
 /// [`PanelTheme::layer`] and [`PanelTheme::wash`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelTheme {
     /// Dims the layout behind a panel; each panel applies its own opacity.
     pub scrim: Color32,
-    /// The levels from the lowest up: the tint of a window's base at its top and at its foot, the
-    /// lists and text boxes let into a card, the cards and notifications, and the controls.
+    /// The tint of a window's glass at its top and at its foot.
     pub base: Color32,
     pub foot: Color32,
-    pub recess: Color32,
+    /// The translucent fill of what rests on a panel, or on something that does: it is a faint step
+    /// lighter than what it lies on, wherever that is.
+    pub step: Color32,
+    /// What the glass looks like over a middle tone with one step on it, and with two: the fill of
+    /// what floats by itself, such as notifications, and of what floats above that. What rests on a
+    /// panel has the translucent `step` instead, as the glass is not the same everywhere.
     pub card: Color32,
     pub control: Color32,
     /// Fill of what is selected in a list: a search result, the current lyrics, a clip's lines.
@@ -181,9 +174,7 @@ pub struct PanelTheme {
     pub outline: Color32,
     /// Selected chips, slider fills and handles, and text of the current item.
     pub accent: Color32,
-    /// The accent's gradient from top to bottom; one of the two is `accent`.
-    pub accent_tones: [Color32; 2],
-    /// Text and icons on `accent` and its gradient.
+    /// Text and icons on `accent`.
     pub on_accent: Color32,
     /// Warnings, such as a range that cannot be exported.
     pub warning: Color32,
@@ -204,8 +195,8 @@ impl Default for PanelTheme {
 impl PanelTheme {
     /// The `light` or dark theme for a `cover` with this scheme and this leading colour, or the
     /// neutral one without a cover, in a window of size `window`. The hue is that of the leading
-    /// colour, as the average of a cover of several colours is a colour it does not have; the
-    /// levels are as saturated as the average.
+    /// colour, as the average of a cover of several colours is a colour it does not have, and so is
+    /// the saturation of the tint: an average can be grey where the cover is full of colour.
     pub fn new(cover: Option<(&Scheme, Color32)>, light: bool, window: Vec2) -> Self {
         let (mode, mode_light) = if light { (&LIGHT, 1.0) } else { (&DARK, 0.0) };
         let [average_hue, s, _] = cover.map_or([0.0; 3], |(scheme, _)| to_hsl(scheme.primary));
@@ -215,24 +206,59 @@ impl PanelTheme {
         });
         let vivid = vividness(s);
         let level = |lightness, saturation: f32| from_hsl([h, vivid * saturation, lightness]);
-        let base = level(mode.base, mode.base_saturation);
-        let foot = level(mode.foot, mode.foot_saturation);
-        let recess = level(mode.recess, mode.saturation);
+        let tint_vivid = cover
+            .filter(|_| lead.is_some())
+            .map_or(vivid, |(_, lead)| vividness(tinge(lead)));
+        let [darkest, lightest] = mode.texels.map(u16::from);
+        let middle = Color32::from_gray(((darkest + lightest) / 2) as u8);
+        let steps =
+            |under: Color32, step: Color32| [under.blend(step), under.blend(step).blend(step)];
         // No accent takes a control under the pointer further than this.
         let lit = |control| mix(glare(mode_light), control, LIT_WEIGHT[usize::from(light)]);
-        // Yellows and greens are so bright for their lightness that headings, which can be no more
-        // than white, read only on slightly darker controls. The cards keep their distance.
-        let raised = |step: u8| {
-            let darker = LEVEL_STEP * f32::from(step);
-            [mode.card, mode.control].map(|l| level(l - darker, mode.saturation))
+        // Every surface that text can be on with this tint.
+        let surfaces = |[base, foot]: [Color32; 2]| {
+            let step = step_on(mix(base, middle, TINT));
+            base_range(base, foot, mode)
+                .into_iter()
+                .flat_map(move |under| {
+                    let [one, two] = steps(under, step);
+                    [under, one, two, lit(two)]
+                })
         };
-        let [mut card, mut control] = raised(0);
+        let by_luminance = |a: &Color32, b: &Color32| luminance(*a).total_cmp(&luminance(*b));
+        // Text is lighter than every surface of dark panels and darker than every one of light
+        // ones, so what reads on the nearest surface reads on all.
+        let nearest = |tints| {
+            let surfaces = surfaces(tints);
+            let nearest = if light {
+                surfaces.min_by(by_luminance)
+            } else {
+                surfaces.max_by(by_luminance)
+            };
+            nearest.unwrap_or(Color32::GRAY)
+        };
+        // Yellows and greens are so bright for their lightness that headings, which can be no more
+        // than white, read only on a slightly darker tint.
+        let tints = |step: u8| {
+            let darker = LEVEL_STEP * f32::from(step);
+            [
+                (mode.base, mode.base_saturation),
+                (mode.foot, mode.foot_saturation),
+            ]
+            .map(|(lightness, s)| from_hsl([h, tint_vivid * s, lightness - darker]))
+        };
+        let mut tinted = tints(0);
         for step in 1..=LEVEL_STEPS {
-            if light || contrast(Color32::WHITE, lit(control)) >= HEADING_CONTRAST {
+            if light || contrast(Color32::WHITE, nearest(tinted)) >= HEADING_CONTRAST {
                 break;
             }
-            [card, control] = raised(step);
+            tinted = tints(step);
         }
+        let [base, foot] = tinted;
+        let nearest = nearest(tinted);
+        let panel = mix(base, middle, TINT);
+        let step = step_on(panel);
+        let [card, control] = steps(panel, step);
 
         let on_dark = cover.map_or(Color32::WHITE, |(scheme, _)| match lead {
             Some([hue, _]) => {
@@ -242,21 +268,10 @@ impl PanelTheme {
             None => scheme.text,
         });
         let heading = if light { level(0.13, 0.5) } else { on_dark };
-        // Text is lighter than every surface of dark panels and darker than every one of light
-        // ones, so what reads on the nearest surface reads on all.
-        let mut surfaces = base_range(base, foot, mode).to_vec();
-        surfaces.extend([recess, card, control, lit(control)]);
-        let by_luminance = |a: &Color32, b: &Color32| luminance(*a).total_cmp(&luminance(*b));
-        let nearest = if light {
-            surfaces.into_iter().min_by(by_luminance)
-        } else {
-            surfaces.into_iter().max_by(by_luminance)
-        };
-        let nearest = nearest.unwrap_or(card);
         let heading = ensure_contrast(heading, nearest, HEADING_CONTRAST);
         let role = |weight, min| ensure_contrast(mix(heading, card, weight), nearest, min);
 
-        // The accent and selections keep more colour than the levels for a muted cover.
+        // The accent keeps more colour than the text for a muted cover.
         let accent_vivid = vividness(accent_s);
         let rich = accent_vivid.powf(0.7);
         let [grey, colourful] = mode.accent;
@@ -265,48 +280,34 @@ impl PanelTheme {
             rich * mode.accent_saturation,
             lerp(grey, colourful, accent_vivid),
         ];
-        let accent = from_hsl(accent);
-        let accent = ensure_contrast(accent, nearest, mode.accent_contrast);
-        let selected = if light {
-            from_hsl([h, rich * SELECTED_SATURATION, SELECTED_LIGHTNESS])
-        } else {
-            mix(accent, control, SELECTED_WEIGHT)
-        };
-        let [ah, asat, al] = to_hsl(accent);
-        let turn = if !light && WARM_HUES.contains(&ah) {
-            WARM_TURN
-        } else {
-            ACCENT_TURN * mode.accent_step.signum()
-        };
-        let step = from_hsl([ah + turn, asat, (al + mode.accent_step).clamp(0.0, 1.0)]);
-        let step = ensure_contrast(step, nearest, mode.accent_contrast);
-        // The lighter tone is at the top.
-        let accent_tones = if light {
-            [accent, step]
-        } else {
-            [step, accent]
-        };
+        let mut accent = ensure_contrast(from_hsl(accent), nearest, mode.accent_contrast);
+        while light && contrast(Color32::WHITE, lit_accent(accent, 1.0)) < ON_ACCENT_CONTRAST {
+            accent = mix(Color32::BLACK, accent, ACCENT_STEP);
+        }
         let ink = if light {
             Color32::WHITE
         } else {
             level(0.1, 0.6)
         };
-        let on_accent = ensure_contrast(ink, accent, ON_ACCENT_CONTRAST);
+        let on_accent = if light {
+            ink
+        } else {
+            ensure_contrast(ink, lit_accent(accent, -1.0), ON_ACCENT_CONTRAST)
+        };
         Self {
-            scrim: mix(level(DARK.card, DARK.saturation), Color32::BLACK, 0.3),
+            scrim: level(SCRIM_LIGHTNESS, DARK.saturation),
             base,
             foot,
-            recess,
+            step,
             card,
             control,
-            selected,
+            selected: mix(accent, panel, SELECTED_WEIGHT[usize::from(light)]),
             heading,
             text: role(mode.text, TEXT_CONTRAST),
             body: role(mode.body, BODY_CONTRAST),
             muted: role(mode.muted, MUTED_CONTRAST),
             outline: role(mode.outline, OUTLINE_CONTRAST),
             accent,
-            accent_tones,
             on_accent,
             warning: ensure_contrast(mode.warning, nearest, BODY_CONTRAST),
             light: mode_light,
@@ -317,13 +318,11 @@ impl PanelTheme {
     /// Blend from `self` to `other` by `t`, at the scale of `other`.
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         let f = |a: Color32, b: Color32| mix(b, a, t.clamp(0.0, 1.0));
-        let [top, bottom] = self.accent_tones;
-        let [other_top, other_bottom] = other.accent_tones;
         Self {
             scrim: f(self.scrim, other.scrim),
             base: f(self.base, other.base),
             foot: f(self.foot, other.foot),
-            recess: f(self.recess, other.recess),
+            step: self.step.lerp_to_gamma(other.step, t.clamp(0.0, 1.0)),
             card: f(self.card, other.card),
             control: f(self.control, other.control),
             selected: f(self.selected, other.selected),
@@ -333,7 +332,6 @@ impl PanelTheme {
             muted: f(self.muted, other.muted),
             outline: f(self.outline, other.outline),
             accent: f(self.accent, other.accent),
-            accent_tones: [f(top, other_top), f(bottom, other_bottom)],
             on_accent: f(self.on_accent, other.on_accent),
             warning: f(self.warning, other.warning),
             light: lerp(self.light, other.light, t.clamp(0.0, 1.0)),
@@ -357,9 +355,30 @@ impl PanelTheme {
         with_alpha(self.accent, f32::from(alpha) / 255.0)
     }
 
-    /// Opacity of the base's colour over the cover.
+    /// Opacity of the base's colour over what is behind it.
     pub fn tint(&self) -> f32 {
-        lerp(DARK.tint, LIGHT.tint, self.light)
+        TINT
+    }
+
+    /// The even fainter edge around such a surface.
+    pub fn step_edge(&self) -> Color32 {
+        with_alpha(self.accent, STEP_EDGE)
+    }
+
+    /// The step `lit` up by a pointer over it, towards the accent.
+    pub fn lit_step(&self, lit: f32) -> Color32 {
+        let [dark, light] = LIT_WEIGHT;
+        let weight = lerp(dark, light, self.light) * lit;
+        self.step.blend(with_alpha(self.accent, weight))
+    }
+
+    /// The darkest and the lightest tone that the glass lets through, from 0 to 1.
+    pub fn tones(&self) -> [f32; 2] {
+        let tone = |i: usize| {
+            let [dark, light] = [&DARK, &LIGHT].map(|mode| f32::from(mode.texels[i]) / 255.0);
+            lerp(dark, light, self.light)
+        };
+        [tone(0), tone(1)]
     }
 
     /// The lighter top edge of a surface filled with `fill`.
@@ -374,10 +393,10 @@ impl PanelTheme {
         mix(self.accent, fill, lerp(dark, light, self.light) * lit)
     }
 
-    /// `tone`, the accent or an end of its gradient, `lit` up by a pointer over it: away from the
-    /// colour of the text on it.
-    pub fn lit_accent(&self, tone: Color32, lit: f32) -> Color32 {
-        mix(glare(self.light), tone, LIT_ACCENT_WEIGHT * lit)
+    /// The accent `lit` up by a pointer over it, a little lighter at 1, or pressed, a little darker
+    /// at -1.
+    pub fn lit_accent(&self, lit: f32) -> Color32 {
+        lit_accent(self.accent, lit)
     }
 
     /// Track of a switch that is off, `lit` up by a pointer over it.
@@ -400,22 +419,23 @@ impl PanelTheme {
         }
     }
 
-    /// Opaque, neutral fill of a control that cannot be used, closer to the card than those that
+    /// Translucent, neutral fill of a control that cannot be used, fainter than that of those that
     /// can; `on` when it is selected or a primary button.
     pub fn disabled_fill(&self, on: bool) -> Color32 {
-        let towards = |color, weight| mix(color, self.card, weight);
+        let heading = |weight| with_alpha(self.heading, weight);
         let [dark, light] = if on {
-            DISABLED_ON_WEIGHT.map(|weight| towards(self.heading, weight))
+            DISABLED_ON_WEIGHT.map(heading)
         } else {
-            let dark = towards(self.control, DISABLED_STEP);
-            [dark, towards(self.heading, DISABLED_WEIGHT)]
+            let dark = self.step.gamma_multiply(DISABLED_STEP);
+            [dark, heading(DISABLED_WEIGHT)]
         };
         dark.lerp_to_gamma(light, self.light)
     }
 
     /// Text and icons of a control that cannot be used, readable on both of its fills.
     pub fn disabled_text(&self) -> Color32 {
-        ensure_contrast(self.muted, self.disabled_fill(true), DISABLED_CONTRAST)
+        let fill = self.card.blend(self.disabled_fill(true));
+        ensure_contrast(self.muted, fill, DISABLED_CONTRAST)
     }
 
     /// Sets egui's widget colours, text selection and tooltip colours from the theme, for
@@ -432,8 +452,8 @@ impl PanelTheme {
             color: Color32::from_black_alpha(90),
         };
         visuals.faint_bg_color = self.layer(7);
-        visuals.extreme_bg_color = self.recess;
-        visuals.text_edit_bg_color = Some(self.recess);
+        visuals.extreme_bg_color = self.step;
+        visuals.text_edit_bg_color = Some(self.step);
         visuals.code_bg_color = self.layer(16);
         visuals.hyperlink_color = self.accent;
         visuals.warn_fg_color = self.warning;
@@ -511,14 +531,37 @@ fn glare(light: f32) -> Color32 {
     Color32::WHITE.lerp_to_gamma(Color32::BLACK, light)
 }
 
+/// The white that is a step on a panel that looks like `panel`: the faintest that is far enough from
+/// it, if there is one.
+fn step_on(panel: Color32) -> Color32 {
+    let enough = STEP_CONTRAST * (luminance(panel) + 0.05) - 0.05;
+    let steps = (1..=MOST_STEP).map(|alpha| with_alpha(Color32::WHITE, f32::from(alpha) / 255.0));
+    let mut steps = steps.skip_while(|step| luminance(panel.blend(*step)) < enough);
+    steps.next().unwrap_or(with_alpha(Color32::WHITE, 0.5))
+}
+
+fn lit_accent(accent: Color32, lit: f32) -> Color32 {
+    let towards = if lit < 0.0 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    mix(towards, accent, LIT_ACCENT_WEIGHT * lit.abs())
+}
+
 /// Hue and saturation of `lead`, a cover's leading colour, unless it is a grey.
 fn lead_hue(lead: Color32) -> Option<[f32; 2]> {
     let [hue, saturation, _] = to_hsl(lead);
-    // The saturation of HSL is high for the faintest tinge of white, this one is not.
-    let [r, g, b, _] = lead.to_array().map(f32::from);
-    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
-    let tinged = most - least >= LEAD_SATURATION * most;
+    let tinged = tinge(lead) >= LEAD_SATURATION;
     (tinged && saturation >= LEAD_SATURATION).then_some([hue, saturation])
+}
+
+/// How far `color` is from a grey, from 0 to 1. The saturation of HSL is high for the faintest tinge
+/// of white, this one is not.
+fn tinge(color: Color32) -> f32 {
+    let [r, g, b, _] = color.to_array().map(f32::from);
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    (most - least) / most.max(1.0)
 }
 
 /// How saturated the panels are for a cover whose primary colour has the saturation `s`: from 0
@@ -528,9 +571,9 @@ fn vividness(s: f32) -> f32 {
     (curve(s) / curve(VIVID_FULL)).min(1.0)
 }
 
-/// The colours that a base tinted with `base` and `foot` ranges between, over any cover.
+/// The colours that a base tinted with `base` and `foot` ranges between, over any display.
 fn base_range(base: Color32, foot: Color32, mode: &Mode) -> [Color32; 4] {
-    let tinted = |texel| mix(base, Color32::from_gray(texel), mode.tint);
+    let tinted = |texel| mix(base, Color32::from_gray(texel), TINT);
     let [dark, light] = mode.texels.map(tinted);
     [dark, light, mix(foot, dark, FOOT), mix(foot, light, FOOT)]
 }
@@ -658,19 +701,18 @@ mod tests {
         themes
     }
 
-    /// Every surface that text can be on, the base with the lightest and the darkest texel that
-    /// the cover can have under its tint included.
+    /// Every surface that text can be on: the glass over the darkest and the lightest tone that it lets
+    /// through, with up to two steps on it, and what floats.
     fn surfaces(t: &PanelTheme) -> Vec<Color32> {
-        let texels = if t.light > 0.0 {
-            [0, 255]
-        } else {
-            [0, BRIGHTEST_TEXEL]
-        };
-        let levels = [t.recess, t.card, t.control, t.lit(t.control, 1.0)];
-        let mut surfaces = levels.to_vec();
-        for texel in texels {
-            let top = mix(t.base, Color32::from_gray(texel), t.tint());
-            surfaces.extend([top, mix(t.foot, top, FOOT)]);
+        let mut surfaces = vec![t.card, t.control, t.lit(t.control, 1.0)];
+        for tone in t.tones() {
+            let tone = Color32::from_gray((255.0 * tone).round() as u8);
+            let top = mix(t.base, tone, t.tint());
+            for under in [top, mix(t.foot, top, FOOT)] {
+                let one = under.blend(t.step);
+                let two = one.blend(t.step);
+                surfaces.extend([under, one, two, one.blend(t.lit_step(1.0))]);
+            }
         }
         surfaces
     }
@@ -693,16 +735,9 @@ mod tests {
                     assert!(ratio >= min, "{name}: {role:?} on {surface:?} {ratio}");
                 }
             }
-            assert!(t.accent_tones.contains(&t.accent), "{name}");
-            for tone in t.accent_tones {
-                for surface in surfaces(&t) {
-                    let ratio = contrast(tone, surface);
-                    assert!(ratio >= accent, "{name}: {tone:?} on {surface:?} {ratio}");
-                }
-                for lit in [0.0, 1.0] {
-                    let ratio = contrast(t.on_accent, t.lit_accent(tone, lit));
-                    assert!(ratio >= 4.5, "{name}: {tone:?} {ratio}");
-                }
+            for lit in [-1.0, 0.0, 1.0] {
+                let ratio = contrast(t.on_accent, t.lit_accent(lit));
+                assert!(ratio >= 4.5, "{name}: {lit} {ratio}");
             }
         }
     }
@@ -723,36 +758,62 @@ mod tests {
                     assert!(ratio >= min, "{name}: {role:?} on {fill:?} {ratio}");
                 }
             }
-            let [hue, saturation, lightness] = to_hsl(t.selected);
-            let [base, recess, card, control] =
-                [t.base, t.recess, t.card, t.control].map(|c| to_hsl(c)[2]);
-            if t.light == 0.0 {
-                assert!(lightness > control + 0.03, "{name} {lightness}");
-                continue;
+            // It is seen at once, unlike a step.
+            let panel = mix(t.base, middle(&t), t.tint());
+            let step = contrast(t.selected, panel);
+            assert!((1.18..=1.45).contains(&step), "{name} {step}");
+        }
+    }
+
+    /// The tone that glass is taken to lie over where only one can be.
+    fn middle(t: &PanelTheme) -> Color32 {
+        let [darkest, lightest] = t.tones();
+        Color32::from_gray((127.5 * (darkest + lightest)) as u8)
+    }
+
+    /// The rule for every surface that rests on another: one has to look to see that they are two.
+    #[test]
+    fn a_step_is_faint_and_lighter_wherever_it_lies() {
+        for (name, t) in themes() {
+            let [darkest, lightest] = t.tones();
+            for tone in [darkest, (darkest + lightest) / 2.0, lightest] {
+                let grey = Color32::from_gray((255.0 * tone).round() as u8);
+                let top = mix(t.base, grey, t.tint());
+                // What is nearly white leaves less room for a step, and so does another step.
+                let [first, second] = if tone == 1.0 {
+                    [1.04, 1.02]
+                } else {
+                    [1.05, 1.035]
+                };
+                for under in [top, mix(t.foot, top, FOOT)] {
+                    let one = under.blend(t.step);
+                    let two = one.blend(t.step);
+                    for (under, over, least) in [(under, one, first), (one, two, second)] {
+                        assert!(luminance(over) > luminance(under), "{name}");
+                        let step = contrast(over, under);
+                        assert!((least..=1.12).contains(&step), "{name} {tone} {step}");
+                    }
+                }
             }
-            // Level with the base, which is a little darker at its foot than at its top.
-            let foot = to_hsl(mix(t.foot, t.base, FOOT))[2];
-            assert!(lightness > foot - 0.005, "{name} {lightness} {foot} {base}");
-            assert!(lightness < recess - 0.01 && recess < card, "{name}");
-            let [card_hue, card_saturation, _] = to_hsl(t.card);
-            // Rounding to 8 bits moves the hue of what is nearly grey.
-            if card_saturation > 0.1 {
-                assert!(saturation > card_saturation, "{name} {saturation}");
-                let turn = (hue - card_hue).abs();
-                assert!(turn.min(360.0 - turn) < 12.0, "{name} {hue} {card_hue}");
+            let light = t.light > 0.0;
+            for level in [t.base, t.foot, t.card, t.control] {
+                assert_eq!(to_hsl(level)[2] > 0.5, light, "{name}");
             }
         }
     }
 
     #[test]
-    fn the_levels_are_a_step_apart() {
-        for (name, t) in themes() {
-            let levels = [t.base, t.recess, t.card, t.control].map(|c| to_hsl(c)[2]);
-            for pair in levels.windows(2) {
-                assert!(pair[1] - pair[0] > 0.01, "{name} {levels:?}");
+    fn the_tint_is_never_grey_over_a_colourful_cover() {
+        // The average of a beach is nearly grey, its leading colour is that of sand.
+        let average = Color32::from_rgb(196, 192, 186);
+        let sand = Color32::from_rgb(240, 215, 160);
+        for light in [false, true] {
+            let t = of(average, sand, light);
+            for tint in [t.base, t.foot] {
+                let [hue, saturation, _] = to_hsl(tint);
+                assert!((hue - 41.0).abs() < 6.0, "{light} {hue}");
+                assert!(saturation > 0.3, "{light} {saturation}");
             }
-            let light = t.light > 0.0;
-            assert!(levels.iter().all(|&l| (l > 0.5) == light), "{name}");
         }
     }
 
@@ -761,7 +822,7 @@ mod tests {
         for light in [false, true] {
             let t = PanelTheme::new(None, light, REFERENCE);
             for c in [
-                t.base, t.foot, t.recess, t.card, t.control, t.selected, t.accent, t.muted,
+                t.base, t.foot, t.card, t.control, t.selected, t.accent, t.muted,
             ] {
                 assert!(c.r() == c.g() && c.g() == c.b(), "{c:?}");
             }
@@ -772,9 +833,18 @@ mod tests {
     fn disabled_controls_stay_readable_for_any_cover() {
         for (name, t) in themes() {
             let text = t.disabled_text();
-            for fill in [t.disabled_fill(false), t.disabled_fill(true), t.card] {
+            for on in [false, true] {
+                let fill = t.card.blend(t.disabled_fill(on));
                 assert!(contrast(text, fill) >= 3.0, "{name}: {text:?} on {fill:?}");
+                // Over any display the text can still be made out.
+                for tone in t.tones() {
+                    let tone = Color32::from_gray((255.0 * tone).round() as u8);
+                    let card = mix(t.base, tone, t.tint()).blend(t.step);
+                    let ratio = contrast(text, card.blend(t.disabled_fill(on)));
+                    assert!(ratio >= 2.7, "{name}: {text:?} {ratio}");
+                }
             }
+            assert!(contrast(text, t.card) >= 3.0, "{name}: {text:?}");
             // Quieter than what can be used.
             assert!(contrast(text, t.card) < contrast(t.body, t.card), "{name}");
         }
@@ -786,7 +856,8 @@ mod tests {
     fn disabled_fills_keep_their_order_for_any_cover() {
         for (name, t) in themes() {
             let lightness = |c: Color32| to_hsl(c)[2];
-            let [off, on] = [false, true].map(|on| lightness(t.disabled_fill(on)));
+            let fill = |on| t.card.blend(t.disabled_fill(on));
+            let [off, on] = [false, true].map(|on| lightness(fill(on)));
             let (card, control) = (lightness(t.card), lightness(t.control));
             let order = if t.light > 0.0 {
                 [on, off, card, control]
@@ -794,21 +865,18 @@ mod tests {
                 [card, off, control, on]
             };
             for pair in order.windows(2) {
-                assert!(pair[1] - pair[0] > 0.01, "{name} {order:?}");
+                assert!(pair[1] - pair[0] > 0.004, "{name} {order:?}");
             }
             assert!((on - off).abs() > 0.03, "{name} {on} {off}");
             assert!(
-                t.light > 0.0 || on - control < 0.035,
+                t.light > 0.0 || on - control < 0.04,
                 "{name} {on} {control}"
             );
             // The track of a switch that is off.
             let from_card = |c| contrast(c, t.card);
             let usable = from_card(t.switch_track(0.0));
-            assert!(from_card(t.disabled_fill(false)) < usable, "{name}");
-            assert!(
-                from_card(t.disabled_fill(true)) < from_card(t.accent),
-                "{name}"
-            );
+            assert!(from_card(fill(false)) < usable, "{name}");
+            assert!(from_card(fill(true)) < from_card(t.accent), "{name}");
         }
     }
 
@@ -865,16 +933,6 @@ mod tests {
                 assert!(a.r() > a.b(), "{a:?}");
                 assert!(b.b() > b.r(), "{b:?}");
             }
-        }
-    }
-
-    /// Sand and gold get no lemon yellow at their lighter end.
-    #[test]
-    fn the_lighter_tone_of_a_warm_accent_turns_towards_red() {
-        for (hue, warm) in [(30.0, true), (50.0, true), (120.0, false), (210.0, false)] {
-            let color = from_hsl([hue, 0.8, 0.5]);
-            let [top, bottom] = of(color, color, false).accent_tones.map(|c| to_hsl(c)[0]);
-            assert_eq!(top < bottom, warm, "{hue}: {top} {bottom}");
         }
     }
 

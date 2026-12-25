@@ -39,7 +39,7 @@ const TWO_COLUMNS: f32 = 860.0;
 const DISPLAY_COLUMNS: f32 = 780.0;
 
 /// Opacity of the scrim over the layout.
-const SCRIM: f32 = 130.0 / 255.0;
+const SCRIM: f32 = 0.44;
 const ID: &str = "app-window";
 /// Seconds that the window takes to fade in or out.
 const FADE: f32 = 0.15;
@@ -133,6 +133,11 @@ impl AppWindow {
     /// Where the window is, or `None` while it is closed.
     pub fn place(&self, ctx: &Context, t: &PanelTheme) -> Option<Placement> {
         self.open.then(|| placement(ctx.content_rect(), t.scale))
+    }
+
+    /// Whether any of the window is to be seen, while it fades out as well.
+    pub fn shows(&self, ctx: &Context) -> bool {
+        self.open || ctx.animate_bool_with_time(Id::unique(ID), false, FADE) > 0.0
     }
 
     /// Opens the window on `page`, or switches to it.
@@ -302,11 +307,10 @@ mod snapshot {
     use crate::app::settings::Settings;
     use crate::art;
     use crate::config::{Config, FontEntry, LyricsAlign, LyricsFlow, LyricsWriting};
-    use crate::export::render::Renderer;
     use crate::layout::Layout;
     use crate::player::{Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
-    use crate::ui::kit::Script;
+    use crate::ui::kit::{Glass, Screen, Script};
     use crate::ui::panel_theme::{is_light, theme_named};
     use crate::ui::toasts::{Progress, Toast, Toasts};
     use crate::ui::{ArtView, View};
@@ -462,7 +466,7 @@ mod snapshot {
             Some(value.to_owned())
         });
 
-        let mut r = Renderer::new([w, h]).expect("renderer");
+        let r = Screen::new([w, h]);
         let mut settings = settings(&config, env("FONTS").is_some());
         settings.layout = layout;
         settings.tint = env("TINT").is_none();
@@ -527,7 +531,7 @@ mod snapshot {
                 part => panic!("no {part}"),
             }
         });
-        let mut pixels = Vec::new();
+        let (gpu, mut glass) = (r.state(), Glass::default());
         for i in 0..20 {
             // It opens in the second frame.
             if let Some(page) = page.filter(|_| i == 1) {
@@ -551,7 +555,7 @@ mod snapshot {
                     _ => vec![],
                 };
             }
-            let frame = r.render_frame(f64::from(i) / 30.0, 1.0 / 30.0, |ui| {
+            r.frame(f64::from(i) / 30.0, |ui| {
                 let view = View {
                     player: &player,
                     art,
@@ -577,16 +581,14 @@ mod snapshot {
                 (layout.draw)(ui, &view);
                 let ctx = ui.ctx().clone();
                 menu_button.show(&ctx, &theme, window.page().is_some());
+                glass.follow(&ctx, Some(&gpu), &theme, window.shows(&ctx));
+                let material = material.over(glass.pane());
                 window.show(&ctx, &theme, &material, &shown, &playing);
                 let page = window.place(&ctx, &theme).map(|place| place.page);
                 toasts.show(&ctx, &theme, page, progress.as_ref());
             });
-            pixels = frame.expect("frame").to_vec();
         }
-        image::RgbaImage::from_raw(w, h, pixels)
-            .expect("image")
-            .save(&out)
-            .expect("save");
+        r.picture().save(&out).expect("save");
     }
 }
 
@@ -608,7 +610,7 @@ mod tests {
     use crate::layout::Layout;
     use crate::player::{Command, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
-    use crate::ui::kit::{GAP_L, NAV_HEIGHT};
+    use crate::ui::kit::{Pane, GAP_L, NAV_HEIGHT};
     use crate::ui::pages::shortcuts::Group;
     use crate::ui::panel_theme::is_light;
     use crate::ui::toasts::{Clicked, Progress, Toast, Toasts};
@@ -752,6 +754,7 @@ mod tests {
         progress: Option<Progress>,
         next_cover: Option<Thumb>,
         art_file: Option<String>,
+        glass: Option<Pane>,
         /// Clicks that reached the layout.
         through: usize,
     }
@@ -777,6 +780,8 @@ mod tests {
         shadows: Vec<bool>,
         /// Pictures that boxes are filled with.
         pictures: Vec<TextureId>,
+        /// Those over a box that is still fading, or not, with the part that shows.
+        parts: Vec<(TextureId, Rect, Rect, bool)>,
         repaint: Duration,
     }
 
@@ -805,6 +810,11 @@ mod tests {
                     }
                     let picture = r.brush.as_ref().map(|brush| brush.fill_texture_id);
                     self.pictures.extend(picture);
+                    let part = |brush: &std::sync::Arc<egui::epaint::Brush>| {
+                        let fades = r.fill.a() < 255;
+                        (brush.fill_texture_id, r.rect, brush.uv, fades)
+                    };
+                    self.parts.extend(r.brush.as_ref().map(part));
                 }
                 _ => {}
             }
@@ -834,6 +844,7 @@ mod tests {
                 progress: None,
                 next_cover: None,
                 art_file: Some("Marlow Fern/Cover.flac".into()),
+                glass: None,
                 through: 0,
             };
             // The first frame only measures the window.
@@ -879,7 +890,7 @@ mod tests {
                     cover: None,
                 };
                 let ctx = ui.ctx().clone();
-                let material = Material::default();
+                let material = Material::default().over(self.glass);
                 let choice = self.window.show(&ctx, &t, &material, &env, &playing);
                 drawn.choice = drawn.choice.or(choice);
                 let page = self.window.place(&ctx, &t).map(|place| place.page);
@@ -963,6 +974,46 @@ mod tests {
                 sidebar.top() + off
             };
             Pos2::new(sidebar.center().x, y)
+        }
+    }
+
+    /// Each panel has the part of the glass that is behind it, from the first moment that it can be
+    /// seen, at every size of Encore's window.
+    #[test]
+    fn the_glass_stays_in_place_while_the_window_fades() {
+        for screen in every_screen() {
+            let texture = TextureId::User(3);
+            let pane = Pane {
+                texture,
+                over: whole(screen),
+            };
+            let mut b = Bench::new(screen, Page::About);
+            b.glass = Some(pane);
+            let place = b.parts();
+            let panels = [place.sidebar, place.page, place.controls];
+            for _ in 0..5 {
+                b.frame(vec![]);
+            }
+            let mut faded = 0;
+            for frame in 0..14 {
+                match frame {
+                    1 => b.window.close(),
+                    7 => b.window.open(Page::About),
+                    _ => {}
+                }
+                let shows = b.window.shows(&b.ctx);
+                let drawn = b.frame(vec![]);
+                let glass = drawn.parts.iter().filter(|part| part.0 == texture);
+                let glass: Vec<_> = glass.collect();
+                assert!(shows || glass.is_empty(), "{screen} {frame}");
+                for ((_, rect, uv, fades), panel) in glass.iter().zip(panels) {
+                    faded += usize::from(*fades);
+                    assert_eq!(*rect, panel, "{screen} {frame}");
+                    assert_eq!(*uv, pane.behind(panel), "{screen} {frame}");
+                }
+                assert!([0, 3].contains(&glass.len()), "{screen} {frame}");
+            }
+            assert!(faded >= 6, "{screen} {faded}");
         }
     }
 

@@ -4,6 +4,7 @@
 //! 1920×1080 window; whatever draws with one passes it through [`PanelTheme::px`] once.
 
 mod controls;
+mod glass;
 mod icons;
 #[cfg(test)]
 mod sheet;
@@ -19,6 +20,9 @@ use egui::{
 };
 
 pub use controls::*;
+pub use glass::Glass;
+#[cfg(test)]
+pub use glass::{headless::Screen, Pane};
 pub use icons::Icon;
 #[cfg(test)]
 pub use sheet::Script;
@@ -251,8 +255,8 @@ pub fn card_with<R>(
         ui.spacing_mut().item_spacing.y = t.px(GAP_M);
         contents(ui)
     });
-    let fill = raised(t, shown.response.rect, t.px(CARD_RADIUS), t.card);
-    ui.painter().set(under, Shape::Vec(fill.into()));
+    let fill = resting(t, shown.response.rect, t.px(CARD_RADIUS));
+    ui.painter().set(under, fill);
     shown.inner
 }
 
@@ -262,10 +266,10 @@ pub fn heading(ui: &mut Ui, t: &PanelTheme, text: &str) {
     ui.add(Label::new(text).selectable(false));
 }
 
-/// The frame of a list or a text box let into a card.
+/// The frame of a list or a text box, a faint step lighter than what it lies on.
 pub fn well(t: &PanelTheme) -> Frame {
     Frame::new()
-        .fill(t.recess)
+        .fill(t.step)
         .corner_radius(t.px(CONTROL_RADIUS))
         .inner_margin(margin(t, WELL_PAD, WELL_PAD))
 }
@@ -382,7 +386,7 @@ pub fn empty_state(
     let middle = rect.center().x;
     let mut top = (rect.center().y - least / 2.0).round_ui();
     let place = Align2::CENTER_TOP.anchor_size(Pos2::new(middle, top), disc);
-    ui.painter().extend(raised(t, place, disc.y / 2.0, t.card));
+    ui.painter().add(resting(t, place, disc.y / 2.0));
     let place = Rect::from_center_size(place.center(), Vec2::splat(t.px(EMPTY_ICON)));
     icon.paint(ui.painter(), place, t.muted);
     top += disc.y + far;
@@ -598,11 +602,11 @@ pub fn switch_row(ui: &mut Ui, t: &PanelTheme, setting: &Setting<'_>, on: bool) 
     let enabled = setting.blocked.is_none();
     let size = Vec2::new(ui.available_width(), setting.height(t));
     let (rect, response) = hit(ui, size, enabled);
-    let light = touch(ui, &response, enabled).light(t);
+    let touch = touch(ui, &response, enabled);
     let switch = Align2::RIGHT_CENTER.align_size_within_rect(switch_size(t), rect);
     let place = rect.with_max_x(switch.left() - t.px(GAP_M));
-    let whole = setting.paint(ui, t, place, light.min(1.0));
-    paint_switch(ui, t, switch, &response, on, enabled, light);
+    let whole = setting.paint(ui, t, place, touch.light(t).min(1.0));
+    paint_switch(ui, t, switch, &response, on, enabled, touch);
     setting.tooltip(response, whole)
 }
 
@@ -667,8 +671,7 @@ mod tests {
         looks.collect()
     }
 
-    /// Every text of `shapes` with its colour and what it is on: the fill painted last under it,
-    /// or the card.
+    /// Every text of `shapes` with its colour and what it is on: the fills under it, on a card.
     fn inks(t: &PanelTheme, shapes: &[Shape]) -> Vec<(Color32, Color32)> {
         let mut inks = vec![];
         for (i, shape) in shapes.iter().enumerate() {
@@ -676,13 +679,11 @@ mod tests {
                 continue;
             };
             let at = text.visual_bounding_rect().center();
-            let under = shapes[..i].iter().rev().find_map(|shape| match shape {
-                Shape::Rect(r) if r.fill != Color32::TRANSPARENT && r.rect.contains(at) => {
-                    Some(r.fill)
-                }
-                _ => None,
+            let under = shapes[..i].iter().fold(t.card, |under, shape| match shape {
+                Shape::Rect(r) if r.rect.contains(at) => under.blend(r.fill),
+                _ => under,
             });
-            inks.push((text_color(text), under.unwrap_or(t.card)));
+            inks.push((text_color(text), under));
         }
         inks
     }
@@ -740,7 +741,7 @@ mod tests {
     fn a_tile_is_a_faint_step_lighter_and_its_texts_are_readable() {
         for t in looks() {
             for under in [t.base, t.foot] {
-                let fill = under.blend(controls::tile_fill(&t));
+                let fill = under.blend(t.step);
                 // It is lighter, by a step that one has to look for.
                 assert!(luminance(fill) > luminance(under), "{under:?} {fill:?}");
                 let step = contrast(fill, under);
@@ -797,13 +798,45 @@ mod tests {
                 let ink = |events: &[Event]| {
                     let drawn = shapes_after(events.to_vec(), |ui| draw(ui, &t));
                     let (text, fill) = inks(&t, &drawn)[0];
-                    let fill = t.card.blend(fill);
                     assert!(contrast(text, fill) >= 4.5, "{i} {fill:?} {text:?}");
                     luminance(fill)
                 };
                 let [rest, hover, press] = [&[][..], &hovered, &pressed].map(ink);
                 assert_ne!(rest, hover, "{i}");
                 assert!(press < hover, "{i} {hover} {press}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_accent_is_lighter_under_the_pointer_and_darker_pressed() {
+        let controls: [Draw; 5] = [
+            |ui, t| drop(chip(ui, t, "Right", true, true)),
+            |ui, t| drop(button(ui, t, Emphasis::Primary, None, "Right", true)),
+            |ui, t| drop(segmented(ui, t, &["Right", "Left"], 0, true)),
+            |ui, t| drop(nav(ui, t, true, true)),
+            |ui, t| {
+                switch_row(ui, t, &Setting::compact(Icon::Motion, "Right"), true);
+            },
+        ];
+        let pos = Pos2::new(30.0, 15.0);
+        let hovered = vec![Event::PointerMoved(pos)];
+        let pressed = Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let pressed = vec![hovered[0].clone(), pressed];
+        for t in looks() {
+            for (i, draw) in controls.into_iter().enumerate() {
+                for (events, lit) in [(&vec![], 0.0), (&hovered, 1.0), (&pressed, -1.0)] {
+                    let drawn = shapes_after(events.clone(), |ui| draw(ui, &t));
+                    let filled = drawn.iter().any(
+                        |shape| matches!(shape, Shape::Rect(r) if r.fill == t.lit_accent(lit)),
+                    );
+                    assert!(filled, "{i} {lit}");
+                }
             }
         }
     }

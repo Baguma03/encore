@@ -1,17 +1,18 @@
-//! What the panels' surfaces are made of: the base of a window with the cover in it, the levels
-//! raised above it, and the glowing fill of the main controls. Everything here is opaque, so
-//! nothing of the display shows through a panel.
+//! What the panels' surfaces are made of: the base of a window, which is glass over the display or,
+//! where there is none, opaque with the cover in it, the faint steps on it, and the fill of the main
+//! controls.
 
 use egui::epaint::{CornerRadius, RectShape, Shadow};
 use egui::{
-    Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Shape, TextureHandle, TextureId,
-    TextureOptions, Vec2,
+    Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
+    TextureHandle, TextureId, TextureOptions, Vec2,
 };
 
 use super::super::backdrop;
 use super::super::panel_theme::{PanelTheme, FOOT};
 use super::super::widgets::lerp;
 use super::super::{cover_rect, with_alpha, ArtView, FULL_UV};
+use super::glass::Pane;
 use crate::art::ArtTextures;
 
 /// Brightness of a cover in the base of dark panels, and the mean luminance from which on it is
@@ -22,18 +23,21 @@ const COVER_BRIGHTNESS: f32 = 0.11;
 /// cover has its full opacity.
 const DARK_COVER: f32 = 0.2;
 const LIGHT_COVER: f32 = 0.35;
+/// The most opacity a cover has there, so that none of it is darker than [`DARKEST_TEXEL`].
+const MOST_COVER: f32 = 0.3;
+/// Opacity of the edge of the glass, in dark and in light panels.
+const GLASS_EDGE: [f32; 2] = [0.07, 0.45];
 
 /// The colour ramp from transparent at the top to opaque at the bottom, over the whole of a
 /// rect: between the middles of the texture's two texels.
 const RAMP_DOWN: Rect = Rect::from_min_max(Pos2::new(0.0, 0.25), Pos2::new(1.0, 0.75));
-/// The same from opaque at the top to transparent at the bottom.
-const RAMP_UP: Rect = Rect::from_min_max(Pos2::new(0.0, 0.75), Pos2::new(1.0, 0.25));
 
 /// The song's cover, which the panels take their colours and the texture of their base from,
 /// whatever image the display uses. Without one, or with album colours off, they are neutral.
 #[derive(Clone, Copy, Default)]
 pub struct Material<'a> {
     art: Option<ArtView<'a>>,
+    glass: Option<Pane>,
 }
 
 impl<'a> Material<'a> {
@@ -46,7 +50,13 @@ impl<'a> Material<'a> {
         };
         Self {
             art: Some(cover).filter(|a| tint && a.current.is_some()),
+            glass: None,
         }
+    }
+
+    /// The same with the display showing through `glass`, if there is any.
+    pub fn over(self, glass: Option<Pane>) -> Self {
+        Self { glass, ..self }
     }
 
     /// The `light` or dark theme in the cover's colours, for a window of size `window`. Between two
@@ -67,16 +77,19 @@ impl<'a> Material<'a> {
         }
     }
 
-    /// The base of a window or panel over `rect`, whose corners have this `radius`, with its shadow:
-    /// the covers, strongly tinted, with more of their hue towards the bottom, and faint grain
-    /// against banding.
+    /// The base of a window or panel over `rect`, whose corners have this `radius`, with its shadow,
+    /// which comes first: the display behind it, or else the covers, strongly tinted, with more of
+    /// their hue towards the bottom, faint grain against banding and a thin light edge.
     pub fn base(&self, ctx: &Context, t: &PanelTheme, rect: Rect, radius: f32) -> Shape {
         let radius = CornerRadius::from(t.px(radius));
         let layer = |fill: Color32| RectShape::filled(rect, radius, fill);
-        let [edge, fill] = raised(t, rect, radius, t.base);
         let mut shapes = vec![shadow(t, 12.0, 48.0, 140).as_shape(rect, radius).into()];
-        shapes.extend([edge, fill]);
-        if let Some(art) = self.art {
+        shapes.push(layer(t.base).into());
+        if let Some(glass) = self.glass {
+            let behind = layer(Color32::WHITE).with_texture(glass.texture, glass.behind(rect));
+            shapes.push(behind.into());
+            shapes.push(layer(with_alpha(t.base, t.tint())).into());
+        } else if let Some(art) = self.art {
             // Only during the cross-fade is there a previous cover.
             let previous = art.previous.filter(|_| art.fade < 1.0).map(|a| (a, 1.0));
             let covers = previous
@@ -89,6 +102,10 @@ impl<'a> Material<'a> {
         shapes.push(foot.with_texture(ramp(ctx), RAMP_DOWN).into());
         let (grain, uv) = backdrop::grain_texture(ctx, rect);
         shapes.push(layer(Color32::WHITE).with_texture(grain, uv).into());
+        let [dark, light] = GLASS_EDGE;
+        let edge = with_alpha(Color32::WHITE, lerp(dark, light, t.light));
+        let edge = Stroke::new(t.px(1.0), edge);
+        shapes.push(RectShape::stroke(rect, radius, edge, StrokeKind::Inside).into());
         Shape::Vec(shapes)
     }
 }
@@ -115,7 +132,7 @@ fn cover(
 }
 
 /// What the colours of a cover are multiplied by in dark panels. Bright covers are darkened more,
-/// so that the cards still stand out from the base, and none gets brighter than
+/// so that the panels stay calm, and none gets brighter than
 /// [`BRIGHTEST_TEXEL`].
 fn dimming(art: &ArtTextures) -> f32 {
     let mean = (COVER_BRIGHTNESS / art.brightness.max(COVER_BRIGHTNESS)).powf(1.0 / 2.2);
@@ -125,7 +142,7 @@ fn dimming(art: &ArtTextures) -> f32 {
 /// Opacity of a cover in light panels: less for a dark one, which would leave the base muddy.
 fn strength(art: &ArtTextures) -> f32 {
     let share = (art.brightness / LIGHT_COVER).min(1.0);
-    lerp(DARK_COVER, 1.0, share.sqrt())
+    lerp(DARK_COVER, MOST_COVER, share.sqrt())
 }
 
 /// The part of an image of size `image` that fills an area of size `target` without being
@@ -135,8 +152,8 @@ pub(super) fn crop(image: Vec2, target: Vec2) -> Rect {
     Rect::from_center_size(FULL_UV.center(), target / cover.size())
 }
 
-/// White, transparent in the upper texel and opaque in the lower one; [`RAMP_DOWN`] and
-/// [`RAMP_UP`] are the parts to paint, tinted, as a gradient.
+/// White, transparent in the upper texel and opaque in the lower one; [`RAMP_DOWN`] is
+/// the part to paint, tinted, as a gradient.
 fn ramp(ctx: &Context) -> TextureId {
     let id = Id::unique("surface-ramp");
     let made = ctx.data(|d| d.get_temp::<TextureHandle>(id));
@@ -176,8 +193,15 @@ pub fn raised(
     ]
 }
 
-/// The fill of a main action, of a switch that is on and of the play button: a gradient of two
-/// accent tones over a shadow in the accent's hue. `lit` brings it out under the pointer.
+/// What rests on a panel, or on something that does: a faint step lighter, with an edge that is
+/// fainter still.
+pub fn resting(t: &PanelTheme, rect: Rect, radius: impl Into<CornerRadius>) -> Shape {
+    let edge = Stroke::new(t.px(1.0), t.step_edge());
+    RectShape::new(rect, radius, t.step, edge, StrokeKind::Inside).into()
+}
+
+/// The fill of a main action, of a switch that is on and of the play button: the accent, flat. `lit`
+/// is that of [`PanelTheme::lit_accent`].
 pub fn fill_accent(
     painter: &Painter,
     t: &PanelTheme,
@@ -185,23 +209,14 @@ pub fn fill_accent(
     radius: impl Into<CornerRadius>,
     lit: f32,
 ) {
-    let radius = radius.into();
-    let [top, bottom] = t.accent_tones.map(|tone| t.lit_accent(tone, lit));
-    let shadow = Shadow {
-        color: with_alpha(t.accent, 0.3),
-        ..shadow(t, 4.0, 14.0, 0)
-    };
-    painter.add(shadow.as_shape(rect, radius));
-    painter.rect_filled(rect, radius, bottom);
-    let gradient = RectShape::filled(rect, radius, top);
-    painter.add(gradient.with_texture(ramp(painter.ctx()), RAMP_UP));
+    painter.rect_filled(rect, radius, t.lit_accent(lit));
 }
 
 #[cfg(test)]
 mod tests {
     use image::{Rgb, RgbImage};
 
-    use super::super::super::panel_theme::BRIGHTEST_TEXEL;
+    use super::super::super::panel_theme::{BRIGHTEST_TEXEL, DARKEST_TEXEL};
     use super::super::super::scheme::{contrast, luminance, mix, to_hsl, Scheme};
     use super::super::WINDOW_RADIUS;
     use super::*;
@@ -355,7 +370,6 @@ mod tests {
             ("scrim", t.scrim),
             ("base", t.base),
             ("foot", t.foot),
-            ("recess", t.recess),
             ("card", t.card),
             ("control", t.control),
             ("selected", t.selected),
@@ -365,8 +379,6 @@ mod tests {
             ("muted", t.muted),
             ("outline", t.outline),
             ("accent", t.accent),
-            ("top tone", t.accent_tones[0]),
-            ("bottom tone", t.accent_tones[1]),
             ("on accent", t.on_accent),
             ("warning", t.warning),
         ]
@@ -414,14 +426,13 @@ mod tests {
                 for (role, color) in [
                     ("base", t.base),
                     ("foot", t.foot),
-                    ("recess", t.recess),
                     ("card", t.card),
                     ("control", t.control),
                     ("selected", t.selected),
                     ("accent", t.accent),
                 ] {
                     // Rounding to 8 bits moves the hue of what is nearly grey.
-                    let near = 1.0 + 60.0 / f32::from(chroma(color).max(1));
+                    let near = 1.0 + 90.0 / f32::from(chroma(color).max(1));
                     let hue = to_hsl(color)[0];
                     assert!(
                         turn(hue, lead) <= near,
@@ -500,10 +511,16 @@ mod tests {
                     }
                     // The texts stay readable on the way.
                     let t = after;
-                    let texel = Color32::from_gray(if light { 0 } else { BRIGHTEST_TEXEL });
-                    let base = mix(t.base, texel, t.tint());
+                    let texel = if light {
+                        DARKEST_TEXEL
+                    } else {
+                        BRIGHTEST_TEXEL
+                    };
+                    let base = mix(t.base, Color32::from_gray(texel), t.tint());
+                    let one = base.blend(t.step);
+                    let two = one.blend(t.step);
                     let accent = if light { 4.5 } else { 6.0 };
-                    for surface in [base, t.recess, t.card, t.control, t.lit(t.control, 1.0)] {
+                    for surface in [base, one, two, t.card, t.control, t.lit(t.control, 1.0)] {
                         for (role, min) in [
                             (t.heading, 9.0),
                             (t.text, 7.0),
@@ -517,43 +534,81 @@ mod tests {
                             assert!(ratio >= 0.99 * min, "{i} {light} {step} {ratio} {min}");
                         }
                     }
-                    for tone in t.accent_tones {
-                        assert!(contrast(t.on_accent, tone) >= 4.5, "{i} {light} {step}");
+                    for lit in [-1.0, 0.0, 1.0] {
+                        let ratio = contrast(t.on_accent, t.lit_accent(lit));
+                        assert!(ratio >= 0.99 * 4.5, "{i} {light} {step} {ratio}");
                     }
                 }
             }
         }
     }
 
-    /// Measured with the cover in the base, which makes it lighter than its own level.
+    /// The part of the glass that a panel paints is the part behind it, whatever the size and the
+    /// scale of Encore's window are, and it takes the place of the cover.
     #[test]
-    fn the_cards_stand_out_from_the_page() {
+    fn the_glass_shows_what_is_behind_a_panel() {
         let ctx = Context::default();
-        for (name, stripes) in [
-            ("bright", &[(14, SKY), (12, SAND), (6, CORAL)][..]),
-            ("violet", &[(20, [140, 40, 170]), (12, [60, 30, 110])]),
-            ("grey", &[(16, [150; 3]), (16, [60; 3])]),
-        ] {
-            let art = striped(&ctx, stripes);
-            let colors = stripes.iter().flat_map(|&(n, c)| vec![c; n as usize]);
-            let colors: Vec<_> = colors.collect();
-            let field = images(32, 32, |x, _| colors[x as usize]).field.pixels;
-            for light in [false, true] {
-                let t = theme(&art, light);
-                let brightness = if light { 1.0 } else { dimming(&art) };
-                let strength = if light { strength(&art) } else { 1.0 };
-                // At the top of the page and at its foot.
-                for foot in [0.0, FOOT] {
-                    let ratios = field.iter().map(|&texel| {
-                        let cover = Color32::BLACK.lerp_to_gamma(texel, brightness);
-                        let under = mix(cover, t.base, strength);
-                        let page = mix(t.foot, mix(t.base, under, t.tint()), foot);
-                        contrast(t.card, page)
-                    });
-                    let mean = ratios.sum::<f32>() / field.len() as f32;
-                    assert!(mean >= 1.11, "{name} {light} {foot} {mean}");
-                }
+        let red = art(&ctx, RED);
+        let texture = TextureId::User(7);
+        for window in [[640.0, 480.0], [1920.0, 1080.0], [3840.0, 2160.0]] {
+            let window = Vec2::from(window);
+            // The texture may show a little less than all of the window.
+            let over = Rect::from_min_size(Pos2::ZERO, window - Vec2::new(6.0, 3.0));
+            let pane = Some(Pane { texture, over });
+            for shown in [view(&red, &red, 1.0), ArtView::default()] {
+                let material = Material::new(shown, true).over(pane);
+                let t = material.theme(false, window);
+                let rect = Rect::from_min_size((0.2 * window).to_pos2(), 0.5 * window);
+                let base = material.base(&ctx, &t, rect, WINDOW_RADIUS);
+                let Shape::Vec(shapes) = base else {
+                    panic!("the base is several shapes");
+                };
+                let rects = shapes.iter().filter_map(|shape| match shape {
+                    Shape::Rect(rect) => Some(rect),
+                    _ => None,
+                });
+                let rects: Vec<_> = rects.collect();
+                let of = |id| {
+                    rects
+                        .iter()
+                        .filter(move |rect| rect.fill_texture_id() == id)
+                };
+                assert_eq!(of(red.field.id()).count(), 0);
+                let [glass] = of(texture).collect::<Vec<_>>()[..] else {
+                    panic!("one layer of glass");
+                };
+                let uv = glass.brush.as_ref().expect("a texture").uv;
+                let at = |uv: Pos2| over.min + uv.to_vec2() * over.size();
+                assert!(at(uv.min).distance(rect.min) < 0.1, "{window} {uv:?}");
+                assert!(at(uv.max).distance(rect.max) < 0.1, "{window} {uv:?}");
+                assert_eq!(glass.rect, rect);
+                // Something opaque is below it, and the tint above it.
+                assert!(rects.iter().any(|r| r.fill == t.base && r.rect == rect));
+                let tint = with_alpha(t.base, t.tint());
+                assert!(rects.iter().any(|r| r.fill == tint));
             }
+        }
+    }
+
+    #[test]
+    fn a_main_action_is_flat() {
+        let ctx = Context::default();
+        let t = PanelTheme::default();
+        let input = egui::RawInput::default();
+        for lit in [-1.0, 0.0, 1.0] {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0));
+                let before = ui.painter().add(Shape::Noop);
+                fill_accent(ui.painter(), &t, rect, 8.0, lit);
+                let after = ui.painter().add(Shape::Noop);
+                assert_eq!(after.0 - before.0, 2);
+            });
+            output.textures_delta.clear();
+            let fills = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Rect(rect) => Some((rect.fill, rect.blur_width, rect.brush.is_some())),
+                _ => None,
+            });
+            assert_eq!(fills.collect::<Vec<_>>(), [(t.lit_accent(lit), 0.0, false)]);
         }
     }
 

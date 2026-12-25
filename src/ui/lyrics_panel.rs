@@ -1272,7 +1272,7 @@ impl LyricsPanel {
         let selectable = text.is_some();
         let (rect, response) = hit(ui, Vec2::new(width, height), selectable);
         let selected = self.draft.is_selected(Entry::Current);
-        paint_entry(ui, &t, rect, &response, t.card, selected);
+        paint_entry(ui, &t, rect, &response, selected);
 
         let top = rect.top() + pad;
         let left = rect.left() + pad;
@@ -2612,7 +2612,7 @@ fn entry_card(ui: &mut Ui, t: &PanelTheme, selected: bool, e: EntryText) -> Resp
     let lines_height: f32 = lines.iter().map(|g| g.size().y + line_gap).sum();
     let height = 2.0 * pad + row1 + gap + row2 + gap + lines_height;
     let (rect, response) = hit(ui, Vec2::new(width, height), true);
-    paint_entry(ui, t, rect, &response, t.control, selected);
+    paint_entry(ui, t, rect, &response, selected);
 
     let left = rect.left() + pad;
     let mut y = rect.top() + pad;
@@ -2656,25 +2656,22 @@ fn entry_card(ui: &mut Ui, t: &PanelTheme, selected: bool, e: EntryText) -> Resp
     response
 }
 
-/// Background of a selectable card: raised to `level`, in the colour of a selection when selected,
-/// and lit up on hover.
-fn paint_entry(
-    ui: &Ui,
-    t: &PanelTheme,
-    rect: Rect,
-    response: &Response,
-    level: Color32,
-    selected: bool,
-) {
+/// Background of a selectable card: a step, or the colour of a selection when selected, lit up on
+/// hover.
+fn paint_entry(ui: &Ui, t: &PanelTheme, rect: Rect, response: &Response, selected: bool) {
     let painter = ui.painter();
     let hovered = response.hovered() && response.sense.senses_click();
-    let fill = entry_fill(t, level, selected, hovered);
-    painter.extend(kit::raised(t, rect, t.px(CARD_RADIUS), fill));
+    let fill = entry_fill(t, selected, hovered);
+    painter.rect_filled(rect, t.px(CARD_RADIUS), fill);
 }
 
-fn entry_fill(t: &PanelTheme, level: Color32, selected: bool, hovered: bool) -> Color32 {
-    let fill = if selected { t.selected } else { level };
-    t.lit(fill, if hovered { 1.0 } else { 0.0 })
+fn entry_fill(t: &PanelTheme, selected: bool, hovered: bool) -> Color32 {
+    let lit = if hovered { 1.0 } else { 0.0 };
+    if selected {
+        t.lit(t.selected, lit)
+    } else {
+        t.lit_step(lit)
+    }
 }
 
 /// Text on one line, cut with an ellipsis at `width`.
@@ -2750,10 +2747,11 @@ mod tests {
             let cover = cover.as_ref().map(|(scheme, lead)| (scheme, *lead));
             for light in [false, true] {
                 let t = PanelTheme::new(cover, light, window);
-                for level in [t.card, t.control] {
-                    assert_ne!(entry_fill(&t, level, true, false), level);
+                for level in [t.base, t.card] {
+                    let fill = |selected, hovered| level.blend(entry_fill(&t, selected, hovered));
+                    assert_ne!(fill(true, false), fill(false, false));
                     for (selected, side) in [(false, 3.5), (true, 4.5)] {
-                        let fill = entry_fill(&t, level, selected, true);
+                        let fill = fill(selected, true);
                         let roles = [
                             (t.heading, 7.0),
                             (t.body, 4.5),
@@ -3773,8 +3771,8 @@ mod snapshot {
     use super::*;
     use crate::art;
     use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting};
-    use crate::export::render::Renderer;
     use crate::player::{Origin as PlayerOrigin, PlayState, PlayerState};
+    use crate::ui::kit::{Glass, Screen};
     use crate::ui::panel_theme::{is_light, theme_named};
     use crate::ui::toasts::Toasts;
     use crate::ui::{classic, ArtView, View};
@@ -4030,7 +4028,8 @@ mod snapshot {
             let (w, h) = size.split_once('x').expect("<width>x<height>");
             (w.parse().expect("width"), h.parse().expect("height"))
         });
-        let mut r = Renderer::new([w, h]).expect("renderer");
+        let r = Screen::new([w, h]);
+        let (gpu, mut glass) = (r.state(), Glass::default());
         let cover = env("COVER").map(|path| {
             let cover = image::open(path).expect("cover");
             art::upload(r.ctx(), &song.file, art::cover_images(cover, None))
@@ -4052,67 +4051,62 @@ mod snapshot {
         let window = Vec2::new(w as f32, h as f32);
         let theme = material.theme(light, window);
         let mut toasts = Toasts::default();
-        let mut pixels = Vec::new();
         for i in 0..20 {
-            let px = r
-                .render_frame(f64::from(i) / 30.0, 1.0 / 30.0, |ui| {
-                    let view = View {
-                        player: &player,
-                        art,
-                        next_cover: None,
-                        artist_bg: false,
-                        show_clock: false,
-                        lyrics_enabled: true,
-                        lyrics: panel
-                            .preview()
-                            .map_or_else(|| provider.get(&key), LyricsState::Found),
-                        singers: None,
-                        notes: None,
-                        notes_missing: false,
-                        now: chrono::Local::now(),
-                        capture: false,
-                        motion: false,
-                        tint: true,
-                        skip_buttons: true,
-                        lyrics_align: LyricsAlign::Right,
-                        lyrics_flow: LyricsFlow::Stacked,
-                        lyrics_writing: LyricsWriting::Ahead,
-                        sizes: Default::default(),
-                        up_next_size: 1.0,
-                    };
-                    classic::draw(ui, &view);
-                    let ctx = ui.ctx().clone();
-                    let out = panel.show(
-                        &ctx,
-                        &theme,
-                        &material,
-                        &Env {
-                            provider: &provider,
-                            elapsed: Some(elapsed),
-                            dock_right: false,
-                            lyrics_visible: true,
-                            playing: true,
-                            typing: false,
-                        },
-                    );
-                    for toast in out.toasts {
-                        toasts.push(toast);
-                    }
-                    if state == "drop" {
-                        let rect = ctx
-                            .memory(|m| m.area_rect(Id::unique("lyrics-panel")))
-                            .unwrap_or(Rect::NOTHING);
-                        drop_hint(&ctx, &theme, rect);
-                    }
-                    toasts.show(&ctx, &theme, None, None);
-                })
-                .expect("frame");
-            pixels = px.to_vec();
+            r.frame(f64::from(i) / 30.0, |ui| {
+                let view = View {
+                    player: &player,
+                    art,
+                    next_cover: None,
+                    artist_bg: false,
+                    show_clock: false,
+                    lyrics_enabled: true,
+                    lyrics: panel
+                        .preview()
+                        .map_or_else(|| provider.get(&key), LyricsState::Found),
+                    singers: None,
+                    notes: None,
+                    notes_missing: false,
+                    now: chrono::Local::now(),
+                    capture: false,
+                    motion: false,
+                    tint: true,
+                    skip_buttons: true,
+                    lyrics_align: LyricsAlign::Right,
+                    lyrics_flow: LyricsFlow::Stacked,
+                    lyrics_writing: LyricsWriting::Ahead,
+                    sizes: Default::default(),
+                    up_next_size: 1.0,
+                };
+                classic::draw(ui, &view);
+                let ctx = ui.ctx().clone();
+                glass.follow(&ctx, Some(&gpu), &theme, true);
+                let material = material.over(glass.pane());
+                let out = panel.show(
+                    &ctx,
+                    &theme,
+                    &material,
+                    &Env {
+                        provider: &provider,
+                        elapsed: Some(elapsed),
+                        dock_right: false,
+                        lyrics_visible: true,
+                        playing: true,
+                        typing: false,
+                    },
+                );
+                for toast in out.toasts {
+                    toasts.push(toast);
+                }
+                if state == "drop" {
+                    let rect = ctx
+                        .memory(|m| m.area_rect(Id::unique("lyrics-panel")))
+                        .unwrap_or(Rect::NOTHING);
+                    drop_hint(&ctx, &theme, rect);
+                }
+                toasts.show(&ctx, &theme, None, None);
+            });
         }
-        image::RgbaImage::from_raw(w, h, pixels)
-            .expect("image")
-            .save(&out)
-            .expect("save");
+        r.picture().save(&out).expect("save");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

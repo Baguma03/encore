@@ -19,7 +19,7 @@ use crate::player::{Command, PlayState, Player, PlayerState, SongInfo};
 use crate::ui::export_panel::{ExportPanel, LiveLook, Marks, PanelResult, SongNotes};
 use crate::ui::fonts::{self, DisplayFonts, TextLook};
 use crate::ui::handwritten::is_wide;
-use crate::ui::kit::Material;
+use crate::ui::kit::{Glass, Material};
 use crate::ui::lyrics_panel::{self, LyricsPanel};
 use crate::ui::pages;
 use crate::ui::panel_theme::{is_light, PanelTheme, ThemeSwitch};
@@ -173,6 +173,8 @@ pub struct App {
     toasts: Toasts,
     /// Whether the panels are light or dark, with the blend after that changes.
     theme_switch: ThemeSwitch,
+    /// What the window and the dialogs are made of.
+    glass: Glass,
     keys: Keys,
     window: AppWindow,
     menu_button: MenuButton,
@@ -248,6 +250,7 @@ impl App {
             export_queue: VecDeque::new(),
             toasts,
             theme_switch: ThemeSwitch::new(light),
+            glass: Glass::default(),
             keys: Keys::default(),
             window: AppWindow::default(),
             menu_button: MenuButton::default(),
@@ -439,7 +442,8 @@ impl App {
         let lyrics = self.song_lyrics(panel.song());
         panel.refresh_lyrics(&lyrics, position);
         panel.refresh_notes(song_notes(&self.genius, panel.song(), panel.lyrics()));
-        let material = Material::new(art_view(&self.art, &self.colour_source), self.settings.tint);
+        let material = Material::new(art_view(&self.art, &self.colour_source), self.settings.tint)
+            .over(self.glass.pane());
         match panel.show(
             ctx,
             theme,
@@ -607,7 +611,7 @@ impl App {
 
     /// What the panels' surfaces are made of.
     fn material(&self) -> Material<'_> {
-        Material::new(self.art_view(), self.settings.tint)
+        Material::new(self.art_view(), self.settings.tint).over(self.glass.pane())
     }
 
     /// Colours and scale of the panels, following the cover's colours with their cross-fade, the
@@ -732,7 +736,7 @@ impl eframe::App for App {
         self.atlas.apply(raw_input, ctx.zoom_factor(), text, song);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
         if let Some(fullscreen) = ctx.input(|i| i.viewport().fullscreen) {
@@ -769,6 +773,9 @@ impl eframe::App for App {
         if self.menu_button.show(&ctx, &theme, covered) {
             self.run_action(&ctx, Action::ToggleWindow, &state);
         }
+        let over = self.window.shows(&ctx) || self.open(&state).covers();
+        self.glass
+            .follow(&ctx, frame.wgpu_render_state(), &theme, over);
         let volume = self.playback.volume(&state, Instant::now());
         let choice = self.show_window(&ctx, &theme, &state, &lyrics.state, position, volume);
         if let Some(choice) = choice {

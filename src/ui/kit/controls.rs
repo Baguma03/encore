@@ -10,7 +10,7 @@ use egui::{
 };
 
 use super::super::panel_theme::PanelTheme;
-use super::super::scheme::{mix, Ink};
+use super::super::scheme::Ink;
 use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
 use super::super::{font_light, with_alpha, ArtView};
 use super::surface::crop;
@@ -23,15 +23,12 @@ use crate::art::ArtTextures;
 /// How long a control takes to show that it is hovered, pressed or selected, in seconds.
 pub const EASE: f32 = 0.12;
 
-/// How far a pressed control goes from its level in dark panels, the level of the lists being 1:
-/// below that of the card and of the base, so that it still stands out from both.
-const PRESS_DEPTH: f32 = 1.6;
+/// Opacity of the black that a pressed control has in dark panels, in place of its step: it goes
+/// below what it lies on.
+const PRESS_DEPTH: f32 = 0.16;
 /// How much a press changes what the pointer lights up, in dark and in light panels. It darkens in
 /// both, and so does the pointer in light ones.
 const PRESS_LIGHT: [f32; 2] = [-0.6, 0.6];
-/// How deep the track of segments is let into a card, a list being 1 deep. Half as much when it
-/// cannot be used.
-const TRACK_DEPTH: f32 = 1.6;
 
 /// Side of an icon, on a button and in front of a text alike.
 pub const ICON: f32 = 18.0;
@@ -69,10 +66,8 @@ const BAR_BUTTON_LIT: f32 = 1.12;
 const BAR_BUTTON_PRESSED: f32 = 0.9;
 const ON_DOT: f32 = 2.0;
 const ON_DOT_DROP: f32 = 18.0;
-/// Corner radius of a tile, and opacity of its fill in dark and in light panels: so faint that it
-/// and the panel look like one surface.
+/// Corner radius of a tile.
 const TILE_RADIUS: f32 = 16.0;
-const TILE_FILL: [f32; 2] = [0.04, 0.36];
 /// Thickness of the line along the foot of a tile, at rest and under the pointer, and opacity of 255
 /// of the part ahead.
 const TILE_LINE: [f32; 2] = [3.0, 7.0];
@@ -124,12 +119,18 @@ pub(super) struct Touch {
 }
 
 impl Touch {
-    /// The fill of a control on its level. In dark panels a press takes it further down than the
+    /// The translucent fill of a control. In dark panels a press takes it further down than the
     /// pointer takes it up.
     fn fill(self, t: &PanelTheme) -> Color32 {
-        let sunk = PRESS_DEPTH * self.press * (1.0 - t.light);
+        let sunk = self.press * (1.0 - t.light);
         let light = lerp(self.hover, self.light(t), t.light);
-        mix(t.recess, t.lit(t.control, light), sunk)
+        let pressed = with_alpha(Color32::BLACK, PRESS_DEPTH);
+        t.lit_step(light).lerp_to_gamma(pressed, sunk)
+    }
+
+    /// How far the accent is lit up: less than 0 when it is pressed.
+    pub(super) fn accent(self) -> f32 {
+        self.hover - 2.0 * self.press
     }
 
     /// How far the control is lit up, more than 1 when it is pressed in a light panel.
@@ -193,9 +194,8 @@ pub fn chip(ui: &mut Ui, t: &PanelTheme, text: &str, on: bool, enabled: bool) ->
     let painter = ui.painter();
     let radius = t.px(CONTROL_RADIUS);
     let color = if enabled {
-        painter.extend(raised(t, rect, radius, touch.fill(t)));
-        let on = with_alpha(t.lit_accent(t.accent, touch.light(t)), on_t);
-        painter.rect_filled(rect, radius, on);
+        let on = t.lit_accent(touch.accent());
+        painter.rect_filled(rect, radius, touch.fill(t).lerp_to_gamma(on, on_t));
         t.text.lerp_to_gamma(t.on_accent, on_t)
     } else {
         painter.rect_filled(rect, radius, t.disabled_fill(on));
@@ -258,12 +258,8 @@ pub fn segmented(
     let id = track_response.id;
     let inset = t.px(INSET);
     let radius = t.px(CONTROL_RADIUS);
-    let depth = if enabled {
-        TRACK_DEPTH
-    } else {
-        TRACK_DEPTH / 2.0
-    };
-    let fill = mix(t.recess, t.card, depth);
+    let depth = if enabled { 1.0 } else { 0.5 };
+    let fill = t.step.gamma_multiply(depth);
     ui.painter().rect_filled(track, radius, fill);
 
     // Room to spare goes to all alike.
@@ -293,10 +289,7 @@ pub fn segmented(
             hit_at(ui, place, id.with(i), enabled)
         })
         .collect();
-    let lights: Vec<f32> = responses
-        .iter()
-        .map(|r| touch(ui, r, enabled).light(t))
-        .collect();
+    let touches: Vec<Touch> = responses.iter().map(|r| touch(ui, r, enabled)).collect();
 
     // The filled segment slides from one option to the next.
     let at = ui
@@ -304,9 +297,10 @@ pub fn segmented(
         .animate_value_with_time(id.with("at"), selected as f32, EASE);
     let radius = radius - inset;
     let painter = ui.painter();
-    for (i, (segment, &lit)) in segments.iter().zip(&lights).enumerate() {
+    for (i, (segment, touch)) in segments.iter().zip(&touches).enumerate() {
         if i != selected {
-            painter.rect_filled(*segment, radius, t.layer(glow(0, 16, lit)));
+            let lit = t.layer(glow(0, 16, touch.light(t)));
+            painter.rect_filled(*segment, radius, lit);
         }
     }
     let before = segments.get(at.floor() as usize);
@@ -314,8 +308,7 @@ pub fn segmented(
     if let Some((before, after)) = before.zip(after) {
         let place = before.lerp_towards(after, at.fract());
         let fill = if enabled {
-            let lit = lights.get(selected).copied().unwrap_or(0.0);
-            t.lit_accent(t.accent, lit)
+            t.lit_accent(touches.get(selected).map_or(0.0, |touch| touch.accent()))
         } else {
             t.disabled_fill(true)
         };
@@ -324,7 +317,9 @@ pub fn segmented(
     for (i, (text, segment)) in options.iter().zip(&segments).enumerate() {
         let color = if enabled {
             let covered = (1.0 - (at - i as f32).abs()).max(0.0);
-            let rest = t.body.lerp_to_gamma(t.heading, lights[i].min(1.0));
+            let rest = t
+                .body
+                .lerp_to_gamma(t.heading, touches[i].light(t).min(1.0));
             rest.lerp_to_gamma(t.on_accent, covered)
         } else {
             t.disabled_text()
@@ -345,8 +340,8 @@ pub(super) fn switch_size(t: &PanelTheme) -> Vec2 {
     Vec2::new(t.px(SWITCH.x), t.px(SWITCH.y))
 }
 
-/// Paints a switch over `rect`, which `response` is for, as far along as it has eased, and `lit`
-/// up by the pointer.
+/// Paints a switch over `rect`, which `response` is for, as far along as it has eased, and lit up by
+/// `touch`.
 pub(super) fn paint_switch(
     ui: &Ui,
     t: &PanelTheme,
@@ -354,23 +349,23 @@ pub(super) fn paint_switch(
     response: &Response,
     on: bool,
     enabled: bool,
-    lit: f32,
+    touch: Touch,
 ) {
     let on_t = ui.ctx().animate_bool_with_time(response.id, on, EASE);
     let painter = ui.painter();
     let radius = rect.height() / 2.0;
     let knob = if enabled {
-        painter.rect_filled(rect, radius, t.switch_track(lit));
+        painter.rect_filled(rect, radius, t.switch_track(touch.light(t)));
         if on_t > 0.0 {
             let mut painter = painter.clone();
             painter.multiply_opacity(on_t);
-            fill_accent(&painter, t, rect, radius, lit);
+            fill_accent(&painter, t, rect, radius, touch.accent());
         }
         t.switch_knob().lerp_to_gamma(t.on_accent, on_t)
     } else {
         let track = t.disabled_fill(on);
         painter.rect_filled(rect, radius, track);
-        t.disabled_text().lerp_to_gamma(track, 0.4)
+        t.disabled_text().lerp_to_gamma(t.card.blend(track), 0.4)
     };
     let x = rect.left() + radius + on_t * (rect.width() - rect.height());
     let center = Pos2::new(x, rect.center().y);
@@ -419,11 +414,11 @@ pub fn button(
             t.disabled_text()
         }
         (Emphasis::Primary, true) => {
-            fill_accent(painter, t, rect, radius, touch.light(t));
+            fill_accent(painter, t, rect, radius, touch.accent());
             t.on_accent
         }
         (Emphasis::Secondary, true) => {
-            painter.extend(raised(t, rect, radius, touch.fill(t)));
+            painter.rect_filled(rect, radius, touch.fill(t));
             t.heading
         }
     };
@@ -470,7 +465,7 @@ pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
         if on_t > 0.0 {
             let mut painter = painter.clone();
             painter.multiply_opacity(on_t);
-            fill_accent(&painter, t, rect, radius, touch.light(t));
+            fill_accent(&painter, t, rect, radius, touch.accent());
         }
         let rest = t.text.lerp_to_gamma(t.heading, touch.hover);
         rest.lerp_to_gamma(t.on_accent, on_t)
@@ -564,15 +559,9 @@ pub fn bar_button(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, button: &BarButto
     response
 }
 
-/// The fill of a tile, a faint step lighter than the panel that it lies on.
-pub(super) fn tile_fill(t: &PanelTheme) -> Color32 {
-    let [dark, light] = TILE_FILL;
-    with_alpha(t.heading, dark).lerp_to_gamma(with_alpha(t.card, light), t.light)
-}
-
-/// Paints a tile over `rect`, on a floating bar.
+/// Paints a tile over `rect`, on a floating bar: a faint step lighter than that.
 pub fn paint_tile(painter: &Painter, t: &PanelTheme, rect: Rect) {
-    painter.rect_filled(rect, t.px(TILE_RADIUS), tile_fill(t));
+    painter.rect_filled(rect, t.px(TILE_RADIUS), t.step);
 }
 
 /// Paints how far something is, from 0 to 1, as a line along the foot of the tile over `rect`, cut
@@ -641,7 +630,7 @@ pub fn play_button(
     let disc = Rect::from_center_size(rect.center(), Vec2::splat(side));
     let painter = ui.painter();
     let color = if enabled {
-        fill_accent(painter, t, disc, side / 2.0, touch.light(t));
+        fill_accent(painter, t, disc, side / 2.0, touch.accent());
         t.on_accent
     } else {
         painter.circle_filled(disc.center(), side / 2.0, t.disabled_fill(true));
@@ -703,6 +692,7 @@ pub fn paint_large_cover(painter: &Painter, t: &PanelTheme, rect: Rect, art: &Ar
     painter.add(shadow(t, 10.0, 24.0, alpha).as_shape(rect, radius));
     let paint = |painter: &Painter, art: Option<&ArtTextures>| {
         if !paint_picture(painter, rect, radius, art.map(|art| &art.cover)) {
+            // It lies on its own shadow and, as the covers fade, on another one.
             painter.extend(raised(t, rect, radius, t.card));
             let side = Vec2::splat((LARGE_NOTE * rect.width()).round_ui());
             let place = Rect::from_center_size(rect.center(), side);
@@ -742,7 +732,8 @@ pub fn floating_button(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, icon: Icon) 
     let painter = ui.painter();
     let radius = t.px(CONTROL_RADIUS);
     painter.add(shadow(t, 2.0, 12.0, 110).as_shape(rect, radius));
-    painter.extend(raised(t, rect, radius, touch.fill(t)));
+    let fill = t.lit(t.card, touch.light(t));
+    painter.extend(raised(t, rect, radius, fill));
     let color = t.text.lerp_to_gamma(t.heading, touch.hover);
     icon.paint(painter, icon_place(t, rect), color);
     response
@@ -755,7 +746,7 @@ pub fn nudge(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, icon: Icon, enabled: b
     let painter = ui.painter();
     let radius = t.px(CONTROL_RADIUS);
     let color = if enabled {
-        painter.extend(raised(t, rect, radius, touch.fill(t)));
+        painter.rect_filled(rect, radius, touch.fill(t));
         t.heading
     } else {
         painter.rect_filled(rect, radius, t.disabled_fill(false));
@@ -785,7 +776,7 @@ pub fn paint_key_cap(painter: &Painter, t: &PanelTheme, text: &str, left_center:
     let radius = t.px(CAP_RADIUS);
     // A whole outline would stand out more than what the key does.
     let stroke = Stroke::new(t.px(1.0), with_alpha(t.outline, CAP_OUTLINE));
-    painter.rect(cap, radius, t.control, stroke, StrokeKind::Inside);
+    painter.rect(cap, radius, t.step, stroke, StrokeKind::Inside);
     let place = Align2::CENTER_CENTER.anchor_size(cap.center(), galley.size());
     painter.galley(place.min, galley, t.text);
     width
@@ -825,7 +816,7 @@ pub fn field(
         .align(Align2::LEFT_CENTER)
         .frame(
             Frame::new()
-                .fill(t.control)
+                .fill(t.step)
                 .stroke(stroke)
                 .corner_radius(t.px(CONTROL_RADIUS))
                 .inner_margin(margin(t, GAP_L, 0.0)),
