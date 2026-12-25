@@ -1,8 +1,7 @@
 //! What the panels are built from: sizes, text, sections, cards and rows here, buttons and other
-//! controls in `controls.rs`, the icons in `icons.rs`, the logo in `logo.rs`, and what their surfaces are
-//! made of in `surface.rs`.
-//! `sheet.rs` shows all of it in one picture. The sizes are those of a
-//! 1920×1080 window; whatever draws with one passes it through [`PanelTheme::px`] once.
+//! controls in `controls.rs`, the icons in `icons.rs`, the logo in `logo.rs`, and what their
+//! surfaces are made of in `surface.rs`. `sheet.rs` shows all of it in one picture. The sizes are
+//! those of a 1920×1080 window; whatever draws with one passes it through [`PanelTheme::px`] once.
 
 mod controls;
 mod glass;
@@ -17,8 +16,8 @@ use std::sync::Arc;
 use egui::emath::GuiRounding;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align, Align2, Color32, FontId, Frame, Galley, Label, Layout, Margin, Painter, Pos2, Rect,
-    Response, RichText, Sense, Shape, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, FontId, Frame, Galley, Label, Layout, Margin, Mesh, Painter, Pos2,
+    Rangef, Rect, Response, RichText, Sense, Shape, Ui, UiBuilder, Vec2,
 };
 
 pub use controls::*;
@@ -32,11 +31,13 @@ pub use sheet::Script;
 pub use surface::*;
 
 use super::panel_theme::PanelTheme;
+use super::widgets::{ease, lerp};
 use super::{font_bold, font_light};
 
 /// Text sizes: the one thing that a page is about, bold, and the line below it; a panel's title,
-/// bold; the headings of a page's sections, bold; the labels of controls and the headings of cards,
-/// bold; everything else; and hints and other side notes.
+/// bold; the headings of a page's sections, bold; the lines of a song in a [`lyrics_well`]; the
+/// labels of controls and the headings of cards, bold; everything else; and hints and other side
+/// notes.
 const LEAD: f32 = 30.0;
 const LEAD_LINE: f32 = 18.0;
 /// Size of a song's title and of its artist on the card of the current song, and on others.
@@ -44,12 +45,15 @@ const SONG: [f32; 2] = [19.0, BODY];
 const OTHER_SONG: [f32; 2] = [16.0, SMALL];
 const TITLE: f32 = 22.0;
 const SECTION: f32 = 16.0;
+const LINE: f32 = 15.0;
 const CONTROL: f32 = 14.0;
 const BODY: f32 = 14.0;
 const SMALL: f32 = 12.5;
+/// Size of a time that is set, bold.
+const TIME: f32 = 26.0;
 /// Width that every digit of a [`TimeText`] has at least, as a share of the text's size: that of
-/// the widest.
-const DIGIT: f32 = 0.62;
+/// the widest, in the light font and in the bold one.
+const DIGIT: [f32; 2] = [0.62, 0.68];
 
 /// Height of a floating bar, whose ends are round.
 pub const BAR_HEIGHT: f32 = 64.0;
@@ -78,21 +82,27 @@ const SECTION_GAPS: [f32; 2] = [28.0, 48.0];
 const ICON_COLUMN: f32 = 20.0;
 const ICON_GAP: f32 = 10.0;
 
-/// Heights of a control and of a panel's main buttons.
+/// Heights of a control, of a panel's main buttons and of the one main button of a page.
 pub const CONTROL_HEIGHT: f32 = 30.0;
 pub const ACTION_HEIGHT: f32 = 38.0;
+pub const MAIN_HEIGHT: f32 = 48.0;
+
+/// How far a [`lyrics_well`] reaches beyond the column that its texts keep to, its corner radius,
+/// and the height over which lines fade towards an end with more beyond it.
+pub const WELL_REACH: f32 = 20.0;
+const WELL_RADIUS: f32 = 18.0;
+const WELL_FADE: f32 = 56.0;
 
 /// Room between the edge of a list or text box and its contents.
 const WELL_PAD: f32 = 4.0;
-/// Width of the labels in front of rows of controls.
-const ROW_LABEL: f32 = 64.0;
 /// Width of the labels of facts, with the room after them, and the room above and below a fact.
 const FACT_LABEL: f32 = 124.0;
 const FACT_PAD: f32 = 6.0;
 /// Heights of a setting's row, and the gap between its label and its quiet line in a full one. On a
 /// page the two are close, so that they stay apart from the rows above and below.
-const COMPACT_ROW: f32 = 40.0;
 const PAGE_ROW: f32 = 42.0;
+/// Least width of a row on a page that has the reason beside its label.
+const NOTE_BESIDE: f32 = 240.0;
 const FULL_ROW: f32 = 56.0;
 const LABEL_GAP: f32 = 2.0;
 /// Most width of the text of an empty state, and the sides of its disc and of the icon on it.
@@ -122,6 +132,12 @@ fn section_font(t: &PanelTheme) -> FontId {
     font_bold(t.px(SECTION))
 }
 
+/// The font of a song's line, which is `bold` where it stands out.
+pub fn line_font(t: &PanelTheme, bold: bool) -> FontId {
+    let font = if bold { font_bold } else { font_light };
+    font(t.px(LINE))
+}
+
 pub fn control_font(t: &PanelTheme) -> FontId {
     font_bold(t.px(CONTROL))
 }
@@ -132,6 +148,10 @@ pub fn body_font(t: &PanelTheme) -> FontId {
 
 pub fn small_font(t: &PanelTheme) -> FontId {
     font_light(t.px(SMALL))
+}
+
+pub fn small_bold_font(t: &PanelTheme) -> FontId {
+    font_bold(t.px(SMALL))
 }
 
 /// The size of [`body_font`] in monospace, for LRC text and the times beside it.
@@ -153,7 +173,28 @@ pub struct TimeText {
 
 impl TimeText {
     pub fn new(painter: &Painter, t: &PanelTheme, text: &str, color: Color32) -> Self {
-        let font = body_font(t);
+        Self::with(painter, text, body_font(t), DIGIT[0], color)
+    }
+
+    /// A time that is set, large and bold, or with this `share` of that size.
+    pub fn large(
+        painter: &Painter,
+        t: &PanelTheme,
+        text: &str,
+        color: Color32,
+        share: f32,
+    ) -> Self {
+        Self::with(
+            painter,
+            text,
+            font_bold(t.px(TIME) * share),
+            DIGIT[1],
+            color,
+        )
+    }
+
+    /// The `text` in `font`, whose widest digit is this `digit` wide.
+    fn with(painter: &Painter, text: &str, font: FontId, digit: f32, color: Color32) -> Self {
         // Glyphs are drawn on whole pixels, so only whole widths keep each in its place.
         let pixel = painter.pixels_per_point();
         let whole = |width: f32| (width * pixel).ceil() / pixel;
@@ -164,7 +205,7 @@ impl TimeText {
         for (i, c) in text.char_indices() {
             let own = painter.fonts_mut(|fonts| fonts.glyph_width(&font, c));
             let wide = whole(if c.is_ascii_digit() {
-                DIGIT * font.size
+                digit * font.size
             } else {
                 own
             });
@@ -181,6 +222,10 @@ impl TimeText {
 
     pub fn width(&self) -> f32 {
         self.size.x
+    }
+
+    pub fn size(&self) -> Vec2 {
+        self.size
     }
 
     /// Paints the time at the right end of `place`, half way down.
@@ -252,8 +297,8 @@ pub fn heading(ui: &mut Ui, t: &PanelTheme, text: &str) {
 }
 
 /// Heading of a section of a page: `icon` at the left edge of the page's icons and `title` at that
-/// of its texts, which everything below it has too.
-pub fn section(ui: &mut Ui, t: &PanelTheme, icon: Icon, title: &str) {
+/// of its texts, which everything below it has too. Returns where the heading is.
+pub fn section(ui: &mut Ui, t: &PanelTheme, icon: Icon, title: &str) -> Rect {
     let side = t.px(ICON_COLUMN);
     let size = Vec2::new(ui.available_width(), side);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -263,6 +308,7 @@ pub fn section(ui: &mut Ui, t: &PanelTheme, icon: Icon, title: &str) {
     let at = rect.left_center() + Vec2::new(label_inset(t), 0.0);
     painter.text(at, Align2::LEFT_CENTER, title, section_font(t), t.heading);
     ui.add_space(t.px(GAP_S));
+    rect
 }
 
 /// Height of the heading of a [`section`], with the room below it.
@@ -323,6 +369,88 @@ pub fn fill_well(painter: &Painter, t: &PanelTheme, rect: Rect) {
     painter.add(well.paint(rect - well.inner_margin));
 }
 
+/// The one inset area that a page may have, for a song's lines: `contents` over `rect`, a faint
+/// step lighter than the page, with the cover of `material` in it and a thin edge. Its texts keep
+/// to the column that everything else on the page has, so the area reaches [`WELL_REACH`] beyond
+/// that.
+pub fn lyrics_well<R>(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    material: &Material<'_>,
+    rect: Rect,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let radius = t.px(WELL_RADIUS);
+    ui.painter().rect_filled(rect, radius, t.step);
+    ui.painter().extend(material.breath(t, rect));
+    ui.painter().add(accent_edge(t, rect, radius));
+    let mut inside = ui.new_child(UiBuilder::new().id_salt("lyrics-well").max_rect(rect));
+    inside.shrink_clip_rect(rect);
+    contents(&mut inside)
+}
+
+/// How clearly the lines of a list in a [`lyrics_well`] show: they fade towards its upper and its
+/// lower end where there is more to scroll to.
+#[derive(Clone, Copy, Debug)]
+pub struct Fade {
+    view: Rect,
+    reach: f32,
+    /// How much of the fade there is at the upper and at the lower end.
+    ends: [f32; 2],
+}
+
+impl Fade {
+    /// For a list `height` high that is scrolled by `offset` in the room `view`.
+    pub fn new(t: &PanelTheme, view: Rect, offset: f32, height: f32) -> Self {
+        let reach = t.px(WELL_FADE).min(view.height() / 3.0);
+        let below = height - view.height() - offset;
+        let ends = [offset, below].map(|more| (more / reach).clamp(0.0, 1.0));
+        Self { view, reach, ends }
+    }
+
+    /// The opacity at the height `y` on the screen.
+    pub fn at(&self, y: f32) -> f32 {
+        let away = [y - self.view.top(), self.view.bottom() - y];
+        let share = |i: usize| {
+            lerp(
+                1.0,
+                ease((away[i] / self.reach).clamp(0.0, 1.0)),
+                self.ends[i],
+            )
+        };
+        share(0) * share(1)
+    }
+
+    /// Paints an upright line at `x`, `width` thick, over the part of `ys` that shows.
+    pub fn line(&self, painter: &Painter, x: f32, ys: Rangef, width: f32, color: Color32) {
+        const STEPS: usize = 8;
+        let pixel = painter.pixels_per_point();
+        let width = (width * pixel).round().max(1.0) / pixel;
+        let left = ((x - width / 2.0) * pixel).round() / pixel;
+        let (top, bottom) = (self.view.top(), self.view.bottom());
+        let steps = (0..=STEPS).map(|i| self.reach * i as f32 / STEPS as f32);
+        let near = steps.clone().map(|step| top + step);
+        let far = steps.rev().map(|step| bottom - step);
+        let shown = Rangef::new(ys.min.max(top), ys.max.min(bottom));
+        if shown.min >= shown.max {
+            return;
+        }
+        let between = near.chain(far).filter(|y| shown.min < *y && *y < shown.max);
+        let mut mesh = Mesh::default();
+        for y in std::iter::once(shown.min).chain(between).chain([shown.max]) {
+            let color = color.gamma_multiply(self.at(y));
+            let next = mesh.vertices.len() as u32;
+            mesh.colored_vertex(Pos2::new(left, y), color);
+            mesh.colored_vertex(Pos2::new(left + width, y), color);
+            if next > 0 {
+                mesh.add_triangle(next - 2, next - 1, next);
+                mesh.add_triangle(next - 1, next, next + 1);
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
 /// Controls side by side that go on in a new line where the next one does not fit.
 pub fn wrapping<R>(ui: &mut Ui, t: &PanelTheme, controls: impl FnOnce(&mut Ui) -> R) -> R {
     ui.vertical(|ui| {
@@ -331,19 +459,6 @@ pub fn wrapping<R>(ui: &mut Ui, t: &PanelTheme, controls: impl FnOnce(&mut Ui) -
         ui.horizontal_wrapped(controls).inner
     })
     .inner
-}
-
-/// Label of fixed width in front of a row of controls.
-pub fn row_label(ui: &mut Ui, t: &PanelTheme, text: &str) {
-    let size = Vec2::new(t.px(ROW_LABEL), t.px(CONTROL_HEIGHT));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().text(
-        rect.left_center(),
-        Align2::LEFT_CENTER,
-        text,
-        body_font(t),
-        t.body,
-    );
 }
 
 /// A fact: its label, and its value beside it, which wraps and can be selected.
@@ -424,10 +539,8 @@ pub fn empty_state(
 /// How much room the row of a setting takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Density {
-    /// One line; the hint is a tooltip.
-    Compact,
-    /// As compact, on a page. Why the setting cannot be used is at the end of the line, or below the
-    /// label, where there is room for all of it.
+    /// One line, on a page; the hint is a tooltip. Why the setting cannot be used is at the end of
+    /// the line, or below the label, where there is room for all of it.
     Page,
     /// The hint is a quiet line below the label.
     Full,
@@ -445,21 +558,13 @@ pub struct Setting<'a> {
 }
 
 impl<'a> Setting<'a> {
-    pub const fn compact(icon: Icon, label: &'a str) -> Self {
+    pub fn full(icon: Icon, label: &'a str, hint: &'a str) -> Self {
         Self {
             icon,
             label,
-            hint: None,
-            blocked: None,
-            density: Density::Compact,
-        }
-    }
-
-    pub fn full(icon: Icon, label: &'a str, hint: &'a str) -> Self {
-        Self {
             hint: Some(hint),
+            blocked: None,
             density: Density::Full,
-            ..Self::compact(icon, label)
         }
     }
 
@@ -476,7 +581,6 @@ impl<'a> Setting<'a> {
 
     pub fn height(&self, t: &PanelTheme) -> f32 {
         t.px(match self.density {
-            Density::Compact => COMPACT_ROW,
             Density::Page => PAGE_ROW,
             Density::Full => FULL_ROW,
         })
@@ -484,7 +588,7 @@ impl<'a> Setting<'a> {
 
     fn label_font(&self, t: &PanelTheme) -> FontId {
         match self.density {
-            Density::Compact | Density::Page => body_font(t),
+            Density::Page => body_font(t),
             Density::Full => control_font(t),
         }
     }
@@ -523,7 +627,6 @@ impl<'a> Setting<'a> {
             painter.layout_job(job)
         };
         let note = match self.density {
-            Density::Compact => None,
             Density::Page => self.blocked,
             Density::Full => self.note(),
         };
@@ -534,7 +637,10 @@ impl<'a> Setting<'a> {
             // A part of the reason would say too little.
             note = note.filter(|_| whole);
             let end = left + lines[0].0.size().x + t.px(GAP_L);
-            if let Some(note) = note.take_if(|note| end + note.size().x <= rect.right()) {
+            // In a narrow row it is always below, so that such rows side by side are alike.
+            let wide = rect.width() >= t.px(NOTE_BESIDE);
+            let beside = |note: &mut Arc<Galley>| wide && end + note.size().x <= rect.right();
+            if let Some(note) = note.take_if(beside) {
                 let place = Align2::RIGHT_CENTER.align_size_within_rect(note.size(), rect);
                 painter.galley(place.min, note, t.muted);
             }
@@ -542,7 +648,7 @@ impl<'a> Setting<'a> {
         lines.extend(note.map(|note| (note, t.muted)));
         let gap = match self.density {
             Density::Full => t.px(LABEL_GAP),
-            Density::Compact | Density::Page => 0.0,
+            Density::Page => 0.0,
         };
         let height = lines.iter().map(|(l, _)| l.size().y + gap).sum::<f32>() - gap;
         let mut top = rect.center().y - height / 2.0;
@@ -570,8 +676,8 @@ pub fn settings<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// The row of a setting: its icon and label, and `control`, which is `width` wide, at the right.
-/// A control wider than half the row goes below the label, in a column from the label's left edge to
-/// the end of the row.
+/// Where there is no room beside the label the control goes below it, in a column from the label's
+/// left edge to the end of the row.
 pub fn setting_row<R>(
     ui: &mut Ui,
     t: &PanelTheme,
@@ -581,7 +687,10 @@ pub fn setting_row<R>(
 ) -> R {
     let gaps = Vec2::splat(t.px(GAP_S));
     let room = ui.available_width();
-    let below = width > room / 2.0;
+    let label = setting.label.to_owned();
+    let painter = ui.painter();
+    let label = painter.layout_no_wrap(label, setting.label_font(t), Color32::PLACEHOLDER);
+    let below = label_inset(t) + label.size().x + t.px(GAP_M) + width > room;
     let size = Vec2::new(room, setting.height(t));
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let mut label = rect;
@@ -609,17 +718,6 @@ pub fn setting_row<R>(
     let label = ui.interact(label, response.id.with("label"), Sense::hover());
     setting.tooltip(label, whole);
     result
-}
-
-/// The least width of a [`switch_row`] that shows its whole label.
-pub fn switch_width(ui: &Ui, t: &PanelTheme, setting: &Setting<'_>) -> f32 {
-    let font = setting.label_font(t);
-    let label = setting.label.to_owned();
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label, font, Color32::PLACEHOLDER);
-    let width = label_inset(t) + galley.size().x + t.px(GAP_M) + switch_size(t).x;
-    width.ceil()
 }
 
 /// The row of a setting that is on or off. The whole row takes the click, and the caller flips the
@@ -945,12 +1043,18 @@ mod tests {
 
     #[test]
     fn the_accent_is_lighter_under_the_pointer_and_darker_pressed() {
-        let controls: [Draw; 4] = [
+        let controls: [Draw; 5] = [
             |ui, t| drop(chip(ui, t, "Right", true, true)),
             |ui, t| drop(button(ui, t, Emphasis::Primary, None, "Right", true)),
+            |ui, t| drop(main_button(ui, t, "Right", Some("Note"), true)),
             |ui, t| drop(nav(ui, t, true, true)),
             |ui, t| {
-                switch_row(ui, t, &Setting::compact(Icon::Motion, "Right"), true);
+                switch_row(
+                    ui,
+                    t,
+                    &Setting::on_page(Icon::Motion, "Right", "Hint"),
+                    true,
+                );
             },
         ];
         let pos = Pos2::new(30.0, 15.0);
@@ -1013,12 +1117,14 @@ mod tests {
                 takes_click(|ui| chip(ui, &t, "Right", false, enabled)),
                 takes_click(|ui| {
                     let blocked = (!enabled).then_some("Why");
-                    let setting = Setting::compact(Icon::Motion, "Motion").blocked(blocked);
+                    let setting = Setting::on_page(Icon::Motion, "Motion", "Hint").blocked(blocked);
                     switch_row(ui, &t, &setting, true)
                 }),
                 takes_click(|ui| button(ui, &t, Emphasis::Primary, None, "Save", enabled)),
                 takes_click(|ui| icon_button(ui, &t, place, id, Icon::Cross, false, enabled)),
                 takes_click(|ui| nudge(ui, &t, place, id, Icon::Plus, enabled)),
+                takes_click(|ui| main_button(ui, &t, "Export", None, enabled)),
+                takes_click(|ui| small_button(ui, &t, place, id, "Cancel", enabled)),
                 takes_click(|ui| nav(ui, &t, false, enabled)),
                 takes_click(|ui| play_button(ui, &t, place, id, true, enabled)),
                 takes_click(|ui| {
@@ -1031,7 +1137,7 @@ mod tests {
                     bar_button(ui, &t, place, id, &button)
                 }),
             ];
-            assert_eq!(taken, [enabled; 8]);
+            assert_eq!(taken, [enabled; 10]);
         }
     }
 
@@ -1308,8 +1414,14 @@ mod tests {
                     fact(ui, &t, "Size", "1920 × 1080");
                 });
                 settings(ui, |ui| {
-                    switch_row(ui, &t, &Setting::compact(Icon::Motion, "Motion"), true);
-                    let blocked = Setting::compact(Icon::Clock, "Clock").blocked(Some("Why"));
+                    switch_row(
+                        ui,
+                        &t,
+                        &Setting::on_page(Icon::Motion, "Motion", "Hint"),
+                        true,
+                    );
+                    let blocked =
+                        Setting::on_page(Icon::Clock, "Clock", "Hint").blocked(Some("Why"));
                     switch_row(ui, &t, &blocked, true);
                 });
             });
@@ -1401,11 +1513,11 @@ mod tests {
         for scale in [1.0, 4.0 / 3.0, 2.0] {
             let t = scaled(scale);
             for (setting, height) in [
-                (Setting::compact(Icon::Motion, "Motion"), COMPACT_ROW),
+                (Setting::on_page(Icon::Motion, "Motion", "Hint"), PAGE_ROW),
                 (Setting::full(Icon::Motion, "Motion", "Hint"), FULL_ROW),
             ] {
-                // Up to half of the row.
-                for width in [t.px(60.0), t.px(400.0) / 2.0] {
+                // As long as there is room beside the label.
+                for width in [t.px(60.0), t.px(300.0)] {
                     let (row, control) = row_with(&t, &setting, width);
                     assert_eq!(row.height(), t.px(height), "{scale}");
                     assert!((control.right() - row.right()).abs() < 0.1, "{control:?}");
@@ -1426,7 +1538,7 @@ mod tests {
             ui.set_max_width(600.0);
             let options = ["Share", "High"];
             let width = segmented_width(ui, &t, &options);
-            let setting = Setting::compact(Icon::Quality, "Quality");
+            let setting = Setting::on_page(Icon::Quality, "Quality", "Hint");
             setting_row(ui, &t, &setting, width, |ui| {
                 segmented(ui, &t, &options, 0, true);
             });
@@ -1445,10 +1557,10 @@ mod tests {
         for scale in [1.0, 4.0 / 3.0, 2.0] {
             let t = scaled(scale);
             for (setting, height) in [
-                (Setting::compact(Icon::Style, "Style"), COMPACT_ROW),
+                (Setting::on_page(Icon::Style, "Style", "Hint"), PAGE_ROW),
                 (Setting::full(Icon::Style, "Style", "Hint"), FULL_ROW),
             ] {
-                let (row, control) = row_with(&t, &setting, t.px(400.0) / 2.0 + 1.0);
+                let (row, control) = row_with(&t, &setting, t.px(330.0));
                 assert_eq!(control.top(), row.top() + t.px(height), "{scale}");
                 assert_eq!(control.left(), row.left() + label_inset(&t), "{scale}");
                 assert!((control.right() - row.right()).abs() < 0.1, "{scale}");
@@ -1485,15 +1597,6 @@ mod tests {
             for (setting, note) in [(full, hint), (full.blocked(Some(why)), why)] {
                 // There is nothing more to say in a tooltip.
                 assert_eq!(texts_of(&setting, switch), [["Motion", note]; 2]);
-            }
-            let compact = Setting {
-                density: Density::Compact,
-                ..full
-            };
-            for (setting, note) in [(compact, hint), (compact.blocked(Some(why)), why)] {
-                let [rest, hovered] = texts_of(&setting, switch);
-                assert_eq!(rest, ["Motion"]);
-                assert_eq!(hovered, ["Motion", note]);
             }
             let page = Setting::on_page(Icon::Motion, "Motion", hint);
             let [rest, hovered] = texts_of(&page, switch);
@@ -1555,46 +1658,125 @@ mod tests {
         for scale in [1.0, 4.0 / 3.0, 2.0] {
             let t = scaled(scale);
             let place = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(200.0, 40.0));
-            // How far the middle of each character is from the end of the time, and its width.
-            let measure = |time: &str| {
-                let mut width = 0.0;
-                let drawn = shapes(|ui| {
-                    let time = TimeText::new(ui.painter(), &t, time, t.text);
-                    width = time.width();
-                    time.paint(ui.painter(), place);
-                });
-                let [Shape::Text(text)] = &drawn[..] else {
-                    panic!("one text");
+            for large in [false, true] {
+                let cell = t.px([BODY, TIME][usize::from(large)] * DIGIT[usize::from(large)]);
+                // How far the middle of each character is from the end of the time, and its width.
+                let measure = |time: &str| {
+                    let mut width = 0.0;
+                    let drawn = shapes(|ui| {
+                        let time = if large {
+                            TimeText::large(ui.painter(), &t, time, t.text, 1.0)
+                        } else {
+                            TimeText::new(ui.painter(), &t, time, t.text)
+                        };
+                        width = time.width();
+                        time.paint(ui.painter(), place);
+                    });
+                    let [Shape::Text(text)] = &drawn[..] else {
+                        panic!("one text");
+                    };
+                    assert_eq!(text.galley.text(), time);
+                    let glyphs = text.galley.rows.iter().flat_map(|row| &row.glyphs);
+                    let middles = glyphs.map(|glyph| {
+                        let digit = glyph.chr.is_ascii_digit();
+                        assert!(
+                            !digit || glyph.advance_width <= cell + 0.1,
+                            "{scale} {glyph:?}"
+                        );
+                        let middle = text.pos.x + glyph.pos.x + glyph.advance_width / 2.0;
+                        place.right() - middle
+                    });
+                    (middles.collect::<Vec<f32>>(), width)
                 };
-                assert_eq!(text.galley.text(), time);
-                let glyphs = text.galley.rows.iter().flat_map(|row| &row.glyphs);
-                let middles = glyphs.map(|glyph| {
-                    assert!(!glyph.chr.is_ascii_digit() || glyph.advance_width <= t.px(8.7));
-                    let middle = text.pos.x + glyph.pos.x + glyph.advance_width / 2.0;
-                    place.right() - middle
-                });
-                (middles.collect::<Vec<f32>>(), width)
-            };
-            let (first, width) = measure("00:00");
-            // In the middle of its cell, as near as a whole pixel.
-            let same = |a: f32, b: f32| (a - b).abs() < 1.05;
-            assert!(same(first[4], t.px(DIGIT * BODY).ceil() / 2.0));
-            for digit in 1..10 {
-                let time = format!("{digit}{digit}:{digit}{digit}");
-                let (middles, own) = measure(&time);
-                assert!((own - width).abs() < 0.01, "{time} {own} {width}");
-                for (a, b) in middles.iter().zip(&first) {
-                    assert!(same(*a, *b), "{scale} {time} {a} {b}");
+                let (first, width) = measure("00:00");
+                // In the middle of its cell, as near as a whole pixel.
+                let same = |a: f32, b: f32| (a - b).abs() < 1.05;
+                assert!(same(first[4], cell.ceil() / 2.0));
+                for digit in 1..10 {
+                    let time = format!("{digit}{digit}:{digit}{digit}");
+                    let (middles, own) = measure(&time);
+                    assert!((own - width).abs() < 0.01, "{time} {own} {width}");
+                    for (a, b) in middles.iter().zip(&first) {
+                        assert!(same(*a, *b), "{scale} {time} {a} {b}");
+                    }
+                    assert_eq!(middles[2], first[2], "the colon of {time}");
                 }
-                assert_eq!(middles[2], first[2], "the colon of {time}");
-            }
-            // A shorter time ends in the same place.
-            let (short, _) = measure("9:41");
-            assert!((short[1] - first[2]).abs() < 0.01);
-            for (a, b) in short.iter().rev().zip(first.iter().rev()) {
-                assert!(same(*a, *b), "{scale} {a} {b}");
+                // A shorter time ends in the same place.
+                let (short, _) = measure("9:41");
+                assert!((short[1] - first[2]).abs() < 0.01);
+                for (a, b) in short.iter().rev().zip(first.iter().rev()) {
+                    assert!(same(*a, *b), "{scale} {a} {b}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_list_fades_only_where_there_is_more_of_it() {
+        let t = PanelTheme::default();
+        let view = Rect::from_min_size(Pos2::new(0.0, 100.0), Vec2::new(300.0, 300.0));
+        let (top, middle, bottom) = (101.0, 250.0, 399.0);
+        let at = |offset, height| {
+            let fade = Fade::new(&t, view, offset, height);
+            [top, middle, bottom].map(|y| fade.at(y))
+        };
+        assert_eq!(at(0.0, 200.0), [1.0; 3]);
+        assert_eq!(at(0.0, 300.0), [1.0; 3]);
+        for (offset, ends) in [(0.0, [1.0, 0.0]), (300.0, [0.0, 0.0]), (700.0, [0.0, 1.0])] {
+            let [above, inside, below] = at(offset, 1000.0);
+            assert_eq!(inside, 1.0);
+            assert!((above - ends[0]).abs() < 0.05, "{offset} {above}");
+            assert!((below - ends[1]).abs() < 0.05, "{offset} {below}");
+        }
+        // It comes with the first lines that leave.
+        assert!((0.3..0.9).contains(&at(WELL_FADE / 2.0, 1000.0)[0]));
+    }
+
+    #[test]
+    fn a_line_beside_a_list_keeps_inside_it() {
+        let t = PanelTheme::default();
+        let view = Rect::from_min_size(Pos2::new(0.0, 100.0), Vec2::new(300.0, 300.0));
+        let fade = Fade::new(&t, view, 300.0, 1000.0);
+        let line = |ys: Rangef| {
+            let drawn = shapes(|ui| fade.line(ui.painter(), 50.0, ys, 3.0, t.accent));
+            let mut found = drawn.into_iter().filter_map(|shape| match shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            });
+            found.next()
+        };
+        let long = line(Rangef::new(-500.0, 900.0)).expect("a line");
+        let bounds = long.calc_bounds();
+        assert_eq!(bounds.y_range(), view.y_range());
+        assert_eq!(bounds.width(), 3.0);
+        let color = |y: f32| long.vertices.iter().find(|v| v.pos.y == y).unwrap().color;
+        assert_eq!([color(100.0), color(400.0)], [Color32::TRANSPARENT; 2]);
+        assert!(long.vertices.iter().any(|v| v.color == t.accent));
+        let short = line(Rangef::new(240.0, 260.0)).expect("a line");
+        assert!(short.vertices.iter().all(|v| v.color == t.accent));
+        assert!(line(Rangef::new(500.0, 900.0)).is_none());
+    }
+
+    #[test]
+    fn a_main_button_has_its_note_where_there_is_room() {
+        let t = PanelTheme::default();
+        let texts = |width: f32| {
+            let drawn = shapes(|ui| {
+                ui.set_width(width);
+                main_button(ui, &t, "Export 2 clips", Some("about 7.2 MB"), true);
+            });
+            let text = |shape: &Shape| match shape {
+                Shape::Text(text) => Some(text.visual_bounding_rect()),
+                _ => None,
+            };
+            drawn.iter().filter_map(text).collect::<Vec<_>>()
+        };
+        let [text, note] = texts(480.0)[..] else {
+            panic!("two texts");
+        };
+        assert!((text.center().x - 240.0).abs() < 2.0, "{text:?}");
+        assert!(text.right() + GAP_M <= note.left() && note.right() <= 480.0 - GAP_L);
+        assert_eq!(texts(240.0).len(), 1);
     }
 
     #[test]

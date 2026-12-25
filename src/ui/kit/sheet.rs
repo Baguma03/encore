@@ -12,7 +12,7 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 3010];
+const SIZE: [u32; 2] = [1480, 3400];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
@@ -103,7 +103,7 @@ fn key(ui: &mut Ui, t: &PanelTheme, id: egui::Id, form: KeyForm, size: Vec2, on:
     response
 }
 
-const CONTROLS: [(&str, Draw); 29] = [
+const CONTROLS: [(&str, Draw); 31] = [
     ("Chip", |ui, t, _, on| chip(ui, t, "Classic", false, on)),
     ("Chip, selected", |ui, t, _, on| {
         chip(ui, t, "Classic", true, on)
@@ -182,12 +182,20 @@ const CONTROLS: [(&str, Draw); 29] = [
     }),
     ("Page", |ui, t, _, on| nav(ui, t, false, on)),
     ("Page, showing", |ui, t, _, on| nav(ui, t, true, on)),
+    ("Main button", |ui, t, _, on| {
+        main_button(ui, t, "Export 2 clips", Some("about 7.2 MB"), on)
+    }),
+    ("Small button", |ui, t, id, on| {
+        let size = small_button_size(ui.painter(), t, "Set to now");
+        let place = ui.allocate_space(size).1;
+        small_button(ui, t, place, id, "Set to now", on)
+    }),
     ("Row, off", |ui, t, _, on| {
-        let setting = Setting::compact(Icon::Motion, "Motion");
+        let setting = Setting::on_page(Icon::Motion, "Motion", "It moves");
         switch_row(ui, t, &setting.blocked((!on).then_some("Why")), false)
     }),
     ("Row, on", |ui, t, _, on| {
-        let setting = Setting::compact(Icon::AlbumColours, "Album colours");
+        let setting = Setting::on_page(Icon::AlbumColours, "Album colours", "From the cover");
         switch_row(ui, t, &setting.blocked((!on).then_some("Why")), true)
     }),
     ("Full row, off", |ui, t, _, on| {
@@ -225,7 +233,10 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
         }
     });
     for (i, (kind, draw)) in CONTROLS.into_iter().enumerate() {
-        let height = if kind.starts_with("Full") || kind == "Upright slider" {
+        let height = if ["Full", "Upright", "Main"]
+            .iter()
+            .any(|k| kind.starts_with(k))
+        {
             FULL_ROW + GAP_S
         } else if kind.starts_with("Key") {
             KEY_CELL
@@ -377,7 +388,7 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
     );
     ui.horizontal(|ui| {
         for cover in [cover, None] {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(t.px(COMPACT_ROW)), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(t.px(PAGE_ROW)), Sense::hover());
             paint_cover(ui.painter(), t, rect, cover);
         }
     });
@@ -392,7 +403,7 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
         at.x += paint_key_cap(ui.painter(), t, keys[2], at) + t.px(GAP_M);
     }
     well(t).show(ui, |ui| {
-        let size = Vec2::new(ui.available_width(), t.px(COMPACT_ROW));
+        let size = Vec2::new(ui.available_width(), t.px(PAGE_ROW));
         for (text, fill) in [("In a list", None), ("Selected", Some(t.selected))] {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             if let Some(fill) = fill {
@@ -404,6 +415,31 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
                 .text(at, Align2::LEFT_CENTER, text, font, t.heading);
         }
     });
+}
+
+/// The area for lyrics with more lines than it shows, scrolled a little, and a progress bar below
+/// it.
+fn lyrics(ui: &mut Ui, t: &PanelTheme, material: &Material<'_>) {
+    let size = Vec2::new(ui.available_width(), t.px(EMPTY));
+    let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+    lyrics_well(ui, t, material, area, |ui| {
+        let (step, offset) = (t.px(CONTROL_HEIGHT), t.px(GAP_XL));
+        let count = 12;
+        let fade = Fade::new(t, area, offset, count as f32 * step);
+        let left = area.left() + t.px(WELL_REACH);
+        for i in 0..count {
+            let y = area.top() + (i as f32 + 0.5) * step - offset;
+            let color = t.heading.gamma_multiply(fade.at(y));
+            let at = Pos2::new(left + t.px(GAP_L), y);
+            let (text, font) = ("A line of the lyrics", line_font(t, i == 3));
+            let painter = ui.painter().with_clip_rect(area);
+            painter.text(at, Align2::LEFT_CENTER, text, font, color);
+        }
+        fade.line(ui.painter(), left, area.y_range(), t.px(2.0), t.accent);
+    });
+    let size = Vec2::new(ui.available_width(), t.px(PROGRESS));
+    let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
+    paint_progress(ui.painter(), t, bar, 0.4);
 }
 
 /// A page without anything to show, with what to do about it and without.
@@ -433,7 +469,13 @@ fn nothing(ui: &mut Ui, t: &PanelTheme) {
     });
 }
 
-fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &mut Vec<Cell>) {
+fn sheet(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    material: &Material<'_>,
+    cover: Option<&art::ArtTextures>,
+    cells: &mut Vec<Cell>,
+) {
     ui.spacing_mut().item_spacing = Vec2::splat(t.px(GAP_M));
     card(ui, t, None, |ui| controls(ui, t, cells));
     card(ui, t, None, |ui| icons(ui, t));
@@ -450,6 +492,7 @@ fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &
             });
         }
     });
+    lyrics(ui, t, material);
     nothing(ui, t);
     card(ui, t, None, |ui| logos(ui, t));
 }
@@ -522,7 +565,7 @@ fn kit_sheet() {
                         window(ui, &t, &material, |ui| {
                             ui.set_min_size(size);
                             ui.set_max_size(size);
-                            sheet(ui, &t, cover.as_ref(), cells);
+                            sheet(ui, &t, &material, cover.as_ref(), cells);
                         });
                     });
                 });

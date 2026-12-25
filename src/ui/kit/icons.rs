@@ -4,8 +4,8 @@
 //! (<https://github.com/480-Design/Solar-Icon-Set>) by 480 Design, licensed under
 //! CC BY 4.0 (<https://creativecommons.org/licenses/by/4.0/>): the style Broken, and Bold for the
 //! transport. Changes: circles are written as curves, the sharp corners of lines are slightly
-//! rounded, and icons are drawn in the colours of the interface, moved by up to half a pixel to
-//! where their lines are sharp.
+//! rounded, the lines of the minus and the plus have no gap, and icons are drawn in the colours of
+//! the interface, moved by up to half a pixel to where their lines are sharp.
 
 use std::f32::consts::TAU;
 use std::sync::OnceLock;
@@ -187,8 +187,8 @@ impl Icon {
             Icon::Quit => "M15 12L2 12M5.5 15L2 12L5.5 9M9.00195 7C9.01406 4.82497 9.11051 3.64706 9.87889 2.87868C10.7576 2 12.1718 2 15.0002 2L16.0002 2C18.8286 2 20.2429 2 21.1215 2.87868C22.0002 3.75736 22.0002 5.17157 22.0002 8L22.0002 16C22.0002 18.8284 22.0002 20.2426 21.1215 21.1213C20.3531 21.8897 19.1752 21.9862 17 21.9983M9.00195 17C9.01406 19.175 9.11051 20.3529 9.87889 21.1213C10.5202 21.7626 11.4467 21.9359 13 21.9827",
             Icon::Menu => "M4 7L7 7M11 7L20 7M20 17H17M13 17L4 17M4 12H7L20 12",
             Icon::Cross => "M19.0068 5L15.5068 8.5M12.0068 12L5.00684 19M19 19L5 5",
-            Icon::Minus => "M20 12H16M12 12L4 12",
-            Icon::Plus => "M4 12L12 12M16 12L20 12M12.0204 4L12.0205 20.0003",
+            Icon::Minus => "M4 12H20",
+            Icon::Plus => "M4 12H20M12 4V20",
             Icon::Fill => "M12 3L12 16M16 11.625L12 16L8 11.625M4 21L8 21M12 21L20 21",
             Icon::Copy => "M20.9983 10C20.9862 7.82497 20.8897 6.64706 20.1213 5.87868C19.2426 5 17.8284 5 15 5H12C9.17157 5 7.75736 5 6.87868 5.87868C6 6.75736 6 8.17157 6 11V16C6 18.8284 6 20.2426 6.87868 21.1213C7.75736 22 9.17157 22 12 22H15C17.8284 22 19.2426 22 20.1213 21.1213C21 20.2426 21 18.8284 21 16V15M3 10V16C3 17.6569 4.34315 19 6 19M18 5C18 3.34315 16.6569 2 15 2H11C7.22876 2 5.34315 2 4.17157 3.17157C3.51839 3.82475 3.22937 4.69989 3.10149 6",
             Icon::Trash => "M9.1709 4C9.58273 2.83481 10.694 2 12.0002 2C13.3064 2 14.4177 2.83481 14.8295 4M20.5001 6H3.5M5.1665 8.5L5.62644 15.3991C5.80344 18.054 5.89194 19.3815 6.75694 20.1907C7.62195 21 8.95235 21 11.6132 21H12.3865C15.0473 21 16.3777 21 17.2427 20.1907C18.1077 19.3815 18.1962 18.054 18.3732 15.3991M18.6332 11.5L18.8332 8.5M9.5 11L10 16M14.5 11L14 16",
@@ -824,6 +824,14 @@ pub(super) mod tests {
                 .filter(|o| o.data().0 == icon.data().0);
             assert_eq!(same.count(), 1, "{icon:?}");
         }
+    }
+
+    #[test]
+    fn less_and_more_have_no_gaps() {
+        let across = vec![[4.0, 12.0], [20.0, 12.0]];
+        let down = vec![[12.0, 4.0], [12.0, 20.0]];
+        assert_eq!(read(Icon::Minus.data().0), [(across.clone(), false)]);
+        assert_eq!(read(Icon::Plus.data().0), [(across, false), (down, false)]);
     }
 
     #[test]

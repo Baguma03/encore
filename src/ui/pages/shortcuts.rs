@@ -278,7 +278,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ),
     shortcut(
         &[K(Key::E)],
-        &[on(Icon::Export, "Export", "opens the export of a clip")],
+        &[on(Icon::Export, "Export", "opens the Export page")],
         "Export a clip",
         Export,
     ),

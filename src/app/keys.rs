@@ -26,8 +26,10 @@ pub enum Action {
     SeekForward,
     Previous,
     Next,
-    OpenExport,
-    CloseExport,
+    /// Exports the clip of the Export page.
+    Export,
+    /// Stops the export that is running.
+    CancelExport,
     MarkIn,
     MarkOut,
     OpenLyricsPanel,
@@ -60,7 +62,6 @@ impl Press {
 /// What is open over the layout when a key is pressed, and what else its action depends on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Open {
-    pub export: bool,
     pub lyrics: bool,
     /// The page that the app window shows, while it is open.
     pub page: Option<Page>,
@@ -75,7 +76,7 @@ pub struct Open {
 impl Open {
     /// The app window or a dialog lies over the layout, which then gets no clicks.
     pub fn covers(&self) -> bool {
-        self.page.is_some() || self.export || self.lyrics
+        self.page.is_some() || self.lyrics
     }
 }
 
@@ -87,12 +88,13 @@ impl Open {
 ///   nothing.
 /// - While a text field has the keyboard only F11 acts, so typing never triggers a shortcut; Escape
 ///   then only leaves the field.
-/// - While the lyrics manager or the export panel is open only closing it and fullscreen work, so
-///   keys meant for the panel never reach playback. The lyrics manager takes ←, → and P (and Alt
-///   with them) for its own seeking and play/pause, and in its sync view Escape is left to the
-///   view, which goes back to the editor.
+/// - While the lyrics manager is open only closing it and fullscreen work, so keys meant for it
+///   never reach playback. It takes ←, → and P (and Alt with them) for its own seeking and
+///   play/pause, and in its sync view Escape is left to the view, which goes back to the editor.
 /// - While the app window is open Escape closes it, and so does the key of the page it shows. The
-///   number keys switch to its pages. Every other key acts as it does without the window.
+///   number keys switch to its pages. Every other key acts as it does without the window, but on
+///   the Export page only those of the song and of its marks do: the look of the display is not
+///   that of the clip.
 /// - The keys of a page that is [blocked](Page::blocked) do nothing.
 pub fn key_action(press: Press, open: Open) -> Option<Action> {
     let Press { key, shift } = press;
@@ -106,12 +108,6 @@ pub fn key_action(press: Press, open: Open) -> Option<Action> {
         return match key {
             Key::Escape if !open.syncing => Some(Action::CloseLyricsPanel),
             Key::Y if shift => Some(Action::CloseLyricsPanel),
-            _ => None,
-        };
-    }
-    if open.export {
-        return match key {
-            Key::E | Key::Escape => Some(Action::CloseExport),
             _ => None,
         };
     }
@@ -131,6 +127,9 @@ pub fn key_action(press: Press, open: Open) -> Option<Action> {
             .blocked(open.song)
             .is_none()
             .then_some(page_action(page));
+    }
+    if open.page == Some(Page::Export) && !acts_beside_a_clip(key) {
+        return None;
     }
     Some(match key {
         Key::Tab => Action::ToggleWindow,
@@ -161,12 +160,27 @@ pub fn key_action(press: Press, open: Open) -> Option<Action> {
     })
 }
 
+/// Whether `key` does on the Export page what it does without the window.
+fn acts_beside_a_clip(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Tab
+            | Key::Escape
+            | Key::Space
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::Comma
+            | Key::Period
+            | Key::OpenBracket
+            | Key::CloseBracket
+    )
+}
+
 /// What shows `page`: the app window, or the dialog that is there for it.
 fn page_action(page: Page) -> Action {
     match page {
         Page::Lyrics => Action::OpenLyricsPanel,
-        Page::Export => Action::OpenExport,
-        Page::Home | Page::Display | Page::Shortcuts | Page::About => Action::OpenPage(page),
+        page => Action::OpenPage(page),
     }
 }
 
@@ -180,16 +194,19 @@ pub fn chosen(choice: Choice) -> Action {
         Choice::Volume(percent) => Action::Volume(percent),
         Choice::PlaySong(id) => Action::PlaySong(id),
         Choice::Set(change) => Action::Set(change),
+        Choice::Export => Action::Export,
+        Choice::CancelExport => Action::CancelExport,
         Choice::Close => Action::CloseWindow,
     }
 }
 
-/// Opens or closes the app window as `action` says. A dialog that opens takes its place.
+/// Opens or closes the app window as `action` says. A dialog that opens takes its place, and it
+/// makes room for the display once an export starts.
 pub fn steer(window: &mut AppWindow, action: Action) {
     match action {
         Action::ToggleWindow => window.toggle(),
         Action::OpenPage(page) => window.open(page),
-        Action::CloseWindow | Action::OpenLyricsPanel | Action::OpenExport => window.close(),
+        Action::CloseWindow | Action::OpenLyricsPanel | Action::Export => window.close(),
         _ => {}
     }
 }
@@ -317,7 +334,6 @@ mod tests {
 
     /// Nothing is open, and a song is playing.
     const NONE: Open = Open {
-        export: false,
         lyrics: false,
         page: None,
         syncing: false,
@@ -341,7 +357,7 @@ mod tests {
         ..NONE
     };
     const EXPORT: Open = Open {
-        export: true,
+        page: Some(Page::Export),
         ..NONE
     };
     const LYRICS: Open = Open {
@@ -350,14 +366,20 @@ mod tests {
     };
 
     /// The pages that are not dialogs.
-    const OWN_PAGES: [Page; 4] = [Page::Home, Page::Display, Page::Shortcuts, Page::About];
+    const OWN_PAGES: [Page; 5] = [
+        Page::Home,
+        Page::Display,
+        Page::Export,
+        Page::Shortcuts,
+        Page::About,
+    ];
 
     fn act(key: Key, open: Open) -> Option<Action> {
         key_action(Press::key(key), open)
     }
 
     #[test]
-    fn panel_blocks_app_keys() {
+    fn the_lyrics_manager_blocks_app_keys() {
         for key in [
             Key::Space,
             Key::ArrowLeft,
@@ -380,13 +402,11 @@ mod tests {
             Key::OpenBracket,
             Key::CloseBracket,
         ] {
-            assert_eq!(act(key, EXPORT), None, "{key:?}");
             assert_eq!(act(key, LYRICS), None, "{key:?}");
             assert!(act(key, NONE).is_some(), "{key:?}");
         }
         for key in [Key::Comma, Key::Period] {
             let press = Press::shift(key);
-            assert_eq!(key_action(press, EXPORT), None, "{key:?}");
             assert_eq!(key_action(press, LYRICS), None, "{key:?}");
             assert!(key_action(press, NONE).is_some(), "{key:?}");
         }
@@ -451,24 +471,13 @@ mod tests {
     }
 
     #[test]
-    fn escape_and_e_depend_on_panel() {
+    fn escape_and_e_depend_on_the_export_page() {
         assert_eq!(act(Key::Escape, NONE), Some(Action::Quit));
-        assert_eq!(act(Key::Escape, EXPORT), Some(Action::CloseExport));
-        assert_eq!(act(Key::E, NONE), Some(Action::OpenExport));
-        assert_eq!(act(Key::E, EXPORT), Some(Action::CloseExport));
+        assert_eq!(act(Key::Escape, EXPORT), Some(Action::CloseWindow));
+        let open = Some(Action::OpenPage(Page::Export));
+        assert_eq!([act(Key::E, NONE), act(Key::E, HOME)], [open; 2]);
+        assert_eq!(act(Key::E, EXPORT), Some(Action::CloseWindow));
         assert_eq!(act(Key::F11, EXPORT), Some(Action::Fullscreen));
-        assert_eq!(
-            act(Key::A, NONE),
-            Some(Action::Set(Change::ArtistBackground))
-        );
-        assert_eq!(act(Key::K, NONE), Some(Action::Set(Change::Tint)));
-        assert_eq!(act(Key::S, NONE), Some(Action::Set(Change::SkipButtons)));
-        assert_eq!(act(Key::K, EXPORT), None);
-        assert_eq!(act(Key::S, EXPORT), None);
-        assert_eq!(act(Key::J, NONE), Some(Action::Set(Change::LyricsAlign)));
-        assert_eq!(act(Key::J, EXPORT), None);
-        assert_eq!(act(Key::O, NONE), Some(Action::Set(Change::LyricsFlow)));
-        assert_eq!(act(Key::O, EXPORT), None);
         assert_eq!(act(Key::Z, NONE), None);
     }
 
@@ -486,7 +495,7 @@ mod tests {
             key_action(shift_u, SHORTCUTS),
             Some(Action::Set(Change::PreviousFont))
         );
-        // The panels keep it from the layout, and typing never triggers it.
+        // The dialog and the Export page keep it from the layout, and typing never triggers it.
         let typing = Open {
             typing: true,
             ..LYRICS
@@ -510,7 +519,7 @@ mod tests {
             key_action(shift_y, SHORTCUTS),
             Some(Action::OpenLyricsPanel)
         );
-        assert_eq!(key_action(shift_y, EXPORT), None);
+        assert_eq!(key_action(shift_y, EXPORT), Some(Action::OpenLyricsPanel));
         assert_eq!(key_action(shift_y, LYRICS), Some(Action::CloseLyricsPanel));
         assert_eq!(act(Key::Y, LYRICS), None);
         // Shift does not matter for the other letters.
@@ -625,8 +634,7 @@ mod tests {
         assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
         assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
         assert_eq!(press(Key::Escape), None);
-        // The panels keep it to themselves.
-        assert_eq!(act(Key::Questionmark, EXPORT), None);
+        // The dialog keeps it to itself.
         assert_eq!(act(Key::Questionmark, LYRICS), None);
     }
 
@@ -736,15 +744,33 @@ mod tests {
         ]
     };
 
+    /// Those of [`ANYWHERE`] that are for the song, its marks and the window.
+    fn beside_a_clip() -> Vec<(Press, Action)> {
+        let look = |action: &Action| matches!(action, Action::Set(_) | Action::Quit);
+        let keys = ANYWHERE.into_iter();
+        keys.filter(|(press, action)| !look(action) && press.key != Key::F)
+            .collect()
+    }
+
     /// Checks what every key does while `open`: what [`ANYWHERE`] and `own` say, and nothing else.
     fn assert_keys(open: Open, own: &[(Press, Action)]) {
-        let table = || ANYWHERE.iter().chain(own);
+        assert_only(open, &[&ANYWHERE[..], own].concat());
+    }
+
+    /// Checks that every key of `table` does what that says while `open`, and no other anything.
+    fn assert_only(open: Open, table: &[(Press, Action)]) {
+        let table = || table.iter();
         for &(press, action) in table() {
             assert_eq!(key_action(press, open), Some(action), "{press:?}");
         }
         for &key in Key::ALL {
-            if !table().any(|(press, _)| *press == Press::key(key)) {
+            let listed = |of: Press| table().any(|(press, _)| *press == of);
+            if !listed(Press::key(key)) {
                 assert_eq!(act(key, open), None, "{key:?}");
+                let shifted = Press::shift(key);
+                if !listed(shifted) {
+                    assert_eq!(key_action(shifted, open), None, "Shift+{key:?}");
+                }
             }
         }
     }
@@ -754,7 +780,7 @@ mod tests {
         let own = [
             (Press::key(Key::Escape), Action::Quit),
             (Press::shift(Key::Y), Action::OpenLyricsPanel),
-            (Press::key(Key::E), Action::OpenExport),
+            (Press::key(Key::E), Action::OpenPage(Page::Export)),
             (
                 Press::key(Key::Questionmark),
                 Action::OpenPage(Page::Shortcuts),
@@ -769,6 +795,7 @@ mod tests {
         for (open, page) in [
             (HOME, Page::Home),
             (DISPLAY, Page::Display),
+            (EXPORT, Page::Export),
             (SHORTCUTS, Page::Shortcuts),
             (ABOUT, Page::About),
         ] {
@@ -783,18 +810,22 @@ mod tests {
             let own = [
                 (Press::key(Key::Escape), Action::CloseWindow),
                 (Press::shift(Key::Y), Action::OpenLyricsPanel),
-                (Press::key(Key::E), Action::OpenExport),
+                key(Key::E, Page::Export),
                 key(Key::Questionmark, Page::Shortcuts),
                 key(Key::D, Page::About),
                 (Press::key(Key::Num1), Action::OpenPage(Page::Home)),
                 (Press::key(Key::Num2), Action::OpenPage(Page::Display)),
                 (Press::key(Key::Num3), Action::OpenLyricsPanel),
-                (Press::key(Key::Num4), Action::OpenExport),
+                (Press::key(Key::Num4), Action::OpenPage(Page::Export)),
                 (Press::key(Key::Num5), Action::OpenPage(Page::Shortcuts)),
                 (Press::key(Key::Num6), Action::OpenPage(Page::About)),
             ];
             // This also covers `p` and the numbers without a page.
-            assert_keys(open, &own);
+            if page == Page::Export {
+                assert_only(open, &[&beside_a_clip()[..], &own].concat());
+            } else {
+                assert_keys(open, &own);
+            }
         }
     }
 
@@ -820,7 +851,7 @@ mod tests {
             syncing: true,
             ..LYRICS
         };
-        for open in [EXPORT, LYRICS, syncing] {
+        for open in [LYRICS, syncing] {
             for key in DIGITS.into_iter().chain([Key::Tab]) {
                 assert_eq!(act(key, open), None, "{key:?} {open:?}");
             }
@@ -829,18 +860,18 @@ mod tests {
 
     #[test]
     fn pages_that_need_a_song_do_nothing_without_one() {
-        for open in [NONE, HOME, DISPLAY, ABOUT, SHORTCUTS] {
+        for open in [NONE, HOME, DISPLAY, EXPORT, ABOUT, SHORTCUTS] {
             let open = Open {
                 song: false,
                 ..open
             };
             assert_eq!(key_action(Press::shift(Key::Y), open), None);
-            for key in [Key::E, Key::Num3, Key::Num4] {
-                assert_eq!(act(key, open), None, "{key:?}");
-            }
+            assert_eq!(act(Key::Num3, open), None);
+            // A clip that is kept can be exported without one.
+            assert!(act(Key::E, open).is_some());
             assert!(act(Key::Questionmark, open).is_some());
             assert!(act(Key::D, open).is_some());
-            for key in [Key::Num1, Key::Num2] {
+            for key in [Key::Num1, Key::Num2, Key::Num4] {
                 assert_eq!(act(key, open).is_some(), open.page.is_some(), "{key:?}");
             }
         }
@@ -862,22 +893,27 @@ mod tests {
 
     #[test]
     fn a_dialog_takes_the_place_of_the_window() {
-        let opens = [
-            (Page::Lyrics, Action::OpenLyricsPanel),
-            (Page::Export, Action::OpenExport),
-        ];
-        for (page, action) in opens {
-            assert_eq!(chosen(Choice::Page(page)), action);
-            for before in OWN_PAGES {
-                let mut window = AppWindow::default();
-                window.open(before);
-                steer(&mut window, action);
-                assert_eq!(window.page(), None, "{action:?}");
-                // Tab goes back to the page before, not to the dialog.
-                steer(&mut window, Action::ToggleWindow);
-                assert_eq!(window.page(), Some(before), "{action:?}");
-            }
+        let action = Action::OpenLyricsPanel;
+        assert_eq!(chosen(Choice::Page(Page::Lyrics)), action);
+        for before in OWN_PAGES {
+            let mut window = AppWindow::default();
+            window.open(before);
+            steer(&mut window, action);
+            assert_eq!(window.page(), None);
+            // Tab goes back to the page before, not to the dialog.
+            steer(&mut window, Action::ToggleWindow);
+            assert_eq!(window.page(), Some(before));
         }
+    }
+
+    #[test]
+    fn the_window_closes_once_an_export_starts_and_stays_when_one_is_cancelled() {
+        let mut window = AppWindow::default();
+        window.open(Page::Export);
+        steer(&mut window, chosen(Choice::CancelExport));
+        assert_eq!(window.page(), Some(Page::Export));
+        steer(&mut window, chosen(Choice::Export));
+        assert_eq!(window.page(), None);
     }
 
     #[test]

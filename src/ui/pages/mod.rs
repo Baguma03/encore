@@ -1,8 +1,9 @@
 //! The pages of the app window: what the sidebar has for each, and the drawing of those that are
-//! shown in the window. The others are dialogs of their own.
+//! shown in the window. The lyrics are a dialog of their own.
 
 pub mod about;
 pub mod display;
+pub mod export;
 pub mod home;
 pub mod shortcuts;
 
@@ -10,6 +11,7 @@ use egui::Key;
 use encore::lyrics::LyricsState;
 
 use super::kit::Icon;
+use super::toasts::Progress;
 use super::ArtView;
 use crate::app::playback::Around;
 use crate::app::settings::{Change, Settings};
@@ -79,7 +81,7 @@ impl Page {
     /// one.
     pub fn blocked(self, song: bool) -> Option<&'static str> {
         match self {
-            Self::Lyrics | Self::Export if !song => Some("Nothing is playing"),
+            Self::Lyrics if !song => Some("Nothing is playing"),
             _ => None,
         }
     }
@@ -99,6 +101,10 @@ pub enum Choice {
     PlaySong(u32),
     /// Change a setting of the display.
     Set(Change),
+    /// Export the clip of the Export page.
+    Export,
+    /// Stop the export that is running.
+    CancelExport,
     /// Close the window.
     Close,
 }
@@ -121,4 +127,6 @@ pub struct Env<'a> {
     /// The songs beside the current one, and the covers loaded for them.
     pub around: &'a Around<'a>,
     pub covers: &'a [Cover],
+    /// The running export, while the Export page has it.
+    pub progress: Option<&'a Progress>,
 }

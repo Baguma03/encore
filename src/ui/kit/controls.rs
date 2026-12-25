@@ -1,6 +1,6 @@
-//! The panels' controls: chips, rows of words, switches, buttons and the search field, and the caps of
-//! the keys that do the same. A control that cannot be used takes no clicks and has a neutral fill
-//! with muted text, selected or not.
+//! The panels' controls: chips, rows of words, switches, buttons and the search field, and the caps
+//! of the keys that do the same. A control that cannot be used takes no clicks and has a neutral
+//! fill with muted text, selected or not.
 
 use std::sync::Arc;
 
@@ -18,8 +18,9 @@ use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
 use super::super::{font_bold, font_light, with_alpha};
 use super::surface::crop;
 use super::{
-    body_font, control_font, fill_accent, margin, paint_logo, raised, shadow, Icon, ACTION_HEIGHT,
-    CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
+    body_font, control_font, fill_accent, line_font, margin, paint_logo, raised, shadow,
+    small_font, Icon, ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, GAP_XL,
+    MAIN_HEIGHT,
 };
 use crate::art::{ArtTextures, NO_COVER};
 
@@ -94,7 +95,8 @@ const KEY_OUTLINE: f32 = 0.075;
 const KEY_NAME: f32 = 0.42;
 /// Opacity of a key that is faded behind others.
 const KEY_FADED: f32 = 0.36;
-/// Sizes of a key's name, how much larger an arrow is, and of the word on a key, and the least room at both sides of the word.
+/// Sizes of a key's name, how much larger an arrow is, and of the word on a key, and the least room
+/// at both sides of the word.
 const KEY_TEXT: f32 = 13.0;
 const KEY_ARROW: f32 = 1.35;
 const KEY_WORD: f32 = 12.0;
@@ -136,6 +138,12 @@ const TRACK: u8 = 34;
 /// ends and its handle, and the slider's thickness.
 const HANDLE: f32 = 7.0;
 const LEVEL_TRACK: f32 = 4.0;
+/// Thickness of the bar of something that is under way, and opacity of 255 of the part ahead.
+pub const PROGRESS: f32 = 3.0;
+const PROGRESS_TRACK: u8 = 30;
+/// Height of a [`small_button`], and opacity of the note on a [`main_button`].
+pub const SMALL_HEIGHT: f32 = 26.0;
+const MAIN_NOTE: f32 = 0.8;
 /// Corner radius of a small cover.
 const COVER_RADIUS: f32 = 8.0;
 
@@ -598,6 +606,92 @@ pub fn button(
     painter.galley(text.min, galley, color);
     ring_focus(ui, t, &response, rect, radius);
     response
+}
+
+/// The one main button of a page: as wide as there is room, with round ends, `text` in its middle
+/// and a `note` in smaller type at its right end where there is room for it.
+pub fn main_button(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    text: &str,
+    note: Option<&str>,
+    enabled: bool,
+) -> Response {
+    let size = Vec2::new(ui.available_width(), t.px(MAIN_HEIGHT));
+    let (rect, response) = hit(ui, size, enabled);
+    let touch = touch(ui, &response, enabled);
+    let painter = ui.painter();
+    let radius = rect.height() / 2.0;
+    let color = if enabled {
+        fill_accent(painter, t, rect, radius, touch.accent());
+        t.on_accent
+    } else {
+        painter.rect_filled(rect, radius, t.disabled_fill(true));
+        t.disabled_text()
+    };
+    let font = line_font(t, true);
+    let text = painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    if let Some(note) = note {
+        let ink = if enabled {
+            t.on_accent.gamma_multiply(MAIN_NOTE)
+        } else {
+            color
+        };
+        let note = painter.layout_no_wrap(note.to_owned(), small_font(t), ink);
+        let right = rect.right_center() - Vec2::new(t.px(GAP_XL), 0.0);
+        let place = Align2::RIGHT_CENTER.anchor_size(right, note.size());
+        if place.left() > text.right() + t.px(GAP_M) {
+            painter.galley(place.min, note, ink);
+        }
+    }
+    ring_focus(ui, t, &response, rect, radius);
+    response
+}
+
+/// Size of a [`small_button`] reading `text`.
+pub fn small_button_size(painter: &Painter, t: &PanelTheme, text: &str) -> Vec2 {
+    let galley = painter.layout_no_wrap(text.to_owned(), small_font(t), Color32::PLACEHOLDER);
+    let width = galley.size().x + 2.0 * t.px(GAP_M);
+    Vec2::new(width, t.px(SMALL_HEIGHT)).round_ui()
+}
+
+/// A quiet button with round ends and small text, laid over `rect`, for a side action.
+pub fn small_button(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    id: Id,
+    text: &str,
+    enabled: bool,
+) -> Response {
+    let response = hit_at(ui, rect, id, enabled);
+    let touch = touch(ui, &response, enabled);
+    let painter = ui.painter();
+    let radius = rect.height() / 2.0;
+    let color = if enabled {
+        painter.rect_filled(rect, radius, touch.fill(t));
+        t.text.lerp_to_gamma(t.heading, touch.hover)
+    } else {
+        t.disabled_text()
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        small_font(t),
+        color,
+    );
+    ring_focus(ui, t, &response, rect, radius);
+    response
+}
+
+/// Paints how far something that is under way is, from 0 to 1, as a bar over `rect`.
+pub fn paint_progress(painter: &Painter, t: &PanelTheme, rect: Rect, fraction: f32) {
+    let radius = rect.height() / 2.0;
+    painter.rect_filled(rect, radius, t.layer(PROGRESS_TRACK));
+    let mut done = rect;
+    done.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+    painter.rect_filled(done, radius, t.accent);
 }
 
 /// An entry of a window's sidebar.

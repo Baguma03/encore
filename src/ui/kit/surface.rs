@@ -2,7 +2,10 @@
 //! where there is none, opaque with the cover in it, the faint steps on it, and the fill of the main
 //! controls.
 
-use egui::epaint::{CornerRadius, Mesh, RectShape, Shadow, Vertex, WHITE_UV};
+use egui::epaint::tessellator::path;
+use egui::epaint::{
+    CornerRadius, Mesh, PathShape, PathStroke, RectShape, RoundedRect, Shadow, Vertex, WHITE_UV,
+};
 use egui::{
     Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
     TextureHandle, TextureId, TextureOptions, Vec2,
@@ -27,6 +30,19 @@ const LIGHT_COVER: f32 = 0.35;
 const MOST_COVER: f32 = 0.3;
 /// Opacity of the edge of the glass, in dark and in light panels.
 const GLASS_EDGE: [f32; 2] = [0.07, 0.45];
+
+/// Opacity of the covers in the middle of an inset area, and what their brightness is multiplied by
+/// in dark panels.
+const BREATH: f32 = 0.16;
+/// Share of it in light panels, where a dark cover would be a cloud behind the texts.
+const BREATH_LIGHT: f32 = 0.6;
+const BREATH_DIM: f32 = 0.8;
+/// How far from the middle they begin to fade and are gone, as shares of the area's sides, and the
+/// cells along a side of the mesh that this is drawn with.
+const BREATH_REACH: [f32; 2] = [0.12, 0.62];
+const BREATH_CELLS: u32 = 12;
+/// Opacity of the edge of an inset area at its top and at its bottom.
+const WELL_EDGE: [f32; 2] = [0.05, 0.09];
 
 /// The colour ramp from transparent at the top to opaque at the bottom, over the whole of a
 /// rect: between the middles of the texture's two texels.
@@ -109,6 +125,23 @@ impl<'a> Material<'a> {
         Shape::Vec(shapes)
     }
 
+    /// The covers in an area over `rect` that is inset in a panel: their soft colours at their
+    /// clearest in the middle, gone in the corners. Nothing without a cover.
+    pub fn breath(&self, t: &PanelTheme, rect: Rect) -> Vec<Shape> {
+        let Some(art) = self.art else {
+            return vec![];
+        };
+        // Together the covers of a cross-fade are as clear as one.
+        let previous = art.previous.filter(|_| art.fade < 1.0);
+        let previous = previous.map(|cover| (cover, 1.0 - art.fade));
+        let covers = previous.into_iter().chain(art.current.map(|cover| {
+            let shown = if previous.is_some() { art.fade } else { 1.0 };
+            (cover, shown)
+        }));
+        let covers = covers.map(|(cover, shown)| Shape::mesh(breath(t, cover, shown, rect)));
+        covers.collect()
+    }
+
     /// The face of what floats over `panel`, which has a base of this material: solid, with the look
     /// that the panel has there, and `step`, a translucent colour, on it. `around` is its outline,
     /// as for [`filled`].
@@ -145,6 +178,24 @@ impl<'a> Material<'a> {
     }
 }
 
+/// The thin edge of an area over `rect` in the accent's hue, a little stronger towards the bottom.
+pub(super) fn accent_edge(t: &PanelTheme, rect: Rect, radius: f32) -> Shape {
+    let mut points = vec![];
+    path::rounded_rectangle(&mut points, RoundedRect::new(rect, radius));
+    let (accent, [top, bottom]) = (t.accent, WELL_EDGE);
+    let color = move |_: Rect, at: Pos2| {
+        let down = ((at.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        with_alpha(accent, lerp(top, bottom, down))
+    };
+    let stroke = PathStroke::new_uv(t.px(1.0), color).with_kind(StrokeKind::Inside);
+    Shape::Path(PathShape {
+        points,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke,
+    })
+}
+
 /// The cover `art` in the base over `rect`, below its tint, with `opacity` over what is there: its
 /// colour field, too soft to show a shape behind text.
 fn cover(
@@ -164,6 +215,38 @@ fn cover(
         RectShape::filled(rect, radius, with_alpha(t.base, opacity)).into(),
         field.with_texture(art.field.id(), uv).into(),
     ]
+}
+
+/// The colours of `art` over `rect`, fading from its middle to its corners, with this share of the
+/// opacity that they have in an inset area.
+fn breath(t: &PanelTheme, art: &ArtTextures, shown: f32, rect: Rect) -> Mesh {
+    let most = BREATH * shown * lerp(1.0, BREATH_LIGHT * strength(art) / MOST_COVER, t.light);
+    let brightness = lerp(BREATH_DIM * dimming(art) / DARK_DIM, 1.0, t.light);
+    let color = Color32::BLACK.lerp_to_gamma(Color32::WHITE, brightness);
+    let uv = crop(art.field.size_vec2(), rect.size());
+    let mut mesh = Mesh::with_texture(art.field.id());
+    let places = 0..=BREATH_CELLS;
+    for (y, x) in places
+        .clone()
+        .flat_map(|y| places.clone().map(move |x| (y, x)))
+    {
+        let share = Vec2::new(x as f32, y as f32) / BREATH_CELLS as f32;
+        let away = (share - Vec2::splat(0.5)).length();
+        let [near, far] = BREATH_REACH;
+        let left = ((far - away) / (far - near)).clamp(0.0, 1.0);
+        mesh.vertices.push(Vertex {
+            pos: rect.lerp_inside(share),
+            uv: uv.lerp_inside(share),
+            color: with_alpha(color, most * left),
+        });
+    }
+    let row = BREATH_CELLS + 1;
+    for (y, x) in (0..BREATH_CELLS).flat_map(|y| (0..BREATH_CELLS).map(move |x| (y, x))) {
+        let corner = y * row + x;
+        mesh.add_triangle(corner, corner + 1, corner + row);
+        mesh.add_triangle(corner + 1, corner + row, corner + row + 1);
+    }
+    mesh
 }
 
 /// What the colours of a cover are multiplied by in dark panels. Bright covers are darkened more,
@@ -755,5 +838,70 @@ mod tests {
         // The tint hides as much of it as that of the panel, or more with the step on it.
         let hides = f32::from(tint.vertices[0].color.a()) / 255.0;
         assert!(hides >= t.tint() && hides < 0.95, "{hides}");
+    }
+
+    #[test]
+    fn an_inset_area_has_the_covers_in_its_middle_and_not_in_its_corners() {
+        let ctx = Context::default();
+        let (red, blue) = (art(&ctx, RED), art(&ctx, BLUE));
+        let rect = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(420.0, 600.0));
+        let clear = |material: &Material, light: bool| -> Vec<f32> {
+            let t = material.theme(light, WINDOW);
+            let shapes = material.breath(&t, rect);
+            let most = shapes.iter().map(|shape| {
+                let Shape::Mesh(mesh) = shape else {
+                    panic!("a mesh");
+                };
+                assert_ne!(mesh.texture_id, TextureId::default());
+                assert_eq!(mesh.calc_bounds(), rect);
+                for corner in [rect.min, rect.max, rect.left_bottom(), rect.right_top()] {
+                    let at = mesh.vertices.iter().find(|v| v.pos == corner);
+                    assert_eq!(at.expect("a corner").color, Color32::TRANSPARENT);
+                }
+                let alpha = mesh.vertices.iter().map(|v| v.color.a()).max();
+                f32::from(alpha.expect("a point")) / 255.0
+            });
+            most.collect()
+        };
+        for light in [false, true] {
+            assert!(clear(&Material::default(), light).is_empty());
+            assert!(clear(&Material::new(view(&red, &blue, 1.0), false), light).is_empty());
+            let one = clear(&Material::new(view(&red, &blue, 1.0), true), light);
+            assert!(
+                one.len() == 1 && one[0] > 0.01 && one[0] <= BREATH + 0.01,
+                "{one:?}"
+            );
+            // Both covers of a cross-fade together are as clear as one.
+            let two = clear(&Material::new(view(&red, &red, 0.5), true), light);
+            assert_eq!(two.len(), 2);
+            assert!((two[0] + two[1] - one[0]).abs() < 0.02, "{two:?} {one:?}");
+        }
+    }
+
+    /// Texts can be read where a cover is at its clearest.
+    #[test]
+    fn texts_can_be_read_in_an_inset_area() {
+        let ctx = Context::default();
+        let greys = [0, 60, 128, 200, 255].map(|v| [v; 3]);
+        for color in greys.into_iter().chain([RED, BLUE, [250, 220, 40]]) {
+            let cover = art(&ctx, color);
+            for light in [false, true] {
+                let material = Material::new(view(&cover, &cover, 1.0), true);
+                let t = material.theme(light, WINDOW);
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(300.0));
+                let Shape::Mesh(mesh) = &material.breath(&t, rect)[0] else {
+                    panic!("a mesh");
+                };
+                let middle = mesh.vertices.iter().max_by_key(|v| v.color.a());
+                let tint = middle.expect("a point").color;
+                // The soft colours of a plain cover are its own.
+                let [r, g, b] = color;
+                let on = t.card.blend(tint * Color32::from_rgb(r, g, b));
+                for ink in [t.body, t.heading, t.accent] {
+                    let clear = contrast(ink, on);
+                    assert!(clear >= 4.5, "{color:?} {light} {ink:?} {clear}");
+                }
+            }
+        }
     }
 }

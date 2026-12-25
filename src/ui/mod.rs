@@ -5,7 +5,6 @@ pub mod blend;
 pub mod classic;
 pub mod doodles;
 pub mod encore_classic;
-pub mod export_panel;
 pub mod flowing_lyrics;
 pub mod fonts;
 pub mod handwritten;

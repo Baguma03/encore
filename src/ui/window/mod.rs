@@ -7,10 +7,13 @@ mod menu_button;
 mod sidebar;
 mod strip;
 
+use std::time::Duration;
+
 use egui::{
     Area, Context, Frame, Id, Margin, Modal, Order, Rect, ScrollArea, Sense, Shape, Ui, UiBuilder,
     UiKind, Vec2,
 };
+use encore::lyrics::SongKey;
 
 pub use super::pages::Choice;
 pub use menu_button::MenuButton;
@@ -19,10 +22,19 @@ pub use strip::slider_id;
 pub use strip::{close_slider, Playing};
 
 use super::kit::{Material, BAR_HEIGHT, BAR_RADIUS, GAP_M, GAP_XL, PAGE_PAD, WINDOW_RADIUS};
+use super::pages::export::{self, ExportPage, Grab, Marks};
 use super::pages::{about, display, home, shortcuts, Env, Page};
 use super::panel_theme::PanelTheme;
 use super::widgets::ease;
 use super::with_alpha;
+#[cfg(test)]
+use crate::app::settings::Settings;
+use crate::export::ExportRequest;
+#[cfg(test)]
+use crate::player::PlayerState;
+use crate::player::SongInfo;
+#[cfg(test)]
+use crate::ui::SongLyrics;
 use sidebar::{Click, Fold};
 use strip::Ask;
 
@@ -123,14 +135,14 @@ impl Placement {
     }
 }
 
-/// Whether the app window is open, and on which page.
-#[derive(Debug)]
+/// Whether the app window is open, on which page, and what its pages keep.
 pub struct AppWindow {
     open: bool,
     /// The page that shows, or that showed last while the window is closed.
     page: Page,
     /// Whether the sidebar is folded to its icons, once that has been chosen.
     folded: Option<bool>,
+    export: ExportPage,
 }
 
 impl Default for AppWindow {
@@ -139,6 +151,7 @@ impl Default for AppWindow {
             open: false,
             page: Page::Home,
             folded: None,
+            export: ExportPage::default(),
         }
     }
 }
@@ -147,6 +160,39 @@ impl AppWindow {
     /// The page showing, or `None` while the window is closed.
     pub fn page(&self) -> Option<Page> {
         self.open.then_some(self.page)
+    }
+
+    /// The Export page while it shows, or `None`. Called in every frame.
+    pub fn export(&mut self) -> Option<&mut ExportPage> {
+        if self.page() == Some(Page::Export) {
+            Some(&mut self.export)
+        } else {
+            self.export.leave();
+            None
+        }
+    }
+
+    /// The song whose notes the clip on the Export page is to have, while that shows.
+    pub fn song_to_look_up(&self) -> Option<SongKey> {
+        let shows = self.page() == Some(Page::Export);
+        shows.then(|| self.export.song_to_look_up()).flatten()
+    }
+
+    /// Whether the Export page shows a running export, which then needs no notification.
+    pub fn shows_progress(&self) -> bool {
+        self.page() == Some(Page::Export) && self.export.has_clip()
+    }
+
+    /// Sets the start or the end of the clip on the Export page as a mark of the app does, which
+    /// are `marks` now. Returns whether that page shows and its clip is of `song`, which is at
+    /// `position`.
+    pub fn mark(&mut self, grab: Grab, position: Duration, song: &SongInfo, marks: Marks) -> bool {
+        self.page() == Some(Page::Export) && self.export.mark(grab, position, song, marks)
+    }
+
+    /// What the Export page is to export, if that is possible.
+    pub fn take_export(&mut self) -> Option<ExportRequest> {
+        self.export.export()
     }
 
     /// Where the window is, or `None` while it is closed.
@@ -248,7 +294,8 @@ impl AppWindow {
                 ];
                 let bases = panels.map(|(rect, radius)| material.base(ctx, t, rect, radius));
                 ui.painter().extend(shadows_first(bases));
-                contents(ui, t, material, &place, open, self.page, env, playing)
+                let (page, export) = (self.page, &mut self.export);
+                contents(ui, t, material, &place, open, page, export, env, playing)
             });
             if modal.backdrop_response.clicked() {
                 return Some(Click::Choice(Choice::Close));
@@ -314,6 +361,7 @@ fn contents(
     place: &Placement,
     open: f32,
     page: Page,
+    export: &mut ExportPage,
     env: &Env<'_>,
     playing: &Playing<'_>,
 ) -> Option<Click> {
@@ -352,10 +400,22 @@ fn contents(
     let height = place.page.height() - 2.0 * padding;
     let mut chosen = None;
     // Each page keeps its place.
-    ScrollArea::vertical()
+    let area = ScrollArea::vertical()
         .id_salt(page.title())
-        .auto_shrink(false)
-        .show(&mut body, |ui| {
+        .auto_shrink(false);
+    if page == Page::Export {
+        // It has its main button below what scrolls.
+        let place = export::Place {
+            material,
+            panel: place.page,
+            columns,
+            playing: env.player.current.as_ref(),
+            position: playing.position,
+            progress: env.progress,
+        };
+        chosen = export::show(&mut body, t, export, &place);
+    } else {
+        area.show(&mut body, |ui| {
             Frame::new()
                 .inner_margin(Margin::from(Vec2::splat(padding)))
                 .show(ui, |ui| match page {
@@ -370,10 +430,11 @@ fn contents(
                     }
                     Page::Shortcuts => shortcuts::show(ui, t, height),
                     Page::About => about::show(ui, t, env, height, columns),
-                    // Dialogs of their own, which the window makes room for.
+                    // A dialog of its own, which the window makes room for, and the page above.
                     Page::Lyrics | Page::Export => {}
                 });
         });
+    }
     let choice = chosen
         .or(ask.map(|ask| match ask {
             Ask::Playback(command) => Choice::Playback(command),
@@ -383,13 +444,47 @@ fn contents(
     click.or(choice.map(Click::Choice))
 }
 
+/// What the Export page gets to know in the tests, where nothing is looked up.
+#[cfg(test)]
+struct Known {
+    lyrics: SongLyrics,
+    notes: export::SongNotes,
+    files: export::Files,
+    marks: Marks,
+}
+
+#[cfg(test)]
+impl Known {
+    /// Does for the Export page what the app does in every frame.
+    fn follow(&self, window: &mut AppWindow, player: &PlayerState, settings: &Settings) {
+        let Some(page) = window.export() else {
+            return;
+        };
+        let song = player.current.as_ref();
+        let position = player.elapsed();
+        let now = export::Now {
+            song,
+            next: None,
+            position,
+            marks: self.marks,
+            look: settings.look(),
+        };
+        page.follow(now, |_| self.files);
+        if let Some(clip) = page.clip() {
+            let playing = song.is_some_and(|song| song.file == clip.song().file);
+            clip.refresh_lyrics(&self.lyrics, playing.then_some(position));
+            clip.refresh_notes(self.notes.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod snapshot {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use egui::{Event, Key, Pos2};
-    use encore::lyrics::{lrc, LyricsState};
+    use encore::lyrics::{lrc, Lyrics, LyricsState};
 
     use super::*;
     use crate::app::keys::{chosen, steer};
@@ -397,13 +492,14 @@ mod snapshot {
     use crate::app::settings::Settings;
     use crate::art;
     use crate::config::{Config, FontEntry, LyricsAlign, LyricsFlow, LyricsWriting};
+    use crate::export::Aspect;
     use crate::layout::Layout;
     use crate::player::{Neighbours, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
     use crate::ui::kit::{Glass, Screen, Script};
     use crate::ui::panel_theme::{is_light, theme_named};
     use crate::ui::toasts::{Progress, Toast, Toasts};
-    use crate::ui::{ArtView, View};
+    use crate::ui::{ArtView, SongLyrics, View};
 
     fn page_named(name: &str) -> Page {
         let mut pages = Page::ALL.into_iter();
@@ -454,10 +550,13 @@ mod snapshot {
     /// `_BAR=play` on their play button and `_BAR=volume` opens the volume's slider. `_POINT=<x>,<y>`
     /// puts it anywhere else, where it clicks and leaves with `_CLICK=on`, and `_HOLD=<key>` holds
     /// that key down.
-    /// `_NAV=folded|open` folds the navigation to its icons or not, and `_FOLDING=<frames>` changes
-    /// that so many frames of 1/30 s before the picture. With the
-    /// window closed `_MENU=rest` shows the menu button, and `_MENU=hovered` with the pointer on
-    /// it.
+    /// `_CLIP=<state>,...` is for the Export page: `other` plays another song than that of the
+    /// clip, `gone` none, `long` has long lines, `untimed` lyrics without times, `none` no lyrics
+    /// and `awaited` none yet, `far` is too long a clip, `sizes` has two of them ticked, `tail`
+    /// begins near the end, and `plain` has neither files nor notes. `_NAV=folded|open` folds the
+    /// navigation to its icons or not, and `_FOLDING=<frames>` changes that so many frames of 1/30
+    /// s before the picture. With the window closed `_MENU=rest` shows the menu button, and
+    /// `_MENU=hovered` with the pointer on it.
     #[test]
     #[ignore = "needs a GPU"]
     fn window_snapshot() {
@@ -585,6 +684,67 @@ mod snapshot {
             Some(value.to_owned())
         });
 
+        let clip = env("CLIP").unwrap_or_default();
+        let clip = |state: &str| clip.split(',').any(|given| given == state);
+        let times = [(30, 50), (8, 200), (205, 222)];
+        let (from, to) = times[usize::from(clip("far")) + 2 * usize::from(clip("tail"))];
+        let sung = [
+            "Lanterns over water",
+            "Nobody remembers the harbour",
+            "",
+            "Paper boats go sailing",
+            "Leave a light on for the tide",
+            "I kept your letters dry",
+        ];
+        let long = "Would you wait for me where the paper boats go sailing out of the harbour, \
+                    or have you gone ahead with all of the others?";
+        let sung: String = (0..54)
+            .map(|i| {
+                let line = if clip("long") && i % 3 > 0 {
+                    long
+                } else {
+                    sung[i % sung.len()]
+                };
+                let at = 6 + 4 * i;
+                format!("[{:02}:{:02}.00]{line}\n", at / 60, at % 60)
+            })
+            .collect();
+        let known = Known {
+            lyrics: SongLyrics {
+                state: if clip("none") {
+                    LyricsState::NotFound
+                } else if clip("awaited") {
+                    LyricsState::Loading
+                } else if clip("untimed") {
+                    LyricsState::Found(Arc::new(Lyrics::Plain(vec!["Lanterns".into()])))
+                } else {
+                    LyricsState::Found(Arc::new(lrc::parse_lrc(&sung)))
+                },
+                singers: None,
+            },
+            notes: if clip("plain") {
+                export::SongNotes::Nothing
+            } else {
+                export::SongNotes::Awaited
+            },
+            files: export::Files {
+                artist: !clip("plain"),
+                audio: !clip("plain"),
+            },
+            marks: Marks {
+                start: Some(Duration::from_secs(from)),
+                end: Some(Duration::from_secs(to)),
+            },
+        };
+
+        // The song that the clip is of plays only at first.
+        let at_first = player.clone();
+        if clip("other") {
+            player.current = Some(after[1].clone());
+        } else if clip("gone") {
+            player.current = None;
+        }
+
         let r = Screen::new([w, h]);
         let mut settings = settings(&config, env("FONTS").is_some());
         settings.layout = layout;
@@ -636,6 +796,7 @@ mod snapshot {
             art,
             around: &arounds[usize::from(now)],
             covers: &covers,
+            progress: None,
         };
         let playing = Playing {
             position: player.elapsed(),
@@ -675,6 +836,11 @@ mod snapshot {
                 steer(&mut window, chosen(Choice::Page(page)));
                 assert_eq!(window.page(), Some(page), "not a page of the window");
             }
+            if i == 3 && clip("sizes") {
+                window.export.tick(Aspect::Landscape);
+            }
+            let playing_now = if i < 3 { &at_first } else { &player };
+            known.follow(&mut window, playing_now, &settings);
             if folding.is_some_and(|frames| i == 19 - frames) {
                 window.folded = window.folded.map(|folded| !folded);
             }
@@ -745,9 +911,15 @@ mod snapshot {
                 glass.follow(&ctx, Some(&gpu), &theme, window.shows(&ctx));
                 let material = material.over(glass.pane());
                 let now = moved.is_none_or(|moved| i >= 19 - moved);
-                window.show(&ctx, &theme, &material, &shown(now), &playing);
+                let shows = window.shows_progress();
+                let progress = progress.as_ref();
+                let env = Env {
+                    progress: progress.filter(|_| shows),
+                    ..shown(now)
+                };
+                window.show(&ctx, &theme, &material, &env, &playing);
                 let page = window.place(&ctx, &theme).map(|place| place.page);
-                toasts.show(&ctx, &theme, page, progress.as_ref());
+                toasts.show(&ctx, &theme, page, progress.filter(|_| !shows));
             });
         }
         r.picture().save(&out).expect("save");
@@ -763,10 +935,10 @@ mod tests {
         CursorIcon, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput,
         TextureId, TouchPhase,
     };
-    use encore::lyrics::LyricsState;
+    use encore::lyrics::{LyricLine, Lyrics, LyricsState};
 
     use super::*;
-    use crate::app::keys::{chosen, key_action, Action, Open, Press};
+    use crate::app::keys::{chosen, key_action, steer, Action, Open, Press};
     use crate::app::playback::{Around, Played};
     use crate::app::settings::{Change, Settings};
     use crate::art::{self, ArtTextures, Cover};
@@ -778,10 +950,16 @@ mod tests {
     use crate::ui::pages::shortcuts::Group;
     use crate::ui::panel_theme::is_light;
     use crate::ui::toasts::{Clicked, Progress, Toast, Toasts};
-    use crate::ui::{ArtView, View};
+    use crate::ui::{ArtView, SongLyrics, View};
 
     /// The pages that the window shows itself.
-    const PAGES: [Page; 4] = [Page::Home, Page::Display, Page::Shortcuts, Page::About];
+    const PAGES: [Page; 5] = [
+        Page::Home,
+        Page::Display,
+        Page::Export,
+        Page::Shortcuts,
+        Page::About,
+    ];
 
     /// Sizes of Encore's window, with that of the panels together in each and whether the sidebar
     /// has icons alone.
@@ -895,6 +1073,19 @@ mod tests {
         DisplayFonts::new(&list, 0, None, || {})
     }
 
+    /// The lyrics of a song with `count` lines, four seconds each, which read `text` and a number.
+    fn lines(count: u64, text: &str) -> SongLyrics {
+        let line = |i| LyricLine {
+            time: Duration::from_secs(4 * i),
+            text: format!("{text} {i}"),
+        };
+        let lines = Lyrics::Synced((0..count).map(line).collect());
+        SongLyrics {
+            state: LyricsState::Found(Arc::new(lines)),
+            singers: None,
+        }
+    }
+
     /// The settings that Encore starts with, and these display fonts.
     fn settings(list: &[&str]) -> Settings {
         Settings::new(&config("localhost"), fonts(list), TextLook::default())
@@ -916,6 +1107,8 @@ mod tests {
         fullscreen: bool,
         toasts: Toasts,
         progress: Option<Progress>,
+        /// What the Export page gets to know.
+        known: Known,
         art: Option<ArtTextures>,
         covers: Vec<Cover>,
         played: Played,
@@ -1023,6 +1216,15 @@ mod tests {
                 fullscreen: true,
                 toasts: Toasts::default(),
                 progress: None,
+                known: Known {
+                    lyrics: lines(40, "Lanterns"),
+                    notes: export::SongNotes::Nothing,
+                    files: export::Files {
+                        artist: true,
+                        audio: true,
+                    },
+                    marks: Marks::default(),
+                },
                 art: None,
                 covers: vec![],
                 played: Played::default(),
@@ -1059,6 +1261,14 @@ mod tests {
             let light = is_light(self.settings.window_theme, &ArtView::default());
             let t = PanelTheme::new(None, light, self.screen);
             let mut drawn = Drawn::default();
+            self.known
+                .follow(&mut self.window, &self.player, &self.settings);
+            let progress = self.progress.as_ref();
+            let (on_page, in_toast) = if self.window.shows_progress() {
+                (progress, None)
+            } else {
+                (None, progress)
+            };
             let lyrics = LyricsState::NotFound;
             let around = self.played.around(&self.player);
             let art = ArtView {
@@ -1080,6 +1290,7 @@ mod tests {
                     art,
                     around: &around,
                     covers: &self.covers,
+                    progress: on_page,
                 };
                 let playing = Playing {
                     position: self.player.elapsed(),
@@ -1091,7 +1302,7 @@ mod tests {
                 let choice = self.window.show(&ctx, &t, &material, &env, &playing);
                 drawn.choice = drawn.choice.or(choice);
                 let page = self.window.place(&ctx, &t).map(|place| place.page);
-                let clicked = self.toasts.show(&ctx, &t, page, self.progress.as_ref());
+                let clicked = self.toasts.show(&ctx, &t, page, in_toast);
                 drawn.clicked = drawn.clicked.take().or(clicked);
             });
             output.textures_delta.clear();
@@ -1257,7 +1468,7 @@ mod tests {
             let mut b = Bench::new(screen, Page::About);
             b.player = PlayerState::default();
             for (i, page) in Page::ALL.into_iter().enumerate() {
-                let open = !matches!(page, Page::Lyrics | Page::Export);
+                let open = page != Page::Lyrics;
                 let at = b.entry(i, false);
                 // Resting on it, the pointer brings up why.
                 b.frame(vec![Event::PointerMoved(at)]);
@@ -1711,6 +1922,12 @@ mod tests {
                 let boxes = boxes.map(|(rect, _)| rect.top());
                 let tops = texts.iter().map(|t| t.rect.top()).chain(boxes);
                 let first = tops.fold(f32::INFINITY, f32::min);
+                if page == Page::Export {
+                    // The area for the lyrics reaches into it.
+                    let begins = top - t.px(GAP_L)..top + t.px(PAGE_PAD);
+                    assert!(begins.contains(&first), "{screen:?} {first} {top}");
+                    continue;
+                }
                 // Home and the keyboard are in the middle of theirs.
                 let middle = matches!(page, Page::Home | Page::Shortcuts);
                 assert!(
@@ -1829,6 +2046,239 @@ mod tests {
                 let mut b = Bench::folded(screen, Page::Shortcuts, folded);
                 assert_page_fits(&mut b, "Quit");
             }
+        }
+    }
+
+    #[test]
+    fn export_fits_its_area_at_every_size() {
+        for (screen, ..) in SCREENS {
+            for folded in [true, false] {
+                let mut b = Bench::folded(screen, Page::Export, folded);
+                b.known.lyrics = lines(40, &endless());
+                b.window.export = ExportPage::default();
+                b.known.marks = Marks {
+                    start: Some(Duration::ZERO),
+                    end: Some(Duration::from_secs(190)),
+                };
+                b.player.current.as_mut().expect("a song").title = endless();
+                b.progress = Some(Progress {
+                    title: endless(),
+                    ..progress()
+                });
+                for layout in Layout::all() {
+                    b.settings.layout = layout;
+                    // What exports is there from the first moment and does not scroll away.
+                    for _ in 0..2 {
+                        let drawn = b.frame(vec![]);
+                        let page = b.parts().page;
+                        let button = drawn.texts.iter().find(|t| t.text.starts_with("Export 1"));
+                        let button = button.unwrap_or_else(|| panic!("{screen:?} {layout:?}"));
+                        assert!(page.contains_rect(button.rect), "{screen:?}");
+                        // Nothing else is where it says why it cannot.
+                        for foot in ["Clips are limited to 3 minutes.", "Cancel"] {
+                            let place = text_at(&b, &drawn, foot).shrink(1.0);
+                            let seen = |t: &&Text| t.clip.intersect(t.rect).intersects(place);
+                            assert_eq!(drawn.texts.iter().filter(seen).count(), 1, "{foot}");
+                        }
+                        assert_page_fits(&mut b, "Quality");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_shows_everything_at_once_in_two_columns() {
+        for screen in [[1280.0, 720.0], [1920.0, 1080.0], [3840.0, 2160.0]] {
+            for layout in Layout::all() {
+                let mut b = Bench::new(screen, Page::Export);
+                b.settings.layout = layout;
+                settle(&mut b);
+                let drawn = b.frame(vec![]);
+                let t = theme(b.screen);
+                assert_eq!(columns(&t, Page::Export, b.parts().page), 2);
+                for text in ["Set to now", "Style", "Size", "Picture", "Quality"] {
+                    let text = drawn.find(text).expect(text);
+                    assert!(
+                        text.clip.contains_rect(text.rect),
+                        "{screen:?} {}",
+                        text.text
+                    );
+                }
+                let of = |text| text_at(&b, &drawn, text);
+                let level = of("Quality").bottom() + t.px(GAP_M) < of("Export 1 clip").top();
+                assert!(level, "{screen:?}");
+            }
+        }
+    }
+
+    fn progress() -> Progress {
+        Progress {
+            title: "Exporting".into(),
+            fraction: 0.4,
+            queued: 0,
+        }
+    }
+
+    #[test]
+    fn a_running_export_is_in_one_place() {
+        for (screen, ..) in SCREENS {
+            let mut b = Bench::new(screen, Page::Export);
+            b.progress = Some(progress());
+            // On the page, which has a clip, or beside it, and what cancels it there.
+            let check = |b: &mut Bench, on_page: bool, what: &str| {
+                settle(b);
+                let drawn = b.frame(vec![]);
+                let place = b.window.place(&b.ctx, &theme(b.screen));
+                let shown = drawn.texts.iter().filter(|t| t.text == "Exporting");
+                let shown: Vec<_> = shown.collect();
+                assert_eq!(shown.len(), 1, "{screen:?} {what}");
+                let page = place.map(|place| place.page);
+                let own = page.is_some_and(|page| page.contains_rect(shown[0].clip));
+                assert_eq!(own, on_page, "{screen:?} {what}");
+                let line = shown[0].rect;
+                let hit = if on_page {
+                    let cancel = drawn.find("Cancel").expect("a button").rect;
+                    b.click_any(cancel.center())
+                } else {
+                    let t = theme(b.screen);
+                    let right = line.left() + t.px(320.0 - 2.0 * GAP_L);
+                    b.click_any(Pos2::new(right - line.height() / 2.0, line.center().y))
+                };
+                let expected = if on_page {
+                    (Some(Choice::CancelExport), None)
+                } else {
+                    (None, Some(Clicked::Cancel))
+                };
+                assert_eq!(hit, expected, "{screen:?} {what}");
+            };
+            check(&mut b, true, "with a clip");
+            b.player.current = None;
+            check(&mut b, true, "with a clip that was kept");
+            b.window.open(Page::About);
+            check(&mut b, false, "on another page");
+            b.window.close();
+            check(&mut b, false, "with the window closed");
+            b.window.open(Page::Export);
+            check(&mut b, true, "back on the page");
+            let mut b = Bench::new(screen, Page::About);
+            b.player.current = None;
+            b.progress = Some(progress());
+            b.window.open(Page::Export);
+            check(&mut b, false, "without a song");
+        }
+    }
+
+    #[test]
+    fn a_clip_outlasts_other_pages_and_a_closed_window() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::Export);
+        b.settings.layout = layout("blend");
+        let shows = |b: &mut Bench, text: &str| {
+            settle(b);
+            b.frame(vec![]).has(text)
+        };
+        b.known.marks.end = Some(Duration::from_secs(9));
+        click_on(&mut b, "Lanterns 3");
+        click_on(&mut b, "Lanterns 5");
+        click_on(&mut b, "1:1");
+        let kept = |b: &mut Bench| {
+            assert!(shows(b, "0:11.5") && shows(b, "0:24.0") && shows(b, "Export 2 clips"));
+        };
+        kept(&mut b);
+        for page in [Page::About, Page::Display] {
+            b.window.open(page);
+            settle(&mut b);
+            b.window.open(Page::Export);
+            kept(&mut b);
+        }
+        // Closed, and closed for the lyrics.
+        for action in [Action::CloseWindow, Action::OpenLyricsPanel] {
+            steer(&mut b.window, action);
+            settle(&mut b);
+            steer(&mut b.window, Action::ToggleWindow);
+            kept(&mut b);
+        }
+        assert_eq!(click_on(&mut b, "Export 2 clips"), Some(Choice::Export));
+        let request = b.window.take_export().expect("a request");
+        assert_eq!(request.end, Duration::from_secs(24));
+        steer(&mut b.window, Action::Export);
+        // It leaves as it was.
+        assert!(b.frame(vec![]).has("0:11.5"));
+        settle(&mut b);
+        b.window.open(Page::Export);
+        assert!(!shows(&mut b, "0:11.5"));
+        // The sizes are kept for the next one.
+        assert!(shows(&mut b, "Export 2 clips"));
+    }
+
+    #[test]
+    fn a_mark_is_on_the_page_or_in_a_notification() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::Export);
+        settle(&mut b);
+        let (at, own) = (Duration::from_millis(2_500), b.player.current.clone());
+        let own = own.expect("a song");
+        let marks = Marks {
+            start: Some(at),
+            end: None,
+        };
+        assert!(b.window.mark(Grab::Start, at, &own, marks));
+        settle(&mut b);
+        assert!(b.frame(vec![]).has("0:02.5"));
+        assert!(!b.window.mark(Grab::Start, at, &queued(7, "Other"), marks));
+        for page in [Page::About, Page::Home] {
+            b.window.open(page);
+            assert!(!b.window.mark(Grab::Start, at, &own, marks));
+        }
+        b.window.open(Page::Export);
+        b.window.close();
+        assert!(!b.window.mark(Grab::Start, at, &own, marks));
+    }
+
+    #[test]
+    fn a_song_is_looked_up_for_its_notes_only_while_the_page_shows() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::Export);
+        b.window.export = ExportPage::default();
+        b.settings.layout = layout("handwritten");
+        b.known.notes = export::SongNotes::Page(Arc::new(encore::genius::Page {
+            id: 1,
+            url: None,
+            about: vec![vec!["The harbour was drawn from memory.".into()]],
+            notes: vec![],
+        }));
+        settle(&mut b);
+        // Notes are for 16:9 alone.
+        assert_eq!(b.window.song_to_look_up(), None);
+        click_on(&mut b, "16:9");
+        let song = b.player.current.as_ref().map(SongInfo::lyrics_key);
+        assert!(song.is_some());
+        assert_eq!(b.window.song_to_look_up(), song);
+        for page in [Page::Home, Page::Display, Page::Shortcuts, Page::About] {
+            b.window.open(page);
+            assert_eq!(b.window.song_to_look_up(), None, "{page:?}");
+        }
+        b.window.open(Page::Export);
+        assert_eq!(b.window.song_to_look_up(), song);
+        b.window.close();
+        assert_eq!(b.window.song_to_look_up(), None);
+        b.window.open(Page::Export);
+        click_on(&mut b, "Genius notes");
+        assert_eq!(b.window.song_to_look_up(), None);
+    }
+
+    #[test]
+    fn export_without_a_song_says_what_to_do() {
+        for (screen, ..) in SCREENS {
+            let mut b = Bench::new(screen, Page::About);
+            b.player.current = None;
+            b.window.open(Page::Export);
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            assert!(drawn.has("Nothing to export yet"), "{screen:?}");
+            assert!(!drawn.has("Style"));
+            // It begins as soon as there is one.
+            b.player.current = Some(song());
+            settle(&mut b);
+            assert!(b.frame(vec![]).has("Set to now"), "{screen:?}");
         }
     }
 
@@ -2379,11 +2829,12 @@ mod tests {
                 b.toasts.push(Toast::new("Plain", long));
                 b.toasts
                     .push(Toast::new("Saved", long).opens(folder.clone()));
-                b.progress = Some(Progress {
-                    title: "Exporting".into(),
-                    fraction: 0.4,
-                    queued: 0,
-                });
+                b.progress = Some(progress());
+                if page == Page::Export {
+                    // With a clip the page has it.
+                    b.player.current = None;
+                    b.window.export = ExportPage::default();
+                }
                 for _ in 0..10 {
                     b.frame(vec![]);
                 }
@@ -2760,6 +3211,7 @@ mod tests {
                     art: ArtView::default(),
                     around: &Around::default(),
                     covers: &[],
+                    progress: None,
                 };
                 let playing = Playing {
                     position: Duration::from_secs(5),

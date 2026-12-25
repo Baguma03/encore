@@ -16,8 +16,8 @@ use egui::{
 };
 
 use super::kit::{
-    self, control_font, raised, shadow, small_font, Icon, CARD_RADIUS, CONTROL_HEIGHT, GAP_L,
-    GAP_M, GAP_S, GAP_XL,
+    self, control_font, paint_progress, raised, shadow, small_font, Icon, CARD_RADIUS,
+    CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL, PROGRESS,
 };
 use super::panel_theme::PanelTheme;
 use super::widgets::{ease, lerp};
@@ -35,8 +35,6 @@ const LINES: usize = 6;
 const SHADOW: [f32; 2] = [170.0, 90.0];
 /// Room above the app window from which on a notification fits there.
 const ROOM_ABOVE: f32 = 90.0;
-/// Thickness of the progress bar.
-const BAR: f32 = 3.0;
 /// Id of the export's cancel button.
 const CANCEL: &str = "export-cancel";
 
@@ -289,7 +287,7 @@ impl Card {
         let texts = self.texts.iter().map(|text| text.size().y + gap);
         let bar = match self.shows {
             Shows::Toast(_) => 0.0,
-            Shows::Progress(_) => t.px(BAR) + gap,
+            Shows::Progress(_) => t.px(PROGRESS) + gap,
         };
         texts.sum::<f32>() + bar - gap + 2.0 * t.px(GAP_M)
     }
@@ -343,12 +341,8 @@ fn progress_bar(
     fraction: f32,
 ) -> Option<Clicked> {
     let inner = inner(t, place);
-    let bar = inner.with_min_y(inner.bottom() - t.px(BAR));
-    let painter = ui.painter();
-    painter.rect_filled(bar, bar.height() / 2.0, t.layer(30));
-    let mut done = bar;
-    done.set_width(bar.width() * fraction.clamp(0.0, 1.0));
-    painter.rect_filled(done, bar.height() / 2.0, t.accent);
+    let bar = inner.with_min_y(inner.bottom() - t.px(PROGRESS));
+    paint_progress(ui.painter(), t, bar, fraction);
 
     // Level with the title's first line, its cross on the right edge of the text.
     let row = card.texts[0].rows[0].height();

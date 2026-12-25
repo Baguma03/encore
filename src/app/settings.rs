@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting, WindowTheme};
 use crate::layout::Layout;
 use crate::ui::fonts::{self, DisplayFonts, TextLook};
+use crate::ui::pages::export::LiveLook;
 
 /// A change of one setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +123,21 @@ impl Settings {
     pub fn lyrics_align(&self) -> LyricsAlign {
         let align = self.lyrics_align.get(&self.layout).copied();
         align.unwrap_or(self.layout.lyrics_align)
+    }
+
+    /// The look that a clip starts from, which is that of the display.
+    pub fn look(&self) -> LiveLook {
+        LiveLook {
+            layout: self.layout,
+            motion: self.motion,
+            artist_bg: self.artist_bg.clone(),
+            tint: self.tint,
+            skip_buttons: self.skip_buttons,
+            lyrics_align: self.lyrics_align.clone(),
+            lyrics_flow: self.lyrics_flow,
+            lyrics_writing: self.lyrics_writing,
+            text: self.text.clone(),
+        }
     }
 
     /// Whether the lyrics are on the left of the display, as the Handwritten layout always has them.
