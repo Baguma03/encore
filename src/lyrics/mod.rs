@@ -202,8 +202,7 @@ pub struct LyricsConfig {
     pub music_dir: Option<PathBuf>,
     /// Folder of `<artist> - <title>.lrc` files.
     pub local_dir: PathBuf,
-    /// Folder of lyrics saved in the lyrics manager, per-song timing adjustments and
-    /// performers.
+    /// Folder of lyrics saved on the Lyrics page, per-song timing adjustments and performers.
     pub manual_dir: PathBuf,
     /// Cache of downloaded lyrics and not-found markers.
     pub cache_dir: Option<PathBuf>,

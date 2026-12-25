@@ -13,7 +13,7 @@ The [Handwritten layout](layouts.md) can print what [Genius](https://genius.com)
 The file is read once, when Encore starts, so adding, changing or removing it takes effect after a restart. To turn the feature off, remove the file and restart.
 
 ## Where the notes show
-The notes are on the right half of the window, in the Handwritten layout, in windows wider than 1.2 times their height, while a song is playing or paused. 16:9 [clips](export.md#look) exported in the Handwritten style have them too, as the display does at the same position in the song, unless the export panel's **Genius notes** switch is off; other clips have none.
+The notes are on the right half of the window, in the Handwritten layout, in windows wider than 1.2 times their height, while a song is playing or paused. 16:9 [clips](export.md#look) exported in the Handwritten style have them too, as the display does at the same position in the song, unless the **Genius notes** switch of the [Export page](export.md#look) is off; other clips have none.
 
 - An **annotation** appears when the line it explains is sung, level with that line or higher when there is no room below, and stays until the next one, or until it has been read and the About text goes on. With an enlarged [Up next card](configuration.md#up-next-card) it can start lower than the line, because the card's place stays free. It is headed by the first line of the words it explains that is, at least by half, in the lyrics line it stands beside, or else by their first line.
 - The **About** text, headed "About this song", opens the song and stays until the first annotation that comes after there was time to read it, or all through a song without annotations. It goes on, where it stopped, when an annotation has been read, if at least 8 seconds are left until the next one or the end of the song and its next sentence can be read in them. Without synced lyrics, or with lyrics hidden (`y`), it is the only note.
@@ -54,7 +54,7 @@ Some songs are missed for this reason, among them:
 ## What is sent
 Encore's requests go to `api.genius.com` only, over HTTPS, with the token and the user agent `encore/<version>`. They are made in two cases only:
 - While the Handwritten layout is on screen in a window wider than 1.2 times its height and a song is playing or paused: for that song and, once its lookup has ended, for the next one.
-- While the [export panel](export.md#look) is open with the Handwritten style, 16:9 among the sizes and the **Genius notes** switch not turned off: for the panel's song, whatever layout is on screen and whatever is playing by then. The switch is on when the panel opens.
+- While the [Export page](export.md#look) shows with the Handwritten style, 16:9 among the sizes and the **Genius notes** switch not turned off: for the clip's song, whatever layout is on screen and whatever is playing by then. The switch is on for every new clip. While the app window is closed or on another page, nothing is sent for the clip.
 
 A lookup under way is finished when none of this holds any more, but songs that were still waiting for their turn are not looked up any more. Nothing is sent for a song whose saved answer is still in use.
 
@@ -69,4 +69,4 @@ Answers are saved in `~/.cache/encore/genius/` (`$XDG_CACHE_HOME/encore/genius/`
 
 An answer is used for 30 days, or 7 days for a song that was not found; then the song is asked for again, and an older answer still shows if that fails. A saved answer without a record of the page's address is asked for again in the same way, whatever its age. The files are not removed automatically; the folder can be deleted safely. Without the token file, cached answers are not shown.
 
-The names that sign the page do not come from these requests: they are [pasted in the lyrics manager](lyrics.md#performers) and need no token.
+The names that sign the page do not come from these requests: they are [pasted on the Lyrics page](lyrics.md#performers) and need no token.

@@ -45,13 +45,13 @@ When several players match, Encore picks:
 `playerctld` is skipped. An MPD MPRIS bridge such as mpd-mpris or mpDris2 counts as a normal MPRIS player.
 
 ## Volume
-The volume is that of the player, not of the system: for MPD that of its mixer (`setvol`), for MPRIS players their `Volume` property. The volume button is disabled for a player without one to set, such as MPD with `mixer_type "none"` or an MPRIS player that does not provide the property or refuses to change it.
+The volume is that of the player, not of the system: for MPD that of its mixer (`setvol`), for MPRIS players their `Volume` property. The volume button of the [app window](app-window.md#controls) is disabled for a player without one to set, such as MPD with `mixer_type "none"` or an MPRIS player that does not provide the property or refuses to change it.
 
 ## Album art
 MPRIS tracks use the player's `mpris:artUrl`: `file://` paths are read from disk, `http(s)` URLs are downloaded (10 second timeout, 20 MB cap) and `data:` URIs are decoded. Without usable art, the backup art is shown. MPD tracks use `mpc readpicture`, falling back to `mpc albumart`.
 
 ## Limitations
-- MPRIS provides no next-track information, so there is no "Up next" card for MPRIS players.
+- MPRIS provides no next-track information, so there is no "Up next" card for MPRIS players, and the [Home page](app-window.md#home) shows only songs that have played.
 - Exported clips only have audio for local `file://` tracks.
 
-The debug window (`d`) has a "Player" section showing "Following: MPD" or "Following: MPRIS: <name>", the source setting, the player pin, and the MPD host and port unless the source is `mpris`.
+The [About page](app-window.md#about) (`d`) shows which player Encore follows ("MPD" or "MPRIS: <name>"), the source setting with the player chosen by `mpris_player`, and the MPD host and port unless the source is `mpris`.

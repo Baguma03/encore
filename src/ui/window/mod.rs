@@ -4891,7 +4891,7 @@ mod tests {
                         assert!(column.contains_rect(of(text)), "{screen:?} {text}");
                     }
                     assert!(column.contains_rect(stamp) && column.contains_rect(apply));
-                    let said = of("41 lines without a time stay unsynced");
+                    let said = of("41 lines without a time will not show");
                     // A time in each line of the list.
                     let time = |t: &&Text| {
                         t.text.len() == 8 && (t.text.contains(":--.--") || t.text.contains(':'))

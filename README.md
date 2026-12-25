@@ -1,6 +1,6 @@
 # Encore
 
-Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://www.musicpd.org) or any MPRIS player (Spotify, Firefox, VLC, mpv, Rhythmbox...) and shows the current song with its album art, colours drawn from the cover or the artist image behind it, time-synced lyrics and five layouts, plus a lyrics manager and lyric clip export. It displays and controls playback (play/pause, seek, previous/next, volume); it is not a full player or MPD client.
+Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://www.musicpd.org) or any MPRIS player (Spotify, Firefox, VLC, mpv, Rhythmbox...) and shows the current song with its album art, colours drawn from the cover or the artist image behind it, time-synced lyrics and five layouts. A window over the display holds its settings, a lyrics editor and lyric clip export. Encore displays and controls playback (play/pause, seek, previous/next, shuffle, repeat, volume); it is not a full player or MPD client.
 
 ## Screenshots
 | Encore Classic                                                                                       | Classic                                                                                               | Vibrant                                                                          |
@@ -15,7 +15,8 @@ Encore is a fullscreen now-playing display for Linux. It follows [MPD](https://w
 - Time-synced [lyrics](docs/lyrics.md) from local files, a cache, LRCLIB or KuGou
 - [Genius notes](docs/genius.md) beside the handwritten lyrics: the song's About text and annotations, with your own Genius access token
 - The name of [whoever sings](docs/lyrics.md#performers) each part signed under the handwritten lyrics, from lyrics pasted from Genius
-- A [lyrics manager](docs/lyrics.md#lyrics-manager) for searching, importing, editing and re-timing lyrics, with a tap-to-sync view
+- An [app window](docs/app-window.md) for keyboard and mouse, with the songs around the current one, the display's settings and playback controls
+- A [Lyrics page](docs/lyrics.md#the-lyrics-page) for searching, importing, editing and re-timing lyrics, with a tap-to-sync view
 - [Lyric clip export](docs/export.md) as share-ready MP4s in 16:9, 9:16 and 1:1
 - [Artist background images](docs/artist-backgrounds.md) from a local folder, TheAudioDB or Deezer
 - Works with [MPD or any MPRIS player](docs/players.md), switching between them as they come and go and reconnecting automatically
@@ -91,21 +92,23 @@ The window's class (app id) is `encore`, for use in compositor window rules.
 1. Start MPD (see [Players](docs/players.md#setting-up-mpd)) or any MPRIS player.
 2. Run `encore`.
 
-Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` shows the keyboard shortcuts.
+Encore starts fullscreen. `Tab` opens the [app window](docs/app-window.md), and so does the menu button that appears in the top-left corner when the mouse moves. `Esc` or `q` quits, `f` toggles fullscreen and `?` shows the keyboard shortcuts.
 
 ## Keyboard shortcuts
 | Key                                   | Action                                                                                                 |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `f` / `F11`                           | Toggle fullscreen                                                                                      |
-| `c`                                   | Toggle cursor visibility                                                                               |
-| `d`                                   | Toggle debug window                                                                                    |
+| `c`                                   | Turn the mouse cursor on or off; off, it still shows for 2 seconds when the mouse moves                |
+| `d`                                   | Open/close the [About page](docs/app-window.md#about)                                                  |
+| `Tab`                                 | Open/close the [app window](docs/app-window.md)                                                        |
+| `1` to `6`                            | Switch between the pages of the app window while it is open                                            |
 | `Space` (or click)                    | Play/pause                                                                                             |
 | `←` / `→`                             | Seek 5 seconds back / forward within the song                                                          |
-| `<` / `>` (`Shift`+`,` / `Shift`+`.`) | Previous / next track (`,` and `.` alone do nothing)                                                   |
+| `<` / `>` (`Shift`+`,` / `Shift`+`.`) | Previous / next song (`,` and `.` alone do nothing)                                                    |
 | `l`                                   | Cycle layouts (Encore Classic → Classic → Vibrant → Blend → Handwritten)                               |
 | `h`                                   | Cycle layouts backwards (Encore Classic → Handwritten → Blend → Vibrant → Classic)                     |
 | `y`                                   | Toggle lyrics                                                                                          |
-| `Shift`+`y`                           | Open/close the [lyrics manager](docs/lyrics.md#lyrics-manager)                                         |
+| `Shift`+`y`                           | Open/close the [Lyrics page](docs/lyrics.md#the-lyrics-page)                                           |
 | `t`                                   | Toggle date/clock overlay                                                                              |
 | `b`                                   | Toggle the moving backdrop                                                                             |
 | `a`                                   | Toggle the artist background for the current layout                                                    |
@@ -114,21 +117,21 @@ Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` sho
 | `s`                                   | Toggle the previous/next buttons beside the Encore Classic layout's progress bar                       |
 | `j`                                   | Cycle the lyric alignment in Encore Classic and Blend (left → centre → right → right column, left-aligned) |
 | `o`                                   | Cycle the lyric flow in Encore Classic and Blend (classic → stacked → scrolling), or when Handwritten writes each line (ahead → highlight → live) |
-| `e`                                   | Open/close the [lyric clip export panel](docs/export.md#the-panel)                                     |
+| `e`                                   | Open/close the [Export page](docs/export.md#the-export-page)                                           |
 | `[` / `]`                             | Mark the clip in-point / out-point at the current playback position                                    |
-| `?`                                   | Show/hide the keyboard shortcuts overlay                                                               |
-| `Esc` / `q`                           | Quit (`Esc` closes the shortcuts overlay first when it is open; `q` always quits)                      |
+| `?`                                   | Open/close the [Shortcuts page](docs/app-window.md#shortcuts)                                          |
+| `Esc` / `q`                           | Quit (`Esc` closes the app window first when it is open)                                               |
 
-### The Shortcuts page
-`?` opens the Shortcuts page: a drawn keyboard on which every key that Encore uses is a raised cap with an icon and a word for what it does. Point at a key and it lights up, and the line below says in full what it does, with `Shift` too. The groups below the keyboard (Playback, Display, Lyrics, Export and App) light up their keys while you point at them; a click keeps a group lit until the next click on it. Where the window is too narrow for words the keys have icons alone and the full list stands below them, and in a small window there is only the list. Press `?` again, press `Esc` or click outside the panels to close the window; that click does not toggle play/pause. Other keys keep working while the page is open. While the export panel or the lyrics manager is open, `?` does nothing.
+While the app window is open some of these keys do nothing or something else: see [Opening and closing](docs/app-window.md#opening-and-closing). The [Lyrics page](docs/lyrics.md#the-lyrics-page) has a few keys of its own.
 
 ## Documentation
+- [The app window](docs/app-window.md): opening it, its pages and the playback controls
 - [Layouts and appearance](docs/layouts.md): the layouts, album colours, up next, moving backdrop and backgrounds
-- [Configuration](docs/configuration.md): the configuration file and environment variables
+- [Configuration](docs/configuration.md): the configuration file, saving settings as the default, and environment variables
 - [Players](docs/players.md): MPD setup, MPRIS players, choosing a source and player, album art
-- [Lyrics](docs/lyrics.md): lyric sources, online lookup, the lyrics manager and the sync view
+- [Lyrics](docs/lyrics.md): lyric sources, online lookup, the Lyrics page and the sync view
 - [Genius notes](docs/genius.md): the access token, what is shown, sent and kept
-- [Exporting lyric clips](docs/export.md): formats, the export panel, quality and output
+- [Exporting lyric clips](docs/export.md): formats, the Export page, quality and output
 - [Artist backgrounds](docs/artist-backgrounds.md): artist images and artist name parsing
 - [Releasing](docs/releasing.md): building and publishing the `.deb` and tarball release packages
 

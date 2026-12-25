@@ -331,7 +331,8 @@ pub struct LyricsPage {
     picker: Option<FilePicker>,
     /// The page showed in the frame before.
     here: bool,
-    /// The stamped lines of the sync view at their song positions, for the layout behind the window.
+    /// The stamped lines of the sync view at their song positions, for the layout behind the
+    /// window.
     preview: Option<Arc<Lyrics>>,
     /// The row that was last scrolled to.
     revealed: Option<u64>,
@@ -361,7 +362,8 @@ impl LyricsPage {
     }
 
     /// Follows the player's song, a search and a file dialog in every frame, and, while the page
-    /// `shows`, the lyrics in use and the keys of the page. Returns what the keys ask of the player.
+    /// `shows`, the lyrics in use and the keys of the page. Returns what the keys ask of the
+    /// player.
     pub fn follow(
         &mut self,
         ctx: &Context,
@@ -1191,8 +1193,8 @@ fn elided(painter: &Painter, text: &str, font: FontId, color: Color32, width: f3
     painter.layout_job(job)
 }
 
-/// Draws `row` over `rect`, which reaches [`GAP_L`] beyond its texts at both sides. The selected one
-/// has a tint and its actions.
+/// Draws `row` over `rect`, which reaches [`GAP_L`] beyond its texts at both sides. The selected
+/// one has a tint and its actions.
 fn list_row(
     ui: &Ui,
     t: &PanelTheme,

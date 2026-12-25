@@ -60,13 +60,14 @@ const CAP_RADIUS: f32 = 4.0;
 const CAP_GAP: f32 = 4.0;
 /// Opacity of a key cap's outline.
 const CAP_OUTLINE: f32 = 0.45;
-/// Height of a [`pill`], and opacity of 255 of the accent on a pill that is on, at rest and hovered.
+/// Height of a [`pill`], and opacity of 255 of the accent on a pill that is on, at rest and
+/// hovered.
 pub const PILL_HEIGHT: f32 = 32.0;
 const PILL_ON: [u8; 2] = [32, 46];
 /// How far the text of such a pill goes from the accent to the colour of headings in light panels.
 const PILL_DEEPER: f32 = 0.45;
-/// Height of a row of [`words`], the room at both sides of each word and between two pills, the side
-/// of a check mark and the room after it, and opacity of 255 of the accent under the pointer.
+/// Height of a row of [`words`], the room at both sides of each word and between two pills, the
+/// side of a check mark and the room after it, and opacity of 255 of the accent under the pointer.
 pub(super) const WORD_HEIGHT: f32 = 36.0;
 pub(super) const WORD_PAD: f32 = 14.0;
 const WORD_GAP: f32 = 4.0;
@@ -120,8 +121,8 @@ const ON_DOT: f32 = 2.0;
 const ON_DOT_DROP: f32 = 18.0;
 /// Corner radius of a tile.
 const TILE_RADIUS: f32 = 16.0;
-/// Thickness of the line along the foot of a tile, at rest and under the pointer, and opacity of 255
-/// of the part ahead.
+/// Thickness of the line along the foot of a tile, at rest and under the pointer, and opacity of
+/// 255 of the part ahead.
 const TILE_LINE: [f32; 2] = [3.0, 7.0];
 const TRACK: u8 = 34;
 /// Radius of the handle of such a line and of a [`level_slider`], the room between the slider's
@@ -382,9 +383,9 @@ pub fn segmented(
 }
 
 /// Options as words in a row, which go on in a new line where they do not fit. Only what is chosen
-/// is filled, with a pill that slides to its new place. With `several`, more than one can be chosen,
-/// and each that is has a check mark. The texts keep to the column that `ui` has; pills reach beyond
-/// it by the room beside a text. Returns the response of each option.
+/// is filled, with a pill that slides to its new place. With `several`, more than one can be
+/// chosen, and each that is has a check mark. The texts keep to the column that `ui` has; pills
+/// reach beyond it by the room beside a text. Returns the response of each option.
 pub fn words(ui: &mut Ui, t: &PanelTheme, words: &[Word], several: bool) -> Vec<Response> {
     if words.is_empty() {
         return vec![];
@@ -475,8 +476,8 @@ pub(super) fn switch_size(t: &PanelTheme) -> Vec2 {
     Vec2::new(t.px(SWITCH.x), t.px(SWITCH.y))
 }
 
-/// Paints a switch over `rect`, which `response` is for, as far along as it has eased, and lit up by
-/// `touch`.
+/// Paints a switch over `rect`, which `response` is for, as far along as it has eased, and lit up
+/// by `touch`.
 pub(super) fn paint_switch(
     ui: &Ui,
     t: &PanelTheme,
@@ -607,8 +608,8 @@ pub struct NavItem<'a> {
     pub height: f32,
 }
 
-/// Draws `item` as a row as wide as the sidebar has room for, which is filled only while it is on or
-/// under the pointer.
+/// Draws `item` as a row as wide as the sidebar has room for, which is filled only while it is on
+/// or under the pointer.
 pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
     let size = Vec2::new(ui.available_width(), item.height);
     let (rect, response) = hit(ui, size, true);
@@ -647,8 +648,8 @@ pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
     }
 }
 
-/// The logo in the middle of `rect`, in one colour and without a fill in any state. A click on it does
-/// what `does` says; without that it is a mark alone.
+/// The logo in the middle of `rect`, in one colour and without a fill in any state. A click on it
+/// does what `does` says; without that it is a mark alone.
 pub fn logo_button(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, does: Option<&str>) -> Response {
     let response = hit_at(ui, rect, id, does.is_some());
     let touch = touch(ui, &response, does.is_some());

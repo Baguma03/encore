@@ -293,7 +293,7 @@ impl Card {
     }
 
     /// Paints the card over `place`, opaque and with a shadow at `under` because it lies over the
-    /// layout and dialogs, and its texts, which can be selected.
+    /// layout or the app window, and its texts, which can be selected.
     fn paint(&self, ui: &mut Ui, t: &PanelTheme, place: Rect, under: ShapeIdx, alpha: f32) {
         let inner = inner(t, place);
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {

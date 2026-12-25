@@ -1,5 +1,5 @@
 //! The layout registry. Each layout describes itself in a [`LayoutSpec`] in its own file under
-//! `ui`, and [`LAYOUTS`] lists them; the display, the configuration, the export panel and the
+//! `ui`, and [`LAYOUTS`] lists them; the display, the configuration, the Export page and the
 //! exporter all work from that list.
 
 use std::fmt;
@@ -45,7 +45,8 @@ pub struct LayoutSpec {
     /// at most one of the two.
     pub writes_lyrics: bool,
     /// Whether the layout shows Genius notes, [`View::notes`]. Songs are looked up on Genius only
-    /// while such a layout is on screen, or chosen in the export panel for a clip with the notes.
+    /// while such a layout is on screen, or chosen on the Export page, while that shows, for a clip
+    /// with the notes.
     pub shows_notes: bool,
     /// Whether the moving backdrop animates continuously, even while playback is paused.
     pub animated_backdrop: bool,

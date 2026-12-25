@@ -1,4 +1,4 @@
-//! Line-by-line timing of lyrics text: the model behind the lyrics manager's sync view.
+//! Line-by-line timing of lyrics text: the model behind the sync view of the Lyrics page.
 //!
 //! Editor text (synced LRC or plain lyrics) becomes a [`SyncDoc`] of lines with optional
 //! times. Times in a document are file times, as written in the LRC; a [`Clock`] maps them to

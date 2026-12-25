@@ -49,18 +49,19 @@ const STARTER: &str = r#"# Encore configuration.
 # Lyrics on or off.
 # lyrics = true
 
-# Look lyrics up on LRCLIB when there is no local file.
+# Look lyrics up on LRCLIB and KuGou when there is no local file.
 # lyrics_online = true
 
 # Look artist background images up on TheAudioDB and Deezer when there is no image in the
 # artists folder.
 # artists_online = true
 
-# Lyrics alignment in the Encore Classic and Blend layouts: "left", "center", "right" or "right-left"
-# (the right-hand column with left-aligned lines).
+# Lyrics alignment in the Encore Classic and Blend layouts: "left", "center", "right" or
+# "right-left" (the right-hand column with left-aligned lines).
 # lyrics_align = "right"
 
-# How synced lyrics move in the Encore Classic and Blend layouts: "classic", "stacked" or "scrolling".
+# How synced lyrics move in the Encore Classic and Blend layouts: "classic", "stacked" or
+# "scrolling".
 # lyrics_flow = "stacked"
 
 # When the Handwritten layout writes each line: "ahead" (while the line before it is sung),
@@ -78,8 +79,8 @@ const STARTER: &str = r#"# Encore configuration.
 # Text, icons and bars take their colours from the album art.
 # tint = true
 
-# Look of the panels and notifications: "dark", "light" or "cover" (light while the song's cover is
-# bright, otherwise dark).
+# Look of Encore's window over the display and of the notifications: "dark", "light" or "cover"
+# (light while the song's cover is bright, otherwise dark).
 # window_theme = "dark"
 
 # Previous and next buttons beside the Encore Classic layout's progress bar.
@@ -93,8 +94,8 @@ const STARTER: &str = r#"# Encore configuration.
 
 # Font of the now playing display (title, artist, album, lyrics, clock, times and, unless
 # up_next_font is set, the Up next card) and of exported clips: "Figtree" (bundled), the family
-# name of an installed font, or the path to a .ttf or .otf file. Panels, overlays and
-# notifications always use the bundled Lexend Deca.
+# name of an installed font, or the path to a .ttf or .otf file. Encore's window over
+# the display and the notifications always use the bundled Lexend Deca.
 # display_font = "Figtree"
 
 # Fonts the u key cycles through (Shift+u backwards), in the same forms as display_font. A

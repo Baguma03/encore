@@ -717,7 +717,7 @@ impl Genius {
         if state.building == Some(source) || state.jobs.iter().any(|job| job.source == source) {
             return None;
         }
-        // The display and the export panel can want two pages of one song at a time. Those for any
+        // The display and the Export page can want two pages of one song at a time. Those for any
         // other lyrics are not wanted any more.
         let is_same_song = |job: &Job| job.source.texts == source.texts;
         if state.jobs.iter().filter(|job| is_same_song(job)).count() > 1 {

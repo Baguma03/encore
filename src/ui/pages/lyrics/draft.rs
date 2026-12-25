@@ -358,8 +358,8 @@ impl Draft {
         }
     }
 
-    /// Adds the lyrics file `name`, and has the editor show it if `show` says so and no sync pass is
-    /// open. It takes the place of the last one unless that has edits, or stays in the editor.
+    /// Adds the lyrics file `name`, and has the editor show it if `show` says so and no sync pass
+    /// is open. It takes the place of the last one unless that has edits, or stays in the editor.
     pub fn add_file(&mut self, name: &str, text: String, show: bool) {
         let show = show && self.sync.is_none();
         let last = self.rows.iter().rposition(|row| row.kind == Kind::File);

@@ -303,7 +303,7 @@ impl Draft {
             Some((text, t.warning))
         } else if open > 0 && doc.stamped() > 0 {
             let s = if open == 1 { "" } else { "s" };
-            let text = format!("{open} line{s} without a time stay unsynced");
+            let text = format!("{open} line{s} without a time will not show");
             Some((text, t.muted))
         } else {
             None
@@ -406,8 +406,8 @@ impl Draft {
         tapped(ui, &gap).then_some(SyncKey::Gap)
     }
 
-    /// Every line with its time, over `well`. The next line to stamp has a tint, and the one that is
-    /// sung is bold and in the accent.
+    /// Every line with its time, over `well`. The next line to stamp has a tint, and the one that
+    /// is sung is bold and in the accent.
     fn sync_list(
         &mut self,
         ui: &mut Ui,
@@ -684,8 +684,8 @@ fn paint_words(
     one_line(painter, text, line_font(t, sung), color, across, middle);
 }
 
-/// The lines of the lyrics that the display has, over `well`, with the one that is sung in the middle
-/// where there are enough around it.
+/// The lines of the lyrics that the display has, over `well`, with the one that is sung in the
+/// middle where there are enough around it.
 fn running_lines(
     ui: &Ui,
     t: &PanelTheme,
@@ -764,9 +764,9 @@ enum RowAction {
     StampNow,
 }
 
-/// One line of the sync list over `place`: its time, which seeks there; its words, which select it as
-/// the next line to stamp; and, on the hovered and the next line, buttons that move its time and set
-/// it. `live` is whether the song is the player's, which seeking and stamping need.
+/// One line of the sync list over `place`: its time, which seeks there; its words, which select it
+/// as the next line to stamp; and, on the hovered and the next line, buttons that move its time and
+/// set it. `live` is whether the song is the player's, which seeking and stamping need.
 fn sync_row(
     ui: &Ui,
     t: &PanelTheme,

@@ -31,7 +31,22 @@ port = 6600
 music_dir = "~/Music"
 ```
 
-Each setting takes the same values as the environment variable of the same meaning ([below](#environment-variables)), and an environment variable that is set overrides the file. Only the [text sizes](#text-sizes) of `display_fonts` entries have no variable. Settings left out use their defaults. A key that is unknown or has an invalid value is skipped with a warning in the log, and a file that is not valid TOML is ignored as a whole, so a mistake never stops Encore from starting. The file is only read: settings changed with the keyboard while Encore runs last until it closes.
+Each setting takes the same values as the environment variable of the same meaning ([below](#environment-variables)), and an environment variable that is set overrides the file. Only the [text sizes](#text-sizes) of `display_fonts` entries have no variable. Settings left out use their defaults. A key that is unknown or has an invalid value is skipped with a warning in the log, and a file that is not valid TOML is ignored as a whole, so a mistake never stops Encore from starting. Settings changed while Encore runs last until it closes, unless they are saved as the default.
+
+## Save as default
+**Save as default** on the [Display page](app-window.md#display) of the app window writes the display's current settings to the configuration file, so that Encore starts with them. The button is enabled when one of these settings differs from what Encore started with or last saved, and only those that differ are written:
+
+- `layout`, `display_font`, `window_theme`, `clock`, `skip_buttons`, `tint` and `motion`.
+- `lyrics`, `lyrics_align`, `lyrics_flow` and `lyrics_writing`.
+- `artist_bg`.
+
+The mouse cursor is not saved. Everything else in the file is set there by hand.
+
+- **For all layouts**: the file has one `lyrics_align` and one `artist_bg`. Saving writes the value of the layout on screen, if that has the setting, and at the next start every layout that has the setting uses it.
+- **Fonts**: when neither the file nor a variable lists `display_fonts` and the font Encore started with is not Figtree, a changed display font also writes a `display_fonts` list, so that `u` still reaches the earlier one.
+- **The rest of the file stays as it is**, comments included. A setting that is commented out gets its line below the comment. The file is read again for each save, so changes made to it in the meantime are kept. A missing file is created first.
+- **Environment variables** still win over the file. When a variable overrides a setting that was saved, the notification names it.
+- **When saving fails**, the file stays as it was, and a notification says why: the file is read-only, for example, or is not valid TOML, with the line to correct. The settings stay in use until Encore closes, and the button stays enabled.
 
 ## Genius token
 The [Genius notes](genius.md) need an access token in a file of its own, `~/.config/encore/genius-token` (`$XDG_CONFIG_HOME/encore/genius-token` when `XDG_CONFIG_HOME` is set), with mode 600. There is no setting or environment variable for it, and `lyrics_online` and `artists_online` do not affect it: the file turns the feature on. It is read when Encore starts.
@@ -51,12 +66,12 @@ Environment variables override the [configuration file](#configuration-file). Th
 | `ENCORE_MOTION` | `on` or `off`: the moving backdrop, and in the Handwritten layout the writing of the lyrics and the drawings before the first line and in place of missing Genius notes. Defaults to `on`. |
 | `ENCORE_ARTIST_BG` | `on` or `off`: the artist background in every layout that can show it (Blend and Handwritten always use the cover). Defaults to on for the Encore Classic layout and off for the others. |
 | `ENCORE_TINT` | `on` or `off`: [album colours](layouts.md#album-colours) for text, icons and bars. Defaults to `on`. |
-| `ENCORE_WINDOW_THEME` | `dark`, `light` or `cover` (light while the song's cover is bright, otherwise dark): the look of the panels and notifications. The layouts and exported clips do not follow it. Defaults to `dark`. |
+| `ENCORE_WINDOW_THEME` | `dark`, `light` or `cover` (light while the song's cover is bright, otherwise dark): the look of the [app window](app-window.md#look) and notifications. The layouts and exported clips do not follow it. Defaults to `dark`. |
 | `ENCORE_SKIP_BUTTONS` | `on` or `off`: previous/next buttons beside the Encore Classic layout's progress bar. Defaults to `on`. |
 | `ENCORE_LYRICS_ALIGN` | `left`, `center`, `right` or `right-left` (the right-hand column with left-aligned lines): alignment of the lyrics in the Encore Classic and Blend layouts. Defaults to `right` in both. |
 | `ENCORE_LYRICS_FLOW` | `classic`, `stacked` or `scrolling`: how synced lyrics move in the Encore Classic and Blend layouts. Defaults to `stacked`. |
 | `ENCORE_ARTISTS_ONLINE` | Set to `0`, `off`, `false` or `no` to disable online [artist image](artist-backgrounds.md) lookups (TheAudioDB and Deezer). Enabled by default. |
-| `ENCORE_LYRICS_ONLINE` | Set to `0`, `off`, `false` or `no` to disable online lookups (LRCLIB and KuGou) and the lyrics manager's search. Enabled by default. |
+| `ENCORE_LYRICS_ONLINE` | Set to `0`, `off`, `false` or `no` to disable online lookups (LRCLIB and KuGou) and the search on the Lyrics page. Enabled by default. |
 | `ENCORE_SOURCE` | `auto`, `mpd` or `mpris` (case-insensitive): [where playback is read from](players.md#source). Defaults to `auto`. |
 | `ENCORE_MPRIS_PLAYER` | Case-insensitive part of an MPRIS player's name (for example `spotify`, `firefox`, `vlc` or `mpv`) to follow. Defaults to any player. |
 | `ENCORE_CLOCK` | `on` or `off`: the date and clock overlay at startup (`t` toggles it). Defaults to `on`. |
@@ -74,7 +89,7 @@ The values are `vulkan` (or `vk`) and `gl` (or `opengl`, `gles`), in upper or lo
 Without `WGPU_BACKEND`, the log can show `Exiting because of error: ...` when Vulkan cannot be used; if the window then opens, the line is harmless.
 
 ## Display fonts
-The [display font](layouts.md#display-font) sets the now playing display and exported clips; panels, overlays and notifications always use the bundled Lexend Deca. `display_font` picks the font at startup and `display_fonts` lists the fonts `u` cycles through (`Shift`+`u` goes backwards). Each entry is one of:
+The [display font](layouts.md#display-font) sets the now playing display and exported clips; the app window and notifications always use the bundled Lexend Deca. `display_font` picks the font at startup and `display_fonts` lists the fonts `u` cycles through (`Shift`+`u` goes backwards). Each entry is one of:
 
 - `Figtree`: the bundled font, the default.
 - The family name of an installed font, such as `Inter` or `DejaVu Sans`, found with fontconfig's `fc-match` (from the `fontconfig` package, present on most desktops). Its regular and bold styles are used; a family without a bold style uses its regular one for both, and a variable font is set at weights 400 and 700. A name fontconfig does not know is skipped with a warning in the log, rather than replaced by a look-alike, and without `fc-match` only `Figtree` and font files work.
@@ -85,7 +100,7 @@ display_font = "Inter"
 display_fonts = ["Figtree", "Inter", "~/.local/share/fonts/Poppins-Regular.ttf"]
 ```
 
-When `display_fonts` is unset, the list holds `Figtree` and `display_font`; a list without `display_font` gets it added at the front. In `ENCORE_DISPLAY_FONTS` the entries are separated by commas, so a file whose path contains a comma can only be listed in the configuration file. Entries that cannot be used are skipped, and an unusable startup font falls back to Figtree. The startup font loads before the window first draws; the other entries are looked up in the background, and switching to one still loading waits for it. The font chosen with `u` lasts until Encore closes.
+When `display_fonts` is unset, the list holds `Figtree` and `display_font`; a list without `display_font` gets it added at the front. In `ENCORE_DISPLAY_FONTS` the entries are separated by commas, so a file whose path contains a comma can only be listed in the configuration file. Entries that cannot be used are skipped, and an unusable startup font falls back to Figtree. The startup font loads before the window first draws; the other entries are looked up in the background, and switching to one still loading waits for it. The font chosen with `u` or on the Display page lasts until Encore closes, unless it is [saved as the default](#save-as-default).
 
 ### Text sizes
 Some fonts render far larger than others at the same size, so an entry of `display_fonts` can be a table that gives its font its own text sizes. Tables and plain strings mix freely:

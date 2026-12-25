@@ -41,8 +41,8 @@ impl Default for MenuButton {
 
 impl MenuButton {
     /// Follows the pointer, which is at `pointer` at the time `now`, and there `over` the button.
-    /// While the display is `covered` by the window or a dialog there is no button, and nothing
-    /// that the pointer does then brings it up later.
+    /// While the display is `covered` by the app window there is no button, and nothing that the
+    /// pointer does then brings it up later.
     fn follow(&mut self, now: f64, pointer: Option<Pos2>, over: bool, covered: bool) {
         let from = self.at;
         self.at = pointer.or(from);
@@ -68,8 +68,8 @@ impl MenuButton {
         self.shown = false;
     }
 
-    /// Draws the button above the layout, unless that is `covered` by the window or a dialog, and
-    /// returns whether it is clicked. The layout gets no click on it.
+    /// Draws the button above the layout, unless that is `covered` by the app window, and returns
+    /// whether it is clicked. The layout gets no click on it.
     pub fn show(&mut self, ctx: &Context, t: &PanelTheme, covered: bool) -> bool {
         let corner = ctx.content_rect().min + Vec2::splat(t.px(GAP_S));
         let place = Rect::from_min_size(corner, Vec2::splat(t.px(SIDE)));
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn it_never_shows_over_the_window_or_a_dialog() {
+    fn it_never_shows_over_the_window() {
         let mut b = MenuButton::default();
         b.follow(0.0, Some(FAR), false, false);
         b.follow(1.0, Some(Pos2::new(20.0, 20.0)), true, false);
@@ -435,7 +435,7 @@ mod tests {
         b.moved(FAR);
         assert_eq!(b.wait(2.0).cursor, [false]);
 
-        // As long as the window or a dialog is open, wherever the pointer is.
+        // As long as the window is open, wherever the pointer is.
         b.covered = true;
         assert_eq!(b.wait(0.05).cursor, [true]);
         assert_eq!(b.moved(FAR + Vec2::X).cursor, NOTHING);

@@ -1,6 +1,6 @@
-//! Colours and scale of the panels drawn over the layouts (the app window, the clip export panel,
-//! the lyrics manager, the notifications): glass with an almost opaque tint in the hue of the
-//! cover, and faint steps of lightness on it, dark or light, with the cover's colour as the accent.
+//! Colours and scale of the panels drawn over the layouts (the app window, its menu button and
+//! the notifications): glass with an almost opaque tint in the hue of the cover, and faint steps of
+//! lightness on it, dark or light, with the cover's colour as the accent.
 //! Without a cover, or with album colours off, they are neutral grey.
 
 use std::time::Instant;
@@ -17,8 +17,8 @@ use crate::config::WindowTheme;
 /// Opacity of the gradient to the foot's colour at the bottom of the base.
 pub const FOOT: f32 = 0.2;
 
-/// The brightest grey that shows through the tint of dark panels, and the darkest one through that of
-/// light ones.
+/// The brightest grey that shows through the tint of dark panels, and the darkest one through that
+/// of light ones.
 pub const BRIGHTEST_TEXEL: u8 = 150;
 pub const DARKEST_TEXEL: u8 = 160;
 
@@ -112,12 +112,12 @@ const ON_ACCENT_CONTRAST: f32 = 4.5;
 /// Text of a control that cannot be used, against the control's fill.
 const DISABLED_CONTRAST: f32 = 3.0;
 
-/// How much of a step the fill of a disabled control is in dark panels, and the opacity of the heading
-/// colour that it is in light ones.
+/// How much of a step the fill of a disabled control is in dark panels, and the opacity of the
+/// heading colour that it is in light ones.
 const DISABLED_STEP: f32 = 0.5;
 const DISABLED_WEIGHT: f32 = 0.08;
-/// Opacity of the heading colour when the control is selected or a primary button, in dark and in light
-/// panels.
+/// Opacity of the heading colour when the control is selected or a primary button, in dark and in
+/// light panels.
 const DISABLED_ON_WEIGHT: [f32; 2] = [0.07, 0.14];
 /// Weight of the accent in a selection, the rest being the panel, in dark and in light panels.
 const SELECTED_WEIGHT: [f32; 2] = [0.12, 0.13];
@@ -143,8 +143,8 @@ const EDGE_WEIGHT: [f32; 2] = [0.08, 0.7];
 const REFERENCE: Vec2 = Vec2::new(1920.0, 1080.0);
 const MAX_SCALE: f32 = 2.0;
 
-/// Colour roles shared by every panel, all opaque but for `step`; other translucent layers come from
-/// [`PanelTheme::layer`] and [`PanelTheme::wash`].
+/// Colour roles shared by every panel, all opaque but for `step`; other translucent layers come
+/// from [`PanelTheme::layer`] and [`PanelTheme::wash`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelTheme {
     /// Dims the layout behind a panel; each panel applies its own opacity.
@@ -531,8 +531,8 @@ fn glare(light: f32) -> Color32 {
     Color32::WHITE.lerp_to_gamma(Color32::BLACK, light)
 }
 
-/// The white that is a step on a panel that looks like `panel`: the faintest that is far enough from
-/// it, if there is one.
+/// The white that is a step on a panel that looks like `panel`: the faintest that is far enough
+/// from it, if there is one.
 fn step_on(panel: Color32) -> Color32 {
     let enough = STEP_CONTRAST * (luminance(panel) + 0.05) - 0.05;
     let steps = (1..=MOST_STEP).map(|alpha| with_alpha(Color32::WHITE, f32::from(alpha) / 255.0));
@@ -556,8 +556,8 @@ fn lead_hue(lead: Color32) -> Option<[f32; 2]> {
     (tinged && saturation >= LEAD_SATURATION).then_some([hue, saturation])
 }
 
-/// How far `color` is from a grey, from 0 to 1. The saturation of HSL is high for the faintest tinge
-/// of white, this one is not.
+/// How far `color` is from a grey, from 0 to 1. The saturation of HSL is high for the faintest
+/// tinge of white, this one is not.
 fn tinge(color: Color32) -> f32 {
     let [r, g, b, _] = color.to_array().map(f32::from);
     let (most, least) = (r.max(g).max(b), r.min(g).min(b));
@@ -701,8 +701,8 @@ mod tests {
         themes
     }
 
-    /// Every surface that text can be on: the glass over the darkest and the lightest tone that it lets
-    /// through, with up to two steps on it, and what floats.
+    /// Every surface that text can be on: the glass over the darkest and the lightest tone that it
+    /// lets through, with up to two steps on it, and what floats.
     fn surfaces(t: &PanelTheme) -> Vec<Color32> {
         let mut surfaces = vec![t.card, t.control, t.lit(t.control, 1.0)];
         for tone in t.tones() {
