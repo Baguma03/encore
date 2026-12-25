@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use egui::epaint::Primitive;
@@ -24,6 +24,7 @@ use crate::art::{self, ArtTextures, Thumb, ART_FADE};
 use crate::atlas::{self, Atlas};
 use crate::config::{LyricsFlow, LyricsWriting};
 use crate::export::render::Renderer;
+use crate::gpu;
 use crate::layout::Layout;
 use crate::player::{Origin, PlayState, PlayerState, SongInfo};
 
@@ -267,7 +268,11 @@ struct Stage {
     layout: Layout,
     /// Seconds each song lasts.
     length: f64,
-    art: [ArtTextures; 2],
+    /// The art of the songs with an even and an odd number.
+    art: [Option<ArtTextures>; 2],
+    /// Seconds into the song from which its own art is there; until then that of the song before
+    /// stays.
+    art_from: f64,
     thumb: Thumb,
     song: usize,
     player: PlayerState,
@@ -290,7 +295,7 @@ impl Stage {
                 images.artist_brightness = 0.3;
                 images.artist_scheme = Some(Scheme::from_art(Color32::from_rgb(r, g, b)));
             }
-            art::upload(ctx, &format!("cover-{i}"), images)
+            Some(art::upload(ctx, &format!("cover-{i}"), images))
         });
         let thumb = ColorImage::from_rgb([192, 192], bands([192, 192], COVERS[1]).as_raw());
         let now = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 3, 14, 12, 34, 0);
@@ -299,6 +304,7 @@ impl Stage {
             layout: Layout::from_id(case.layout).expect("layout"),
             length,
             art,
+            art_from: 0.0,
             thumb: art::upload_thumb(ctx, "", thumb),
             song: 0,
             player: PlayerState::default(),
@@ -312,7 +318,9 @@ impl Stage {
     fn start(&mut self, song: usize) {
         let next = song_info(song + 1, self.length);
         self.song = song;
-        self.art[song % 2].song_file = song_info(song, self.length).file;
+        if let Some(art) = &mut self.art[song % 2] {
+            art.song_file = song_info(song, self.length).file;
+        }
         self.thumb.song_file.clone_from(&next.file);
         self.lyrics = lyrics(self.case.words, song, self.length);
     }
@@ -334,17 +342,19 @@ impl Stage {
 
     /// Draws a frame. Each song but the first begins with the cross-fade from the cover before.
     fn draw(&self, ui: &mut egui::Ui, artist: bool) {
-        let fade = if self.song == 0 {
-            1.0
+        let since = self.player.elapsed().as_secs_f32() - self.art_from as f32;
+        let (shown, fade) = if self.song == 0 {
+            (self.song, 1.0)
+        } else if since < 0.0 {
+            (self.song + 1, 1.0)
         } else {
-            let elapsed = self.player.elapsed().as_secs_f32();
-            (elapsed / ART_FADE.as_secs_f32()).min(1.0)
+            (self.song, (since / ART_FADE.as_secs_f32()).min(1.0))
         };
         let view = View {
             player: &self.player,
             art: ArtView {
-                current: Some(&self.art[self.song % 2]),
-                previous: (fade < 1.0).then(|| &self.art[(self.song + 1) % 2]),
+                current: self.art[shown % 2].as_ref(),
+                previous: self.art[(shown + 1) % 2].as_ref().filter(|_| fade < 1.0),
                 fade,
                 artist_colours: artist && self.layout.artist_image,
                 switch: None,
@@ -481,6 +491,36 @@ impl Screen {
     }
 }
 
+/// The input of a pass at `time`, with the font atlas set as in the app; without `reset` a new
+/// song never empties it.
+fn window_input(
+    ctx: &egui::Context,
+    atlas: &mut Atlas,
+    stage: &Stage,
+    time: f64,
+    reset: bool,
+) -> RawInput {
+    let screen = Vec2::new(SIZE[0] as f32, SIZE[1] as f32);
+    let viewport = ViewportInfo {
+        native_pixels_per_point: Some(1.0),
+        ..Default::default()
+    };
+    let mut input = RawInput {
+        viewports: std::iter::once((ViewportId::ROOT, viewport)).collect(),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+        max_texture_side: Some(DEVICE_LIMIT),
+        time: Some(time),
+        predicted_dt: IMMEDIATE_FRAME as f32,
+        ..Default::default()
+    };
+    let text = atlas::largest_text(&Default::default(), 1.0);
+    let song = stage.player.current.as_ref().filter(|_| reset);
+    let song = song.map(|song| song.file.as_str());
+    let filled = atlas::filled(ctx);
+    atlas.apply(&mut input, ctx.zoom_factor(), filled, text, song);
+    input
+}
+
 /// Median, mean and 99th percentile of times in microseconds.
 fn spread(mut times: Vec<f64>) -> String {
     if times.is_empty() {
@@ -511,14 +551,14 @@ fn mib(bytes: usize) -> f64 {
 ///
 /// A second line tells what a song change and a full font atlas cost, in milliseconds of layout
 /// and tessellation: the medians, over the new songs, of their first frame, of their second and
-/// of the slower of the two, with the slowest of all, and how many of the other frames cleared
-/// the atlas and the longest of those.
+/// of the slower of the two, with the slowest of all, how many of the other frames cleared the
+/// atlas and the longest of those, and the largest share of the atlas in use.
 ///
 /// `ENCORE_BENCH_CASES` names the cases to draw, separated by commas (names in [`CASES`], all by
 /// default), `ENCORE_BENCH_SECONDS` sets how long each plays (60 by default) and
 /// `ENCORE_BENCH_SONGS` how many songs share that time (1 by default), each with a file, a title
 /// and lyrics of its own. The font atlas has the size it has in the app, which also empties it for
-/// each new song; `ENCORE_BENCH_RESET=off` leaves it as it is then.
+/// a new song once it is filled beyond a share; `ENCORE_BENCH_RESET=off` leaves it as it is then.
 ///
 /// The allocator has the settings of the app, here and in [`memory`].
 #[test]
@@ -537,6 +577,7 @@ fn costs() {
         let mut atlas = Atlas::default();
         // Width and share in use of the font atlas after the last frame.
         let mut before = (0, 0.0);
+        let mut fullest = 0.0f32;
         // Milliseconds of the first and the second frame of each song, and of the others that
         // cleared the atlas.
         let (mut starts, mut within) = (Vec::<Vec<f64>>::new(), Vec::new());
@@ -544,23 +585,7 @@ fn costs() {
         while clock.time < playback.seconds {
             let moment = playback.at(clock.time);
             stage.set(moment);
-            let screen = Vec2::new(SIZE[0] as f32, SIZE[1] as f32);
-            let viewport = ViewportInfo {
-                native_pixels_per_point: Some(1.0),
-                ..Default::default()
-            };
-            let mut input = RawInput {
-                viewports: std::iter::once((ViewportId::ROOT, viewport)).collect(),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
-                max_texture_side: Some(DEVICE_LIMIT),
-                time: Some(clock.time),
-                predicted_dt: IMMEDIATE_FRAME as f32,
-                ..Default::default()
-            };
-            let text = atlas::largest_text(&Default::default(), 1.0);
-            let song = stage.player.current.as_ref().filter(|_| reset);
-            let song = song.map(|song| song.file.as_str());
-            atlas.apply(&mut input, ctx.zoom_factor(), text, song);
+            let input = window_input(&ctx, &mut atlas, &stage, clock.time, reset);
             let started = Instant::now();
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::no_frame().show(ui, |ui| stage.draw(ui, moment.artist));
@@ -587,6 +612,7 @@ fn costs() {
             let cleared = clock.frames > 0 && (w != before.0 || filled < before.1);
             clears += u32::from(cleared);
             before = (w, filled);
+            fullest = fullest.max(filled);
 
             let took = (laid_out + tessellated) / 1e3;
             if playing.replace(moment.song) != Some(moment.song) {
@@ -624,7 +650,8 @@ fn costs() {
         let slower: Vec<_> = starts.iter().map(|s| s[0].max(s[1])).collect();
         println!(
             "{:<24} {} song changes: first frame {:.1} ms, second {:.1} ms, slower of the two \
-             {:.1} ms, at most {:.1} ms | cleared within a song {} times, longest {:.1} ms",
+             {:.1} ms, at most {:.1} ms | cleared within a song {} times, longest \
+             {:.1} ms | atlas at most {:.0}% full",
             "",
             starts.len(),
             middle(starts.iter().map(|s| s[0]).collect()),
@@ -633,6 +660,7 @@ fn costs() {
             slower.into_iter().fold(0.0, f64::max),
             within.len(),
             within.iter().copied().fold(0.0, f64::max),
+            100.0 * fullest,
         );
     }
 }
@@ -836,6 +864,348 @@ fn memory() {
     }
 }
 
+/// The graphics side of the window without a window: a device with the settings of
+/// [`gpu::window_configuration`], egui's renderer and a picture to draw to.
+struct Canvas {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    egui: egui_wgpu::Renderer,
+    view: wgpu::TextureView,
+}
+
+impl Canvas {
+    fn new() -> Self {
+        let attempt = gpu::attempts()[0];
+        let egui_wgpu::WgpuSetup::CreateNew(setup) = gpu::window_configuration(attempt).wgpu_setup
+        else {
+            panic!("the window opens its own device");
+        };
+        let instance = wgpu::Instance::new(setup.instance_descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: setup.power_preference,
+            ..Default::default()
+        }))
+        .expect("adapter");
+        let mut descriptor = (setup.device_descriptor)(&adapter);
+        if let Ok(blocks) = std::env::var("ENCORE_BENCH_BLOCKS") {
+            let (least, most) = blocks
+                .split_once('-')
+                .expect("ENCORE_BENCH_BLOCKS, as 8-64");
+            let size = |mib: &str| mib.parse::<u64>().expect("MiB") << 20;
+            descriptor.memory_hints = wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: size(least)..size(most),
+            };
+        }
+        println!(
+            "{:?} {:?}",
+            adapter.get_info().name,
+            descriptor.memory_hints
+        );
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor)).expect("device");
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: SIZE[0],
+                height: SIZE[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        Self {
+            egui: egui_wgpu::Renderer::new(&device, format, Default::default()),
+            view: target.create_view(&Default::default()),
+            device,
+            queue,
+        }
+    }
+
+    /// Draws what a pass of egui gave, in the order of eframe, and adds to `steps` how long each
+    /// step took, in milliseconds. The last one is the wait for the graphics card.
+    fn paint(
+        &mut self,
+        ctx: &egui::Context,
+        mut textures: egui::TexturesDelta,
+        primitives: &[egui::ClippedPrimitive],
+        steps: &mut Vec<(String, f64)>,
+    ) {
+        let mut lap = Instant::now();
+        let mut step = |name: String| {
+            steps.push((name, lap.elapsed().as_secs_f64() * 1e3));
+            lap = Instant::now();
+        };
+        for (id, deltas) in textures.set.drain() {
+            for delta in &deltas {
+                self.egui
+                    .update_texture(&self.device, &self.queue, id, delta);
+                let name = ctx
+                    .tex_manager()
+                    .read()
+                    .meta(id)
+                    .map(|meta| meta.name.clone());
+                let name = name.unwrap_or_default();
+                let kind = name.split(':').next().unwrap_or_default();
+                let [w, h] = delta.image.size();
+                let part = if delta.pos.is_some() { " part" } else { "" };
+                step(format!("{kind}{part} {w}x{h}"));
+            }
+        }
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: SIZE,
+            pixels_per_point: 1.0,
+        };
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut commands =
+            self.egui
+                .update_buffers(&self.device, &self.queue, &mut encoder, primitives, &screen);
+        step("buffers".to_owned());
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            self.egui.render(&mut pass, primitives, &screen);
+        }
+        commands.push(encoder.finish());
+        step("encode".to_owned());
+        self.queue.submit(commands);
+        step("submit".to_owned());
+        for id in textures.free.drain() {
+            self.egui.free_texture(&id);
+        }
+        step("free".to_owned());
+        let waited = self.device.poll(wgpu::PollType::wait_indefinitely());
+        waited.expect("wait");
+        step("card".to_owned());
+    }
+}
+
+/// Encoded covers of the size many files have, larger than what is shown, with some grain, as
+/// smooth pictures decode faster.
+fn encoded_cover(song: usize) -> Vec<u8> {
+    let mut cover = bands([1400, 1400], COVERS[song % 2]);
+    for (i, px) in cover.pixels_mut().enumerate() {
+        let grain = (noise((i + song * 7919) as u64) * 24.0) as u8;
+        px.0 = px.0.map(|c| c.saturating_add(grain));
+    }
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let encoded = cover.write_to(&mut bytes, image::ImageFormat::Jpeg);
+    encoded.expect("cover");
+    bytes.into_inner()
+}
+
+/// What the loader of [`changes`] hands over: the art of a song, or the thumbnail of the next.
+enum Ready {
+    Art(usize, Box<art::ArtImages>),
+    Thumb(ColorImage),
+}
+
+/// Loads the art of the songs it is asked for on a thread of its own, as the app does.
+fn start_loader(songs: usize) -> (mpsc::Sender<usize>, mpsc::Receiver<Ready>) {
+    let covers: Vec<_> = (0..songs + 1).map(encoded_cover).collect();
+    let (ask, asked) = mpsc::channel::<usize>();
+    let (give, ready) = mpsc::channel();
+    std::thread::spawn(move || {
+        let decode = |song: usize| image::load_from_memory(&covers[song]).expect("cover");
+        for song in asked {
+            let images = art::cover_images(decode(song), None);
+            let _ = give.send(Ready::Art(song, Box::new(images)));
+            let small = decode(song + 1).thumbnail(192, 192).to_rgb8();
+            let size = [small.width() as usize, small.height() as usize];
+            let _ = give.send(Ready::Thumb(ColorImage::from_rgb(size, small.as_raw())));
+        }
+    });
+    (ask, ready)
+}
+
+/// Seconds after a song change in which [`changes`] looks for its longest frame. The art comes
+/// within them.
+const CHANGE: f64 = 1.0;
+
+/// A frame of [`changes`].
+struct Timed {
+    song: usize,
+    elapsed: f64,
+    /// Milliseconds of each step.
+    steps: Vec<(String, f64)>,
+    /// MiB the driver lists for the process after the frame.
+    card: f64,
+    /// Share of the font atlas in use after the frame.
+    filled: f32,
+}
+
+impl Timed {
+    fn total(&self) -> f64 {
+        self.steps.iter().map(|(_, took)| took).sum()
+    }
+}
+
+impl std::fmt::Display for Timed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (elapsed, total) = (self.elapsed, self.total());
+        let (card, filled) = (self.card, 100.0 * self.filled);
+        write!(
+            f,
+            "{total:6.1} ms at {elapsed:5.3} s, {card:4.0} MiB, atlas {filled:.0}% full:"
+        )?;
+        for (name, took) in self.steps.iter().filter(|(_, took)| *took >= 0.3) {
+            write!(f, " {name} {took:.1},")?;
+        }
+        Ok(())
+    }
+}
+
+/// Prints what song changes cost with the graphics side, which [`costs`] leaves out. Frames come
+/// at the pace of the window, as a processor that rests between them runs slower than one that
+/// draws them in a row, and art is decoded on another thread and uploaded when it is ready.
+///
+/// One line per case for the frames outside changes, and one per new song: the longest of its
+/// first three frames, then the longest within [`CHANGE`] seconds with its steps in milliseconds.
+/// Those are the layout, the tessellation, each texture by its kind and size, the vertex buffers,
+/// the commands, handing them to the driver, freeing textures and the wait for the graphics card,
+/// and only those of 0.3 ms or more are listed. A window does not wait for the card, so there the
+/// frame can take less than the sum.
+///
+/// Takes `ENCORE_BENCH_CASES`, `ENCORE_BENCH_SECONDS`, `ENCORE_BENCH_SONGS` and
+/// `ENCORE_BENCH_RESET`, as [`costs`] does. `ENCORE_BENCH_COVERS=off` shows the same two covers
+/// all the time, `ENCORE_BENCH_BLOCKS` sets the smallest and the largest block of graphics memory
+/// in MiB (as `128-256`), and `ENCORE_BENCH_TRACE=on` lists more of the frames after a change:
+/// those over 8 ms and those with an upload.
+#[test]
+#[ignore = "needs a GPU"]
+fn changes() {
+    assert!(crate::give_back_large_blocks());
+    let playback = Playback::from_env();
+    let on = |name: &str| std::env::var(name).map_or(true, |v| v != "off");
+    let (reset, covers) = (on("ENCORE_BENCH_RESET"), on("ENCORE_BENCH_COVERS"));
+    let trace = std::env::var("ENCORE_BENCH_TRACE").is_ok_and(|v| v == "on");
+    let mut canvas = Canvas::new();
+    for case in chosen_cases() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut stage = Stage::new(&ctx, case, playback.length(), false);
+        let (ask, ready) = start_loader(playback.songs);
+        let mut atlas = Atlas::default();
+        let mut frames = Vec::<Timed>::new();
+        let mut playing = 0;
+        let begun = Instant::now();
+        let mut due = begun;
+        while begun.elapsed().as_secs_f64() < playback.seconds {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let started = Instant::now();
+            let time = begun.elapsed().as_secs_f64();
+            let moment = playback.at(time);
+            if covers {
+                if moment.song != playing {
+                    playing = moment.song;
+                    stage.art_from = f64::INFINITY;
+                    ask.send(playing).expect("loader");
+                }
+                for loaded in ready.try_iter() {
+                    match loaded {
+                        Ready::Art(song, images) => {
+                            let file = song_info(song, playback.length()).file;
+                            stage.art[song % 2] = Some(art::upload(&ctx, &file, *images));
+                            stage.art_from = moment.elapsed;
+                        }
+                        Ready::Thumb(image) => stage.thumb = art::upload_thumb(&ctx, "", image),
+                    }
+                }
+                let faded = moment.elapsed - stage.art_from >= ART_FADE.as_secs_f64();
+                if playing > 0 && faded {
+                    stage.art[(playing + 1) % 2] = None;
+                }
+            }
+            stage.set(moment);
+            let input = window_input(&ctx, &mut atlas, &stage, time, reset);
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| stage.draw(ui, false));
+            });
+            let mut steps = vec![("layout".to_owned(), started.elapsed().as_secs_f64() * 1e3)];
+            let lap = Instant::now();
+            let textures = std::mem::take(&mut output.textures_delta);
+            let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+            steps.push(("tessellation".to_owned(), lap.elapsed().as_secs_f64() * 1e3));
+            canvas.paint(&ctx, textures, &primitives, &mut steps);
+            frames.push(Timed {
+                song: moment.song,
+                elapsed: moment.elapsed,
+                steps,
+                card: card_memory(),
+                filled: ctx.fonts(|f| f.font_atlas_fill_ratio()),
+            });
+            let delay = output.viewport_output[&ViewportId::ROOT].repaint_delay;
+            let step = if delay.is_zero() {
+                IMMEDIATE_FRAME
+            } else {
+                PLAYING_FRAME
+            };
+            due = (started + Duration::from_secs_f64(step)).max(Instant::now());
+        }
+        let longest = |frames: &[&Timed]| frames.iter().map(|f| f.total()).fold(0.0, f64::max);
+        let settled: Vec<_> = frames.iter().filter(|f| f.elapsed > CHANGE).collect();
+        println!(
+            "{:<24} {} frames outside changes: {} us, longest {:.1} ms",
+            case.name,
+            settled.len(),
+            spread(settled.iter().map(|f| f.total() * 1e3).collect()),
+            longest(&settled)
+        );
+        for song in 1..playback.songs {
+            let of: Vec<_> = frames.iter().filter(|f| f.song == song).collect();
+            let near: Vec<_> = of.iter().copied().filter(|f| f.elapsed < CHANGE).collect();
+            let worst = near.iter().max_by(|a, b| a.total().total_cmp(&b.total()));
+            println!(
+                "{:<24} song {song}: first three {:5.1} | {}",
+                "",
+                longest(&of[..3]),
+                worst.expect("a frame")
+            );
+            if trace {
+                near.iter()
+                    .filter(|f| {
+                        f.total() > 8.0 || f.steps.iter().any(|(name, _)| name.contains('x'))
+                    })
+                    .for_each(|f| println!("    {f}"));
+            }
+        }
+    }
+}
+
+/// The largest total a GPU driver lists for this process, in MiB.
+fn card_memory() -> f64 {
+    let largest = std::fs::read_dir("/proc/self/fdinfo")
+        .expect("proc")
+        // The folder's own descriptor is closed by the time it is read.
+        .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+        .flat_map(|info| {
+            let totals = info.lines().filter(|line| line.starts_with("drm-total-"));
+            totals.filter_map(bytes).collect::<Vec<_>>()
+        })
+        .max();
+    mib(largest.unwrap_or(0))
+}
+
 /// Bytes in a line of a `/proc` file such as `Pss:   12 kB`; without a unit they are bytes.
 fn bytes(line: &str) -> Option<usize> {
     let mut parts = line.split_once(':')?.1.split_whitespace();
@@ -861,16 +1231,6 @@ fn usage() -> String {
         });
         mib(lines.filter_map(bytes).sum())
     };
-    let gpu = std::fs::read_dir("/proc/self/fdinfo")
-        .expect("proc")
-        // The folder's own descriptor is closed by the time it is read.
-        .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
-        .flat_map(|info| {
-            let totals = info.lines().filter(|line| line.starts_with("drm-total-"));
-            totals.filter_map(bytes).collect::<Vec<_>>()
-        })
-        .max()
-        .unwrap_or(0);
     let threads = std::fs::read_dir("/proc/self/task").expect("proc").count();
     let gallium = if read("maps").contains("libgallium") {
         "loaded"
@@ -883,6 +1243,6 @@ fn usage() -> String {
         sum(&["Pss"]),
         sum(&["Swap"]),
         sum(&["Private_Clean", "Private_Dirty"]),
-        mib(gpu),
+        card_memory(),
     )
 }
