@@ -4,16 +4,15 @@
 
 use egui::{Label, Rect, Ui, UiBuilder, Vec2};
 
-use super::export::{part, scrolled};
 use super::Choice;
 use crate::app::settings::{Change, Settings};
 use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting, WindowTheme};
 use crate::layout::Layout as Style;
 use crate::ui::fonts::{Entry, Status};
 use crate::ui::kit::{
-    beside_icons, main_button, muted, section, section_gaps, section_height, settings as rows,
-    small_font, switch_row, text_width, words, words_height, Icon, Setting, Word, COLUMN_GAP,
-    GAP_L, GAP_S, GAP_XL, MAIN_HEIGHT, PAGE_PAD,
+    beside_icons, main_button, muted, part, scrolled, section, section_gaps, section_height,
+    settings as rows, small_font, switch_row, text_width, words, words_height, Icon, Setting, Word,
+    COLUMN_GAP, GAP_L, GAP_S, GAP_XL, MAIN_HEIGHT, PAGE_PAD,
 };
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::{blend, encore_classic};

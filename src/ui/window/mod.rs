@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{
-    Area, Context, Frame, Id, Margin, Modal, Order, Rect, ScrollArea, Sense, Shape, Ui, UiBuilder,
-    UiKind, Vec2,
+    Area, Context, Frame, Id, Margin, Modal, Order, Rect, ScrollArea, Sense, Shape, Ui, UiKind,
+    Vec2,
 };
 use encore::lyrics::{Lyrics, LyricsProvider, SongKey};
 
@@ -22,7 +22,10 @@ pub use menu_button::MenuButton;
 pub use strip::slider_id;
 pub use strip::{close_slider, Playing};
 
-use super::kit::{Material, BAR_HEIGHT, BAR_RADIUS, GAP_M, GAP_XL, PAGE_PAD, WINDOW_RADIUS};
+use super::kit::{
+    more_below, part, Material, BAR_HEIGHT, BAR_RADIUS, GAP_L, GAP_M, GAP_XL, PAGE_PAD,
+    WINDOW_RADIUS,
+};
 use super::pages::export::{self, ExportPage, Grab, Marks};
 use super::pages::lyrics::{self, LyricsPage};
 use super::pages::{about, display, home, shortcuts, Env, Page};
@@ -217,8 +220,8 @@ impl AppWindow {
         self.page() == Some(Page::Lyrics) && self.lyrics.is_syncing()
     }
 
-    /// What the display shows in place of the lyrics of the song `key` while the Lyrics page shows a
-    /// sync view for it.
+    /// What the display shows in place of the lyrics of the song `key` while the Lyrics page shows
+    /// a sync view for it.
     pub fn lyrics_preview(&self, key: &SongKey) -> Option<Arc<Lyrics>> {
         let shows = self.page() == Some(Page::Lyrics);
         shows.then(|| self.lyrics.preview(key)).flatten()
@@ -289,8 +292,8 @@ impl AppWindow {
         env: &Env<'_>,
         playing: &Playing<'_>,
     ) -> Option<Choice> {
-        // A click beside the panels that only closes the volume's slider leaves the window open, and
-        // so does one that misses the sync view.
+        // A click beside the panels that only closes the volume's slider leaves the window open,
+        // and so does one that misses the sync view.
         let stays = strip::slider_open(ctx) || self.is_syncing();
         if !self.open {
             close_slider(ctx);
@@ -364,13 +367,6 @@ fn shadows_first(bases: [Shape; 3]) -> Vec<Shape> {
     shadows
 }
 
-/// A ui of its own for the part of the window over `rect`, which cuts off what goes beyond it.
-fn part(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
-    let mut part = ui.new_child(UiBuilder::new().id_salt(name).max_rect(rect));
-    part.shrink_clip_rect(rect);
-    part
-}
-
 /// How many columns `page` has over `rect`.
 fn columns(t: &PanelTheme, page: Page, rect: Rect) -> usize {
     let two = if page == Page::Display {
@@ -385,8 +381,9 @@ fn columns(t: &PanelTheme, page: Page, rect: Rect) -> usize {
     }
 }
 
-/// Draws what is on the panels at `place`, with the sidebar unfolded by the share `open` of the way,
-/// and returns what is clicked. A click between the panels closes the window unless it `stays`.
+/// Draws what is on the panels at `place`, with the sidebar unfolded by the share `open` of the
+/// way, and returns what is clicked. A click between the panels closes the window unless it
+/// `stays`.
 #[allow(clippy::too_many_arguments)]
 fn contents(
     window: &mut AppWindow,
@@ -466,7 +463,13 @@ fn contents(
         };
         chosen = lyrics::show(&mut body, t, &mut window.lyrics, &place);
     } else {
-        area.show(&mut body, |ui| {
+        // As above a main button, the page's contents end a little above its edge, where a line can
+        // be told from that. The room around them is larger than this.
+        let end = place.page.bottom() - t.px(GAP_L);
+        let shown = area.show(&mut body, |ui| {
+            if page != Page::Home {
+                ui.shrink_clip_rect(place.page.with_max_y(end));
+            }
             Frame::new()
                 .inner_margin(Margin::from(Vec2::splat(padding)))
                 .show(ui, |ui| match page {
@@ -481,6 +484,10 @@ fn contents(
                     Page::Display | Page::Lyrics | Page::Export => {}
                 });
         });
+        if page != Page::Home {
+            let column = place.page.x_range().shrink(padding);
+            more_below(body.painter(), t, column, end, &shown);
+        }
     }
     let choice = chosen
         .or(ask.map(|ask| match ask {
@@ -1215,6 +1222,8 @@ mod tests {
         shadows: Vec<bool>,
         /// The icons and logos, with the area that they are cut off at.
         marks: Vec<(Rect, Rect)>,
+        /// The level lines that can be seen, with the area that they are cut off at.
+        rules: Vec<(Rect, Rect)>,
         /// Pictures that boxes are filled with.
         pictures: Vec<TextureId>,
         /// Those over a box that is still fading, or not, with the part that shows.
@@ -1270,6 +1279,11 @@ mod tests {
                     self.pictures.push(mesh.texture_id);
                 }
                 Shape::Mesh(mesh) => self.marks.push((mesh.calc_bounds(), clip)),
+                Shape::LineSegment { points, stroke }
+                    if points[0].y == points[1].y && stroke.color.a() > 0 =>
+                {
+                    self.rules.push((Rect::from_points(points), clip));
+                }
                 _ => {}
             }
         }
@@ -1850,8 +1864,8 @@ mod tests {
         assert!(last < first, "{last:?} {first:?}");
     }
 
-    /// Everything that can be done with the controls is there, whole and in the same place, on every
-    /// page.
+    /// Everything that can be done with the controls is there, whole and in the same place, on
+    /// every page.
     #[test]
     fn the_controls_work_on_every_page() {
         for (screen, ..) in SCREENS {
@@ -1919,9 +1933,9 @@ mod tests {
                 assert!(strip::slider_open(&b.ctx), "{screen:?} {page:?}");
                 // The wheel turns the volume there and leaves the page where it is.
                 let texts = |b: &mut Bench| -> Vec<(String, Rect)> {
-                    let page = b.parts().page;
+                    let areas = [b.parts().page, above_the_line(b)];
                     let drawn = b.frame(vec![]).texts.into_iter();
-                    let drawn = drawn.filter(|t| t.clip == page);
+                    let drawn = drawn.filter(|t| areas.contains(&t.clip));
                     drawn.map(|t| (t.text, t.rect)).collect()
                 };
                 let before = texts(&mut b);
@@ -2036,7 +2050,9 @@ mod tests {
                 let t = theme(b.screen);
                 let sections = matches!(page, Page::Display | Page::About);
                 let top = area.top() + t.px(if sections { PAGE_PAD } else { GAP_XL });
-                let boxes = drawn.solid.iter().filter(|(_, clip)| *clip == area);
+                let areas = [area, above_the_line(&b)];
+                let boxes = drawn.solid.iter();
+                let boxes = boxes.filter(|(_, clip)| areas.contains(clip));
                 let boxes = boxes.map(|(rect, _)| rect.top());
                 let tops = texts.iter().map(|t| t.rect.top()).chain(boxes);
                 let first = tops.fold(f32::INFINITY, f32::min);
@@ -2795,8 +2811,8 @@ mod tests {
         }
     }
 
-    /// The Shortcuts page with room for words on its keys, for icons alone and the list, and for the
-    /// list alone.
+    /// The Shortcuts page with room for words on its keys, for icons alone and the list, and for
+    /// the list alone.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Keys {
         Words,
@@ -2821,13 +2837,20 @@ mod tests {
         })
     }
 
+    /// Where the contents of Shortcuts and About show: the page down to the line that says that
+    /// there is more below.
+    fn above_the_line(b: &Bench) -> Rect {
+        let page = b.parts().page;
+        page.with_max_y(page.bottom() - theme(b.screen).px(GAP_L))
+    }
+
     /// The faces of the raised keys on the page, each with its name, the texts and the icon on it.
     fn raised_keys<'a>(b: &Bench, drawn: &'a Drawn) -> Vec<(Rect, Vec<&'a Text>, Vec<Rect>)> {
-        let page = b.parts().page;
+        let area = above_the_line(b);
         let mut keys: Vec<(Rect, Vec<&Text>, Vec<Rect>)> = vec![];
         for (rect, clip) in &drawn.solid {
             let on = |inner: Rect| rect.expand(0.6).contains_rect(inner);
-            let texts = drawn.texts.iter().filter(|t| t.clip == page && on(t.rect));
+            let texts = drawn.texts.iter().filter(|t| t.clip == area && on(t.rect));
             let texts: Vec<&Text> = texts.collect();
             let marks = drawn.marks.iter().map(|(mark, _)| *mark);
             let marks: Vec<Rect> = marks.filter(|mark| on(*mark)).collect();
@@ -2837,7 +2860,7 @@ mod tests {
                 .iter()
                 .any(|g| texts.iter().any(|t| t.text == g.title()));
             let pill = pill && marks.is_empty();
-            if *clip == page && high && !pill && !texts.is_empty() {
+            if *clip == area && high && !pill && !texts.is_empty() {
                 keys.retain(|(_, others, _)| others[0].rect != texts[0].rect);
                 keys.push((*rect, texts, marks));
             }
@@ -2848,9 +2871,9 @@ mod tests {
     /// The names of the keys that are lit up in full.
     fn lit(b: &Bench, drawn: &Drawn) -> Vec<String> {
         let accent = theme(b.screen).accent;
-        let page = b.parts().page;
+        let area = above_the_line(b);
         let boxes = drawn.boxes.iter().zip(&drawn.fills);
-        let boxes = boxes.filter(|((_, clip), fill)| *clip == page && **fill == accent);
+        let boxes = boxes.filter(|((_, clip), fill)| *clip == area && **fill == accent);
         let names = boxes.map(|((rect, _), _)| {
             let mut texts = drawn.texts.iter();
             let on = |t: &&Text| rect.contains_rect(t.rect);
@@ -2949,9 +2972,10 @@ mod tests {
             let t = theme(screen);
             let page = b.parts().page;
             let drawn = b.frame(vec![]);
+            let area = above_the_line(&b);
             let boxes = drawn.boxes.iter();
-            let boxes = boxes.filter(|(rect, clip)| *clip == page && !rect.contains_rect(page));
-            let texts = drawn.texts.iter().filter(|t| t.clip == page);
+            let boxes = boxes.filter(|(rect, clip)| *clip == area && !rect.contains_rect(area));
+            let texts = drawn.texts.iter().filter(|t| t.clip == area);
             let all = boxes.map(|(rect, _)| *rect).chain(texts.map(|t| t.rect));
             let all = all.fold(Rect::NOTHING, Rect::union);
             let off = all.center() - page.center();
@@ -3079,6 +3103,46 @@ mod tests {
                     assert_eq!(on.expect("a name").text, names[0]);
                 }
             }
+        }
+    }
+
+    /// A line near the lower edge of the page says that there is more below it, and nothing of the
+    /// page is under that.
+    #[test]
+    fn a_line_says_that_shortcuts_and_about_go_on() {
+        for (page, pad) in [(Page::Shortcuts, GAP_XL), (Page::About, PAGE_PAD)] {
+            let lines = |b: &Bench, drawn: &Drawn| {
+                let panel = b.parts().page;
+                let across = panel.x_range().shrink(theme(b.screen).px(pad));
+                let end = panel.bottom() - theme(b.screen).px(GAP_L);
+                let texts = drawn.texts.iter().filter(|t| panel.contains_rect(t.clip));
+                let below = |t: &Text| t.rect.intersect(t.clip).bottom() > end;
+                assert!(!texts.into_iter().any(below), "{page:?}");
+                let line = Rect::from_x_y_ranges(across, end..=end);
+                let rules = drawn.rules.iter();
+                let there = rules.filter(|(rect, clip)| *rect == line && clip.contains_rect(line));
+                there.count()
+            };
+            let mut b = Bench::new([640.0, 480.0], page);
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            assert_eq!(lines(&b, &drawn), 1, "{page:?}");
+            let middle = b.parts().page.center();
+            b.scroll(middle, -1.0);
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            assert_eq!(lines(&b, &drawn), 1, "{page:?}");
+            b.scroll(middle, -1000.0);
+            for _ in 0..3 {
+                settle(&mut b);
+            }
+            let drawn = b.frame(vec![]);
+            assert_eq!(lines(&b, &drawn), 0, "{page:?}");
+
+            let mut b = Bench::new([1920.0, 1080.0], page);
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            assert_eq!(lines(&b, &drawn), 0, "{page:?}");
         }
     }
 

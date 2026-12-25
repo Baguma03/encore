@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use egui::emath::GuiRounding;
 use egui::style::ScrollAnimation;
-use egui::text::{LayoutJob, TextWrapping};
+use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, CursorIcon, Galley, Pos2, Rangef, Rect, ScrollArea, Sense, Stroke, Ui,
+    Align, Align2, Color32, CursorIcon, Galley, Pos2, Rangef, Rect, ScrollArea, Sense, Ui,
     UiBuilder, Vec2,
 };
 use encore::genius::Page;
@@ -22,11 +22,11 @@ use crate::layout::{Layout, LayoutSpec};
 use crate::player::SongInfo;
 use crate::ui::fonts::TextLook;
 use crate::ui::kit::{
-    self, beside_icons, body_font, hit_at, line_font, main_button, nudge, paint_progress, section,
-    section_height, segmented, segmented_width, setting_row, small_bold_font, small_button,
-    small_button_size, small_font, switch_row, text_width, words, words_height, Fade, Icon,
-    Material, Setting, TimeText, Word, COLUMN_GAP, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL,
-    MAIN_HEIGHT, PAGE_PAD, PROGRESS, SMALL_HEIGHT, WELL_REACH,
+    self, beside_icons, body_font, elided, hit_at, line_font, main_button, nudge, paint_progress,
+    part, scrolled, section, section_height, segmented, segmented_width, setting_row,
+    small_bold_font, small_button, small_button_size, small_font, switch_row, text_width, words,
+    words_height, Fade, Icon, Material, Setting, TimeText, Word, COLUMN_GAP, CONTROL_HEIGHT, GAP_L,
+    GAP_M, GAP_S, GAP_XL, MAIN_HEIGHT, PAGE_PAD, PROGRESS, SMALL_HEIGHT, WELL_REACH,
 };
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::toasts::Progress;
@@ -76,10 +76,6 @@ const LIST_PAD: [f32; 2] = [20.0, 12.0];
 const LINE_HEIGHT: f32 = 38.0;
 const RAIL_X: f32 = 44.0;
 const WORDS_X: f32 = 66.0;
-/// Opacity of 255 of the line below settings that go on there, and how much more there is to scroll
-/// to where it has all of that.
-const MORE_INK: u8 = 36;
-const MORE: f32 = 24.0;
 /// Thickness of the upright line and of the part of it that is in the clip, how far it goes beyond
 /// the first and the last line, and its opacity of 255.
 const RAIL: [f32; 2] = [2.0, 3.0];
@@ -998,13 +994,6 @@ pub struct Place<'a> {
     pub progress: Option<&'a Progress>,
 }
 
-/// A ui of its own over `rect`, whose contents are cut off there.
-pub(super) fn part(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
-    let mut part = ui.new_child(UiBuilder::new().id_salt(name).max_rect(rect));
-    part.shrink_clip_rect(rect);
-    part
-}
-
 /// Draws `page` on its whole panel, scrolls what does not fit there and returns what is chosen.
 pub fn show(
     ui: &mut Ui,
@@ -1444,10 +1433,8 @@ impl Draft<'_> {
                 0 => progress.title.clone(),
                 more => format!("{}, then {more} more", progress.title),
             };
-            let mut job = LayoutJob::simple_singleline(queued, body_font(t), t.text);
             let most = cancel.left() - t.px(GAP_M) - room.left();
-            job.wrap = TextWrapping::truncate_at_width(most.max(0.0));
-            let text = ui.painter().layout_job(job);
+            let text = elided(ui.painter(), &queued, body_font(t), t.text, most);
             let left = Pos2::new(room.left(), cancel.center().y);
             let at = Align2::LEFT_CENTER.anchor_size(left, text.size());
             ui.painter().galley(at.min, text, t.text);
@@ -1542,9 +1529,8 @@ impl Draft<'_> {
         if !song.artist.trim().is_empty() {
             text += &format!(" by {}", song.artist.trim());
         }
-        let mut job = LayoutJob::simple_singleline(text, small_font(t), t.text);
-        job.wrap = TextWrapping::truncate_at_width((end - line.left()).max(0.0));
-        let text = ui.painter().layout_job(job);
+        let most = end - line.left();
+        let text = elided(ui.painter(), &text, small_font(t), t.text, most);
         let at = Align2::LEFT_CENTER.anchor_size(line.left_center(), text.size());
         ui.painter().galley(at.min, text, t.text);
         asked
@@ -1995,31 +1981,6 @@ impl Draft<'_> {
 fn pick_word(ui: &mut Ui, t: &PanelTheme, options: &[Word], several: bool) -> Option<usize> {
     let shown = beside_icons(ui, t, |ui| words(ui, t, options, several));
     shown.iter().position(|option| option.clicked())
-}
-
-/// Draws `contents` over `column` in `view` and scrolls them where they are higher than that. A
-/// thin line is below them while they go on there.
-pub(super) fn scrolled(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    view: Rect,
-    column: Rangef,
-    contents: impl FnOnce(&mut Ui),
-) {
-    let mut inside = part(ui, "settings", view);
-    let area = ScrollArea::vertical()
-        .id_salt("settings")
-        .auto_shrink(false);
-    let shown = area.show(&mut inside, |ui| {
-        let top = ui.available_rect_before_wrap().top();
-        let room = Rect::from_x_y_ranges(column, top..=f32::INFINITY);
-        ui.scope_builder(UiBuilder::new().max_rect(room), contents);
-    });
-    let more = shown.content_size.y - view.height() - shown.state.clamped_offset().y;
-    let ink = t.layer(MORE_INK);
-    let ink = ink.gamma_multiply((more / t.px(MORE)).clamp(0.0, 1.0));
-    let painter = ui.painter();
-    painter.hline(column, view.bottom(), Stroke::new(t.px(1.0), ink));
 }
 
 /// The row of a lyric line, from the top of the list.

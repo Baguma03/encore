@@ -732,8 +732,8 @@ impl Worker {
         to_color_image(cover.thumbnail(THUMB_MAX, THUMB_MAX))
     }
 
-    /// The cover of `song` for a square of `side` pixels beside the playing one. The kept bytes stay
-    /// for when their song plays.
+    /// The cover of `song` for a square of `side` pixels beside the playing one. The kept bytes
+    /// stay for when their song plays.
     fn beside(&self, song: &SongInfo, side: u32) -> ColorImage {
         let kept = self.kept.as_ref().filter(|kept| kept.key == art_key(song));
         let kept = kept.and_then(|kept| image::load_from_memory(&kept.bytes).ok());

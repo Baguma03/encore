@@ -26,7 +26,7 @@ The bar below the page is the same on every page:
 - Shuffle and repeat, in the accent colour while they are on.
 - The [volume](players.md#volume) of the player. A click on the button opens a slider, and turning the mouse wheel over the button or the slider changes the volume by 5 percent a step. `Esc` closes an open slider before it closes the window.
 
-In a narrow window the bar leaves out the volume first, then shuffle and repeat, then the song.
+In a narrow window the bar leaves out the title and artist first, then the volume, then shuffle and repeat, and at last the cover, the position and the line to seek.
 
 ## Look
 The window is see-through: the display shows faintly behind it, blurred and tinted. The tint and the accent colour come from the album cover, also while the display takes its colours from the artist image. With [album colours](layouts.md#album-colours) off, or without a cover, the window is grey.

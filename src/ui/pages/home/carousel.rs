@@ -11,7 +11,6 @@ use std::sync::Arc;
 use egui::emath::GuiRounding;
 use egui::epaint::{Mesh, PathShape, PathStroke, TextShape};
 use egui::layers::ShapeIdx;
-use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Color32, Context, Galley, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Ui,
     Vec2,
@@ -21,7 +20,7 @@ use crate::app::playback::{same_place, Around, Neighbour};
 use crate::art::{ArtTextures, Cover, NO_COVER};
 use crate::player::{SongInfo, NEIGHBOURS};
 use crate::ui::kit::{
-    crop, filled, hit_at, shadow, song_fonts, Icon, Material, CARD_RADIUS, EASE, FOCUS_GAP,
+    crop, elided, filled, hit_at, shadow, song_fonts, Icon, Material, CARD_RADIUS, EASE, FOCUS_GAP,
     FOCUS_STROKE, GAP_M, GAP_S, GAP_XL,
 };
 use crate::ui::panel_theme::PanelTheme;
@@ -200,7 +199,8 @@ struct Card {
 
 impl Card {
     /// Where `at`, a point on the card as it is before it is turned, shows on the page. The outer
-    /// edge is nearest and has the card's height, and everything gets smaller towards the inner one.
+    /// edge is nearest and has the card's height, and everything gets smaller towards the inner
+    /// one.
     fn project(&self, at: Pos2) -> Pos2 {
         let across = at.x / self.size.x;
         let left = self.place < 0.0;
@@ -245,8 +245,8 @@ fn around(rect: Rect, radius: f32) -> Vec<Pos2> {
     upper.chain(lower).collect()
 }
 
-/// `rect` with round corners, cut into columns from its left to its right: the top and the bottom of
-/// each line between them. They are narrow enough that a picture on them does not bend.
+/// `rect` with round corners, cut into columns from its left to its right: the top and the bottom
+/// of each line between them. They are narrow enough that a picture on them does not bend.
 fn columns(rect: Rect, radius: f32) -> Vec<[Pos2; 2]> {
     let corner = (0..=CORNER).map(|i| {
         let (sin, cos) = (i as f32 / CORNER as f32 * std::f32::consts::FRAC_PI_2).sin_cos();
@@ -637,11 +637,7 @@ impl Texts {
         let lines = lines.into_iter().zip(colors);
         let lines = lines.filter(|((text, _), _)| !text.is_empty());
         let lines: Vec<Arc<Galley>> = lines
-            .map(|((text, font), color)| {
-                let mut job = LayoutJob::simple_singleline(text.clone(), font, color);
-                job.wrap = TextWrapping::truncate_at_width(width);
-                painter.layout_job(job)
-            })
+            .map(|((text, font), color)| elided(painter, text, font, color, width))
             .collect();
         Self {
             cut: lines.iter().any(|line| line.elided),

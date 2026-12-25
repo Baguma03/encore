@@ -1,6 +1,6 @@
 //! What the panels' surfaces are made of: the base of a window, which is glass over the display or,
-//! where there is none, opaque with the cover in it, the faint steps on it, and the fill of the main
-//! controls.
+//! where there is none, opaque with the cover in it, the faint steps on it, and the fill of the
+//! main controls.
 
 use egui::epaint::tessellator::path;
 use egui::epaint::{
@@ -93,9 +93,9 @@ impl<'a> Material<'a> {
         }
     }
 
-    /// The base of a window or panel over `rect`, whose corners have this `radius`, with its shadow,
-    /// which comes first: the display behind it, or else the covers, strongly tinted, with more of
-    /// their hue towards the bottom, faint grain against banding and a thin light edge.
+    /// The base of a window or panel over `rect`, whose corners have this `radius`, with its
+    /// shadow, which comes first: the display behind it, or else the covers, strongly tinted, with
+    /// more of their hue towards the bottom, faint grain against banding and a thin light edge.
     pub fn base(&self, ctx: &Context, t: &PanelTheme, rect: Rect, radius: f32) -> Shape {
         let radius = CornerRadius::from(t.px(radius));
         let layer = |fill: Color32| RectShape::filled(rect, radius, fill);
@@ -142,9 +142,9 @@ impl<'a> Material<'a> {
         covers.collect()
     }
 
-    /// The face of what floats over `panel`, which has a base of this material: solid, with the look
-    /// that the panel has there, and `step`, a translucent colour, on it. `around` is its outline,
-    /// as for [`filled`].
+    /// The face of what floats over `panel`, which has a base of this material: solid, with the
+    /// look that the panel has there, and `step`, a translucent colour, on it. `around` is its
+    /// outline, as for [`filled`].
     pub fn face(
         &self,
         t: &PanelTheme,
@@ -352,8 +352,8 @@ pub fn resting(t: &PanelTheme, rect: Rect, radius: impl Into<CornerRadius>) -> S
     RectShape::new(rect, radius, t.step, edge, StrokeKind::Inside).into()
 }
 
-/// The fill of a main action, of a switch that is on and of the play button: the accent, flat. `lit`
-/// is that of [`PanelTheme::lit_accent`].
+/// The fill of a main action, of a switch that is on and of the play button: the accent, flat.
+/// `lit` is that of [`PanelTheme::lit_accent`].
 pub fn fill_accent(
     painter: &Painter,
     t: &PanelTheme,

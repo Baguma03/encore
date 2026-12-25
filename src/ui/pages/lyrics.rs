@@ -14,9 +14,9 @@ use egui::layers::ShapeIdx;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_edit::TextEditState;
 use egui::{
-    Align2, Color32, Context, Event, FontId, Frame, Galley, Id, Key, LayerId, Modifiers, Order,
-    Painter, Pos2, Rangef, Rect, ScrollArea, Sense, Shape, Spinner, Stroke, StrokeKind, TextEdit,
-    Ui, UiBuilder, Vec2, ViewportCommand,
+    Align2, Color32, Context, Event, FontId, Frame, Id, Key, LayerId, Modifiers, Order, Painter,
+    Pos2, Rangef, Rect, ScrollArea, Sense, Shape, Spinner, Stroke, StrokeKind, TextEdit, Ui,
+    UiBuilder, Vec2, ViewportCommand,
 };
 use encore::file_drop;
 use encore::lyrics::lrc::format_timestamp;
@@ -28,14 +28,14 @@ use encore::lyrics::{
 };
 use encore::portal::{FilePicker, PickResult};
 
-use super::export::{part, scrolled};
 use super::Choice;
 use crate::player::{Command, SongInfo};
 use crate::ui::kit::{
-    self, body_font, control_font, hit_at, line_font, lyrics_well, main_button, pill_width,
-    search_field, small_bold_font, small_font, text_button, text_button_size, tinted_button,
-    title_font, Fade, Icon, Material, TimeText, ACTION_HEIGHT, CARD_RADIUS, COLUMN_GAP, EASE,
-    GAP_L, GAP_M, GAP_S, GAP_XL, MAIN_HEIGHT, PAGE_PAD, WELL_REACH, WINDOW_RADIUS,
+    self, body_font, control_font, elided, hit_at, line_font, lyrics_well, main_button, part,
+    pill_width, scrolled, search_field, small_bold_font, small_font, text_button, text_button_size,
+    tinted_button, title_font, Fade, Icon, Material, TimeText, ACTION_HEIGHT, CARD_RADIUS,
+    COLUMN_GAP, EASE, GAP_L, GAP_M, GAP_S, GAP_XL, MAIN_HEIGHT, PAGE_PAD, WELL_REACH,
+    WINDOW_RADIUS,
 };
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::toasts::Toast;
@@ -1207,13 +1207,6 @@ fn one_line(
     let at = Pos2::new(across.min, middle - galley.size().y / 2.0);
     painter.galley(at, galley, color);
     cut
-}
-
-/// `text` on one line, cut with an ellipsis at `width`.
-fn elided(painter: &Painter, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
-    painter.layout_job(job)
 }
 
 /// Draws `row` over `rect`, which reaches [`GAP_L`] beyond its texts at both sides. The selected

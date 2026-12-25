@@ -339,8 +339,8 @@ impl Drawing {
         }
     }
 
-    /// Where the middle of the mark goes in `rect`: on the middle of a pixel or between two, as most
-    /// of its upright and level lines are sharper.
+    /// Where the middle of the mark goes in `rect`: on the middle of a pixel or between two, as
+    /// most of its upright and level lines are sharper.
     pub(super) fn middle(&self, rect: Rect, pixels_per_point: f32) -> Pos2 {
         let side = rect.width();
         let width = self.thickness(side) * pixels_per_point;
@@ -649,7 +649,8 @@ impl Part {
     }
 }
 
-/// Points on the curve with these ends and handles, without its start, the closer the more it bends.
+/// Points on the curve with these ends and handles, without its start, the closer the more it
+/// bends.
 fn curve([a, b, c, d]: [Vec2; 4]) -> impl Iterator<Item = Vec2> {
     let bend = |a: Vec2, b: Vec2| cross(a, b).atan2(a.dot(b)).abs();
     let turn = bend(b - a, c - b) + bend(c - b, d - c);

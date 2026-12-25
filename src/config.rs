@@ -170,7 +170,7 @@ impl LyricsWriting {
     }
 }
 
-/// Whether the panels and notifications are dark or light.
+/// Whether the app window, its menu button and notifications are dark or light.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum WindowTheme {
     #[default]

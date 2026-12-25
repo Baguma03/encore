@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use egui::emath::GuiRounding;
 use egui::epaint::RectShape;
-use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, CursorIcon, FontId, Frame, Galley, Id, Painter, Pos2, Rect, Response,
     RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
@@ -17,7 +16,7 @@ use super::super::widgets::lerp;
 use super::super::{font_bold, font_light, with_alpha};
 use super::surface::crop;
 use super::{
-    body_font, control_font, fill_accent, line_font, margin, paint_logo, raised, shadow,
+    body_font, control_font, elided, fill_accent, line_font, margin, paint_logo, raised, shadow,
     small_font, Icon, ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, GAP_XL,
     MAIN_HEIGHT,
 };
@@ -270,9 +269,7 @@ impl Word {
     /// The text, `bold` or not, which ends in `…` where it is wider than `room`.
     fn galley(&self, painter: &Painter, t: &PanelTheme, bold: bool, room: f32) -> Arc<Galley> {
         let font = if bold { control_font(t) } else { body_font(t) };
-        let mut job = LayoutJob::simple_singleline(self.text.clone(), font, Color32::PLACEHOLDER);
-        job.wrap = TextWrapping::truncate_at_width(room);
-        painter.layout_job(job)
+        elided(painter, &self.text, font, Color32::PLACEHOLDER, room)
     }
 }
 

@@ -81,15 +81,16 @@ impl Open {
 ///
 /// - Shift matters only for `y`, `u`, `,` and `.`: Shift+Y opens the Lyrics page, `y` alone toggles
 ///   the lyrics, Shift+U steps back through the display fonts that `u` cycles forwards, and Shift+,
-///   and Shift+. (`<` and `>`) go to the previous and next track while `,` and `.` alone do nothing.
+///   and Shift+. (`<` and `>`) go to the previous and next track while `,` and `.` alone do
+///   nothing.
 /// - While a text field has the keyboard only F11 acts, so typing never triggers a shortcut; Escape
 ///   then only leaves the field.
 /// - While the app window is open Escape closes it, and so does the key of the page it shows. The
 ///   number keys switch to its pages. Every other key acts as it does without the window, but on
 ///   the Export and the Lyrics page only those of the song and of its marks do: they have nothing
 ///   to do with the look of the display.
-/// - The Lyrics page takes ←, → and P (and Alt with them) itself, so ← and → do nothing here. In its
-///   sync view only Tab, Shift+Y and F11 are left to the app; Escape goes back to the editor.
+/// - The Lyrics page takes ←, → and P (and Alt with them) itself, so ← and → do nothing here. In
+///   its sync view only Tab, Shift+Y and F11 are left to the app; Escape goes back to the editor.
 pub fn key_action(press: Press, open: Open) -> Option<Action> {
     let Press { key, shift } = press;
     if key == Key::F11 {

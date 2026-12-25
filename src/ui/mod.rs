@@ -186,7 +186,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts::install(ctx, &fonts::DisplayFont::bundled(), None);
 }
 
-/// The interface font's regular face, for panels, overlays and notifications.
+/// The interface font's regular face, for the app window, its menu button and notifications.
 pub fn font_light(size: f32) -> FontId {
     FontId::proportional(size)
 }

@@ -1,10 +1,10 @@
-//! The three font roles. The interface font, the bundled Lexend Deca, sets panels, overlays,
-//! notifications and every other piece of egui chrome. The display font sets the now playing
-//! display and exported clips; it defaults to the bundled Figtree and can be any installed font
-//! family or font file, switched while running, each with its own text sizes. The Up next font
-//! sets the Up next card: the display font unless a font of its own is configured. Beside them,
-//! the bundled Caveat writes the Handwritten layout's lyrics and the bundled Crimson Pro prints
-//! its notes.
+//! The three font roles. The interface font, the bundled Lexend Deca, sets the app window, its menu
+//! button, notifications and every other piece of egui chrome. The display font sets the now
+//! playing display and exported clips; it defaults to the bundled Figtree and can be any installed
+//! font family or font file, switched while running, each with its own text sizes. The Up next font
+//! sets the Up next card: the display font unless a font of its own is configured. Beside them, the
+//! bundled Caveat writes the Handwritten layout's lyrics and the bundled Crimson Pro prints its
+//! notes.
 //!
 //! Each role has its own egui font families, so switching the display font only replaces the
 //! font data of the display families and, while it has no font of its own, the Up next family.

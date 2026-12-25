@@ -1,21 +1,19 @@
 //! The controls of the app window: a floating bar with the transport, the song in a tile of its own
 //! and three more buttons, the same on every page.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use egui::emath::GuiRounding;
-use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align2, Color32, Context, Event, FontId, Frame, Galley, Id, LayerId, MouseWheelUnit, Order,
-    Popup, PopupCloseBehavior, Pos2, Rect, RectAlign, Response, Sense, SetOpenCommand, Ui, Vec2,
+    Align2, Color32, Context, Event, Frame, Id, LayerId, MouseWheelUnit, Order, Popup,
+    PopupCloseBehavior, Pos2, Rect, RectAlign, Response, Sense, SetOpenCommand, Ui, Vec2,
 };
 
 use crate::art::ArtTextures;
 use crate::player::{Command, PlayState, PlayerState};
 use crate::ui::kit::{
-    bar_button, control_font, level_slider, paint_cover, paint_tile, paint_tile_line, raised,
-    shadow, small_font, BarButton, Icon, TimeText, EASE, GAP_M, GAP_S, GAP_XL,
+    bar_button, control_font, elided, level_slider, paint_cover, paint_tile, paint_tile_line,
+    raised, shadow, small_font, BarButton, Icon, TimeText, EASE, GAP_M, GAP_S, GAP_XL,
 };
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::widgets::seek_input;
@@ -288,7 +286,7 @@ fn song_tile(
         match song {
             Some(song) => titles(ui, t, place, &song.title, &song.artist),
             None => {
-                let text = line(ui, NOTHING, small_font(t), t.muted, place.width());
+                let text = elided(ui.painter(), NOTHING, small_font(t), t.muted, place.width());
                 let at = Align2::LEFT_CENTER.align_size_within_rect(text.size(), place);
                 ui.painter().galley(at.min, text, t.muted);
             }
@@ -434,19 +432,18 @@ fn wheeled(ui: &Ui, percent: u8) -> Option<u8> {
     Some(to.clamp(0.0, 100.0) as u8)
 }
 
-/// `text` on one line, cut off with an ellipsis at `width`.
-fn line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = TextWrapping::truncate_at_width(width);
-    ui.painter().layout_job(job)
-}
-
 /// The title over the artist, both in full in a tooltip when one is cut off.
 fn titles(ui: &Ui, t: &PanelTheme, place: Rect, title: &str, artist: &str) {
     let width = place.width();
-    let mut lines = vec![line(ui, title, control_font(t), t.heading, width)];
+    let mut lines = vec![elided(
+        ui.painter(),
+        title,
+        control_font(t),
+        t.heading,
+        width,
+    )];
     if !artist.is_empty() {
-        lines.push(line(ui, artist, small_font(t), t.body, width));
+        lines.push(elided(ui.painter(), artist, small_font(t), t.body, width));
     }
     let gap = t.px(LINE_GAP);
     let height = lines.iter().map(|l| l.size().y + gap).sum::<f32>() - gap;

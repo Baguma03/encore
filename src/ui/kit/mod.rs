@@ -14,10 +14,11 @@ mod surface;
 use std::sync::Arc;
 
 use egui::emath::GuiRounding;
+use egui::scroll_area::ScrollAreaOutput;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
     Align, Align2, Color32, FontId, Galley, Label, Layout, Margin, Mesh, Painter, Pos2, Rangef,
-    Rect, Response, RichText, Sense, Shape, Ui, UiBuilder, Vec2,
+    Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke, Ui, UiBuilder, Vec2,
 };
 
 pub use controls::*;
@@ -91,6 +92,10 @@ pub const MAIN_HEIGHT: f32 = 48.0;
 pub const WELL_REACH: f32 = 20.0;
 const WELL_RADIUS: f32 = 18.0;
 const WELL_FADE: f32 = 56.0;
+/// Opacity of 255 of the line of [`more_below`], and how much more there is to scroll to where it
+/// has all of that.
+const MORE_INK: u8 = 36;
+const MORE: f32 = 24.0;
 
 /// Width of the labels of facts, with the room after them, and the room above and below a fact.
 const FACT_LABEL: f32 = 124.0;
@@ -297,6 +302,61 @@ pub fn text_width(t: &PanelTheme, width: f32) -> f32 {
     width - label_inset(t)
 }
 
+/// A ui of its own over `rect`, whose contents are cut off there.
+pub fn part(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
+    let mut part = ui.new_child(UiBuilder::new().id_salt(name).max_rect(rect));
+    part.shrink_clip_rect(rect);
+    part
+}
+
+/// Draws `contents` over `column` in `view` and scrolls them where they are higher than that, with
+/// [`more_below`] at the lower end.
+pub fn scrolled(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    view: Rect,
+    column: Rangef,
+    contents: impl FnOnce(&mut Ui),
+) {
+    let mut inside = part(ui, "settings", view);
+    let area = ScrollArea::vertical()
+        .id_salt("settings")
+        .auto_shrink(false);
+    let shown = area.show(&mut inside, |ui| {
+        let top = ui.available_rect_before_wrap().top();
+        let room = Rect::from_x_y_ranges(column, top..=f32::INFINITY);
+        ui.scope_builder(UiBuilder::new().max_rect(room), contents);
+    });
+    more_below(ui.painter(), t, column, view.bottom(), &shown);
+}
+
+/// Paints a thin line over `column` at the height `y` while what is `shown` goes on below it.
+pub fn more_below<R>(
+    painter: &Painter,
+    t: &PanelTheme,
+    column: Rangef,
+    y: f32,
+    shown: &ScrollAreaOutput<R>,
+) {
+    let more = shown.content_size.y - shown.inner_rect.height() - shown.state.clamped_offset().y;
+    let ink = t.layer(MORE_INK);
+    let ink = ink.gamma_multiply((more / t.px(MORE)).clamp(0.0, 1.0));
+    painter.hline(column, y, Stroke::new(t.px(1.0), ink));
+}
+
+/// `text` on one line, which ends in `…` where it is wider than `width`.
+pub fn elided(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
+    painter.layout_job(job)
+}
+
 /// The one inset area that a page may have, for a song's lines: `contents` over `rect`, a faint
 /// step lighter than the page, with the cover of `material` in it and a thin edge. Its texts keep
 /// to the column that everything else on the page has, so the area reaches [`WELL_REACH`] beyond
@@ -312,9 +372,7 @@ pub fn lyrics_well<R>(
     ui.painter().rect_filled(rect, radius, t.step);
     ui.painter().extend(material.breath(t, rect));
     ui.painter().add(accent_edge(t, rect, radius));
-    let mut inside = ui.new_child(UiBuilder::new().id_salt("lyrics-well").max_rect(rect));
-    inside.shrink_clip_rect(rect);
-    contents(&mut inside)
+    contents(&mut part(ui, "lyrics-well", rect))
 }
 
 /// How clearly the lines of a list in a [`lyrics_well`] show: they fade towards its upper and its
@@ -539,11 +597,8 @@ impl<'a> Setting<'a> {
         self.icon.paint(painter, place, icon);
 
         let left = rect.left() + label_inset(t);
-        let line = |text: &str, font, color| {
-            let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-            job.wrap = TextWrapping::truncate_at_width((rect.right() - left).max(0.0));
-            painter.layout_job(job)
-        };
+        let line =
+            |text: &str, font, color| elided(painter, text, font, color, rect.right() - left);
         let note = match self.density {
             Density::Page => self.blocked,
             Density::Full => self.note(),

@@ -125,3 +125,91 @@ pub struct Env<'a> {
     /// The running export, while the Export page has it.
     pub progress: Option<&'a Progress>,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::Page;
+
+    /// The names of the modules of the other pages that `source`, a part of the page `own`, takes
+    /// something from.
+    fn taken(source: &str, own: &str) -> Vec<String> {
+        let pages = Page::ALL.map(|page| page.title().to_lowercase());
+        let others: Vec<&String> = pages.iter().filter(|page| *page != own).collect();
+        let mut taken = vec![];
+        for parent in ["super::", "pages::"] {
+            for (at, _) in source.match_indices(parent) {
+                let path = &source[at + parent.len()..];
+                let names: Vec<&str> = if path.starts_with('{') {
+                    let end = path.find(';').unwrap_or(path.len());
+                    path[1..end].split([',', '{', '}']).collect()
+                } else {
+                    vec![path]
+                };
+                for name in names.into_iter().map(str::trim_start) {
+                    let end = name.find(|c: char| !c.is_alphanumeric() && c != '_');
+                    let (name, rest) = name.split_at(end.unwrap_or(name.len()));
+                    // A function can have the name of a page.
+                    if !rest.starts_with('(') && others.iter().any(|page| *page == name) {
+                        taken.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        taken
+    }
+
+    fn sources(folder: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(folder).expect("a folder of sources");
+        let paths = entries.map(|entry| entry.expect("an entry").path());
+        let sources = paths.flat_map(|path| match path.is_dir() {
+            true => sources(&path),
+            false => vec![path],
+        });
+        sources.collect()
+    }
+
+    #[test]
+    fn no_page_imports_from_another_one() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/pages");
+        let mut seen = vec![];
+        for path in sources(&folder) {
+            let inside = path.strip_prefix(&folder).expect("a path in it");
+            let part = inside.components().next().expect("a name");
+            let own = Path::new(part.as_os_str()).file_stem().expect("a name");
+            let own = own.to_str().expect("a plain name").to_owned();
+            if own == "mod" {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("a source");
+            assert_eq!(taken(&source, &own), [""; 0], "{inside:?}");
+            seen.push(own);
+        }
+        for page in Page::ALL.map(|page| page.title().to_lowercase()) {
+            assert!(seen.contains(&page), "{page}");
+        }
+    }
+
+    #[test]
+    fn an_import_from_another_page_is_found_however_it_is_written() {
+        for source in [
+            "use super::export::part;",
+            "use super::super::export::{part, scrolled};",
+            "use super::{\n    export::part,\n    Choice,\n};",
+            "use super::{Choice, export};",
+            "use crate::ui::pages::export;",
+            "let part = crate::ui::pages::export::part(ui);",
+        ] {
+            assert_eq!(taken(source, "display"), ["export"], "{source}");
+            assert_eq!(taken(source, "export"), [""; 0], "{source}");
+        }
+        for source in [
+            "use super::{Choice, Env};\nuse encore::lyrics::Lyrics;",
+            "use crate::export::Aspect;",
+            "let sections = super::lyrics(&settings);",
+        ] {
+            assert_eq!(taken(source, "display"), [""; 0], "{source}");
+        }
+    }
+}

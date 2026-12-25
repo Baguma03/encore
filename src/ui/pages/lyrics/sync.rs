@@ -10,11 +10,10 @@ use egui::{
 use encore::lyrics::sync_edit::{tap_time, Clock, SyncSession};
 use encore::lyrics::{LyricLine, Lyrics, LyricsInfo, LyricsState};
 
-use super::super::export::{part, scrolled};
 use super::super::Choice;
 use super::draft::{Draft, Kind};
 use super::{
-    elided, fmt_offset, fmt_position, head_and_well, name_lyrics, one_line, page_place, row_facts,
+    fmt_offset, fmt_position, head_and_well, name_lyrics, one_line, page_place, row_facts,
     save_place, say, well_place, Live, Parts, PlaybackKey, Shown, HEAD, LINE_HEIGHT, LOW, NO_TIME,
     TEXT_PAD, WORDS_X,
 };
@@ -22,10 +21,11 @@ use crate::player::Command;
 
 use crate::ui::clamp_seek;
 use crate::ui::kit::{
-    beside_icons, body_font, control_font, hit_at, icon_button, key_cap_width, large_button,
-    line_font, lyrics_well, main_button, muted, paint_key_cap, setting_row, settings, small_button,
-    small_font, switch_row, text_button, text_button_size, Fade, Icon, Setting, TimeText,
-    CONTROL_HEIGHT, CONTROL_RADIUS, EASE, GAP_L, GAP_M, GAP_S, GAP_XL, MAIN_HEIGHT, WELL_REACH,
+    beside_icons, body_font, control_font, elided, hit_at, icon_button, key_cap_width,
+    large_button, line_font, lyrics_well, main_button, muted, paint_key_cap, part, scrolled,
+    setting_row, settings, small_button, small_font, switch_row, text_button, text_button_size,
+    Fade, Icon, Setting, TimeText, CONTROL_HEIGHT, CONTROL_RADIUS, EASE, GAP_L, GAP_M, GAP_S,
+    GAP_XL, MAIN_HEIGHT, WELL_REACH,
 };
 use crate::ui::panel_theme::PanelTheme;
 

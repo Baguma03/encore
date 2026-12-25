@@ -92,8 +92,8 @@ enum Work {
 }
 
 impl Watch {
-    /// What to do at the time `now`, with panels made of glass `shown` or not, over the display that
-    /// `picture` returns.
+    /// What to do at the time `now`, with panels made of glass `shown` or not, over the display
+    /// that `picture` returns.
     fn next(&mut self, now: f64, shown: bool, picture: impl FnOnce() -> Picture) -> Work {
         if !shown {
             let over = self.picture.is_some() && now - self.used >= KEEP;
@@ -139,9 +139,9 @@ pub struct Glass {
 }
 
 impl Glass {
-    /// Follows the display, whose layout has been drawn in this frame, while panels of the theme `t`
-    /// are `shown` over it. `gpu` is what the app draws with; without it there is no glass. Asks for
-    /// no frame.
+    /// Follows the display, whose layout has been drawn in this frame, while panels of the theme
+    /// `t` are `shown` over it. `gpu` is what the app draws with; without it there is no glass.
+    /// Asks for no frame.
     pub fn follow(
         &mut self,
         ctx: &Context,
@@ -156,8 +156,8 @@ impl Glass {
             return;
         };
         if shown && self.gpu.is_none() {
-            // The first panel of all begins to fade in and shows nothing yet. Its glass is made in the
-            // next frame, so that neither has all of the work.
+            // The first panel of all begins to fade in and shows nothing yet. Its glass is made in
+            // the next frame, so that neither has all of the work.
             self.gpu = Some(Gpu::new(&state.device));
             return;
         }
@@ -609,8 +609,8 @@ mod tests {
         assert!(shown.len() > 1);
     }
 
-    /// Draws glass over a display that is white on the left and black on the right, lets it go, makes
-    /// it again and changes the size of the window.
+    /// Draws glass over a display that is white on the left and black on the right, lets it go,
+    /// makes it again and changes the size of the window.
     #[test]
     #[ignore = "needs a GPU"]
     fn glass_comes_and_goes() {

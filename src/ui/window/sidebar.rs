@@ -1,5 +1,5 @@
-//! The navigation of the app window: the logo at the top, which folds it to its icons and unfolds it,
-//! the pages below, and what concerns Encore's own window at the bottom.
+//! The navigation of the app window: the logo at the top, which folds it to its icons and unfolds
+//! it, the pages below, and what concerns Encore's own window at the bottom.
 
 use egui::{Rect, Ui, UiBuilder, Vec2};
 

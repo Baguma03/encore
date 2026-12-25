@@ -26,8 +26,8 @@ const ONE_COLOUR: &str = "\
     L378.2 114.4L373.1 107L366.3 101.1L358.3 96.9L349.6 94.8L340.4 94.9L340 119.6L337.6 128.2\
     L334.2 134.6L325.7 143.8L308.6 153.4L298.2 163L290.4 177.4L286.5 195.4L285.8 211.4Z";
 
-/// The outlines of the logo in two colours: its light from the left and from the right, and the mark
-/// between them, which hides the edges of both.
+/// The outlines of the logo in two colours: its light from the left and from the right, and the
+/// mark between them, which hides the edges of both.
 const LEFT: &str = "\
     M315.2 46.1L310 36.2L303.6 29.4L294.2 23.6L283.4 20.7L274.1 20.8L256.5 24.3L237.7 29.2\
     L220.8 34.9L205.1 41.5L190.6 49L177.2 57.4L162 69.2L150.4 80.4L140.8 91.7L132.4 103.9\
