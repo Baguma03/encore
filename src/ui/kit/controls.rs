@@ -2,17 +2,19 @@
 //! the keys that do the same. A control that cannot be used takes no clicks and has a neutral fill
 //! with muted text, selected or not.
 
+use std::sync::Arc;
+
 use egui::emath::GuiRounding;
 use egui::epaint::RectShape;
 use egui::{
-    Align2, Color32, CursorIcon, FontId, Frame, Id, Painter, Pos2, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    Align2, Color32, CursorIcon, FontId, Frame, Galley, Id, Painter, Pos2, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 
 use super::super::panel_theme::PanelTheme;
 use super::super::scheme::Ink;
 use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
-use super::super::{font_light, with_alpha};
+use super::super::{font_bold, font_light, with_alpha};
 use super::surface::crop;
 use super::{
     body_font, control_font, fill_accent, margin, paint_logo, raised, shadow, wrapping, Icon,
@@ -58,6 +60,49 @@ const CAP_RADIUS: f32 = 4.0;
 const CAP_GAP: f32 = 4.0;
 /// Opacity of a key cap's outline.
 const CAP_OUTLINE: f32 = 0.45;
+/// Height of a [`pill`], and opacity of 255 of the accent on one that is on, at rest and hovered.
+pub const PILL_HEIGHT: f32 = 32.0;
+const PILL_ON: [u8; 2] = [32, 46];
+/// How far the text of such a pill goes from the accent to the colour of headings in light panels.
+const PILL_DEEPER: f32 = 0.45;
+/// Corner radius of a drawn key, and the most that is of its shorter side.
+const KEY_RADIUS: f32 = 12.0;
+const KEY_ROUND: f32 = 0.22;
+/// How far the foot of a drawn key shows below its face, and the share of that a press leaves.
+const KEY_FOOT: f32 = 3.0;
+const KEY_PRESSED: f32 = 0.35;
+/// How much brighter than a card the face of a key is in dark panels, which keeps its hue, and the
+/// opacity of the white over it in light ones.
+const KEY_BRIGHTER: f32 = 1.65;
+const KEY_WHITE: f32 = 0.62;
+/// Opacity of a key's lighter top edge and of its foot, in dark and in light panels.
+const KEY_EDGE: [f32; 2] = [0.14, 0.75];
+const KEY_FOOT_DEPTH: [f32; 2] = [0.34, 0.17];
+/// Weight of the black in the foot of a key that is lit.
+const KEY_FOOT_LIT: f32 = 0.34;
+/// Opacity of the outline and of the name of a key without a use.
+const KEY_OUTLINE: f32 = 0.075;
+const KEY_NAME: f32 = 0.42;
+/// Opacity of a key that is faded behind others.
+const KEY_FADED: f32 = 0.36;
+/// Sizes of a key's name, how much larger an arrow is, and of the word on a key, and the least room at both sides of the word.
+const KEY_TEXT: f32 = 13.0;
+const KEY_ARROW: f32 = 1.35;
+const KEY_WORD: f32 = 12.0;
+const KEY_WORD_PAD: f32 = 3.0;
+/// From the corner of a key to its name, with a word on the key and without.
+const KEY_INSET: Vec2 = Vec2::new(9.0, 6.0);
+const KEY_INSET_SMALL: Vec2 = Vec2::new(6.0, 3.0);
+/// Side of a key's icon relative to the key's height, with a word and without, and the least and
+/// the most of it in points.
+const KEY_ICON: [f32; 2] = [0.32, 0.4];
+const KEY_ICON_SIDES: [f32; 2] = [16.0, 28.0];
+/// How many times as wide as high a key is that has its icon in the middle without a word too.
+const KEY_WIDE: f32 = 4.0;
+/// From the bottom edge of a key to the middle of its word.
+const KEY_WORD_RISE: f32 = 14.0;
+/// Side of the icon that is beside the name of a low key.
+const KEY_SIDE_ICON: f32 = 17.0;
 /// Side of the icon on a play button, relative to the button's, and the size of the button while
 /// it is pressed.
 const PLAY_ICON: f32 = 0.42;
@@ -732,20 +777,30 @@ pub fn nudge(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, icon: Icon, enabled: b
     response
 }
 
+fn is_arrow(text: &str) -> bool {
+    text.chars().all(|c| ('\u{2190}'..='\u{21ff}').contains(&c))
+}
+
 /// Monospace, or for arrows the proportional font, whose arrows are larger.
 fn cap_font(t: &PanelTheme, text: &str) -> FontId {
-    if text.chars().all(|c| ('\u{2190}'..='\u{21ff}').contains(&c)) {
+    if is_arrow(text) {
         font_light(t.px(CAP_TEXT))
     } else {
         FontId::monospace(t.px(CAP_TEXT))
     }
 }
 
+/// The text of a small key cap and the width of the cap.
+fn cap_text(painter: &Painter, t: &PanelTheme, text: &str) -> (Arc<Galley>, f32) {
+    let galley = painter.layout_no_wrap(text.to_owned(), cap_font(t, text), t.text);
+    let width = (galley.size().x + 2.0 * t.px(CAP_PAD)).max(t.px(CAP));
+    (galley, width)
+}
+
 /// Paints the outlined cap of the key named `text`, its left edge on `left_center`; returns its
 /// width.
 pub fn paint_key_cap(painter: &Painter, t: &PanelTheme, text: &str, left_center: Pos2) -> f32 {
-    let galley = painter.layout_no_wrap(text.to_owned(), cap_font(t, text), t.text);
-    let width = (galley.size().x + 2.0 * t.px(CAP_PAD)).max(t.px(CAP));
+    let (galley, width) = cap_text(painter, t, text);
     let size = Vec2::new(width, t.px(CAP));
     let cap = Align2::LEFT_CENTER.anchor_size(left_center, size);
     let radius = t.px(CAP_RADIUS);
@@ -764,6 +819,162 @@ pub fn paint_key_join(painter: &Painter, t: &PanelTheme, text: &str, left_center
     let font = cap_font(t, text);
     let place = painter.text(at, Align2::LEFT_CENTER, text, font, t.muted);
     place.width() + 2.0 * t.px(CAP_GAP)
+}
+
+/// How wide [`paint_key_cap`] paints `text`.
+pub fn key_cap_width(painter: &Painter, t: &PanelTheme, text: &str) -> f32 {
+    cap_text(painter, t, text).1
+}
+
+/// How wide [`paint_key_join`] paints `text`.
+pub fn key_join_width(painter: &Painter, t: &PanelTheme, text: &str) -> f32 {
+    let font = cap_font(t, text);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, t.muted);
+    galley.size().x + 2.0 * t.px(CAP_GAP)
+}
+
+/// How the contents of a drawn key are arranged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyForm {
+    /// The name in the corner, the icon in the middle and the word below it.
+    Word,
+    /// The name in one corner and the icon in the one across from it.
+    Icon,
+    /// The name with the icon beside it, for a low key. A narrow one has the name alone.
+    Low,
+}
+
+/// A key of a drawn keyboard.
+#[derive(Clone, Copy, Debug)]
+pub struct DrawnKey<'a> {
+    pub name: &'a str,
+    /// What the key does, as an icon and a word. A key without a use is a faint outline.
+    pub does: Option<(Icon, &'a str)>,
+    pub form: KeyForm,
+}
+
+/// How far a drawn key is lit up in the accent, faded behind others and pressed down.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyLook {
+    pub lit: f32,
+    pub faded: f32,
+    pub pressed: f32,
+}
+
+fn key_word_font(t: &PanelTheme) -> FontId {
+    font_light(t.px(KEY_WORD))
+}
+
+/// The least width of a drawn key with `word` on it.
+pub fn key_word_width(painter: &Painter, t: &PanelTheme, word: &str) -> f32 {
+    let galley = painter.layout_no_wrap(word.to_owned(), key_word_font(t), Color32::PLACEHOLDER);
+    galley.size().x + 2.0 * t.px(KEY_WORD_PAD)
+}
+
+/// Paints `key` over `rect`: one with a use as a raised cap, the others as an outline.
+pub fn paint_key(painter: &Painter, t: &PanelTheme, rect: Rect, key: &DrawnKey<'_>, look: KeyLook) {
+    let radius = t.px(KEY_RADIUS).min(KEY_ROUND * rect.size().min_elem());
+    let Some((icon, word)) = key.does else {
+        let stroke = Stroke::new(t.px(1.0), with_alpha(t.heading, KEY_OUTLINE));
+        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+        let color = with_alpha(t.muted, KEY_NAME);
+        let font = key_word_font(t);
+        painter.text(rect.center(), Align2::CENTER_CENTER, key.name, font, color);
+        return;
+    };
+    let mut painter = painter.clone();
+    painter.multiply_opacity(lerp(1.0, KEY_FADED, look.faded));
+    let of = |[dark, light]: [f32; 2]| lerp(dark, light, t.light);
+
+    // The face covers all of the foot but its lower edge, and goes down with a press.
+    let foot = t.px(KEY_FOOT);
+    let down = foot * (1.0 - KEY_PRESSED) * look.pressed;
+    let face = Rect::from_min_max(
+        rect.min + Vec2::new(0.0, down),
+        rect.max - Vec2::new(0.0, foot - down),
+    );
+    let rest = with_alpha(Color32::BLACK, of(KEY_FOOT_DEPTH));
+    let deep = t.accent.blend(with_alpha(Color32::BLACK, KEY_FOOT_LIT));
+    let below = rect.with_min_y(face.top());
+    painter.rect_filled(below, radius, rest.lerp_to_gamma(deep, look.lit));
+    // Solid under a translucent face, so that the foot does not show through it.
+    let brighter = |part: u8| (f32::from(part) * KEY_BRIGHTER).min(255.0) as u8;
+    let [red, green, blue, _] = t.card.to_array().map(brighter);
+    let white = t.card.blend(with_alpha(Color32::WHITE, KEY_WHITE));
+    let solid = Color32::from_rgb(red, green, blue).lerp_to_gamma(white, t.light);
+    let accent = t.lit_accent(-look.pressed);
+    let edge = solid.blend(with_alpha(Color32::WHITE, of(KEY_EDGE)));
+    painter.rect_filled(face, radius, edge.lerp_to_gamma(accent, look.lit));
+    let inner = face.with_min_y(face.top() + t.px(1.0));
+    painter.rect_filled(inner, radius, solid.lerp_to_gamma(accent, look.lit));
+
+    let ink = t.text.lerp_to_gamma(t.on_accent, look.lit);
+    let strong = t.heading.lerp_to_gamma(t.on_accent, look.lit);
+    // Arrows are small for their size.
+    let larger = if is_arrow(key.name) { KEY_ARROW } else { 1.0 };
+    let font = font_bold(t.px(larger * KEY_TEXT));
+    let name = painter.layout_no_wrap(key.name.to_owned(), font, strong);
+    let [least, most] = KEY_ICON_SIDES.map(|side| t.px(side));
+    let share = KEY_ICON[usize::from(key.form != KeyForm::Word)];
+    // By the height, so that wide keys have it as large as the others.
+    let side = Vec2::splat((share * rect.height()).clamp(least, most).round_ui());
+    if key.form == KeyForm::Low {
+        let side = Vec2::splat(t.px(KEY_SIDE_ICON));
+        let gap = t.px(GAP_S) * 0.75;
+        let both = name.size().x + gap + side.x;
+        let beside = both + 2.0 * t.px(KEY_WORD_PAD) <= face.width();
+        let width = if beside { both } else { name.size().x };
+        let left = face.center() - Vec2::new(width / 2.0, 0.0);
+        if beside {
+            let at = left + Vec2::new(name.size().x + gap, 0.0);
+            icon.paint(&painter, Align2::LEFT_CENTER.anchor_size(at, side), ink);
+        }
+        let place = Align2::LEFT_CENTER.anchor_size(left, name.size());
+        painter.galley(place.min, name, strong);
+        return;
+    }
+    let words = key.form == KeyForm::Word;
+    let inset = if words { KEY_INSET } else { KEY_INSET_SMALL };
+    let inset = Vec2::new(t.px(inset.x), t.px(inset.y));
+    painter.galley(face.min + inset, name, strong);
+    let at = if words {
+        let at = face.center_bottom() - Vec2::new(0.0, t.px(KEY_WORD_RISE));
+        painter.text(at, Align2::CENTER_CENTER, word, key_word_font(t), ink);
+        // Between the name and the word.
+        Pos2::new(at.x, lerp(face.top(), at.y, 0.6))
+    } else if face.width() > KEY_WIDE * face.height() {
+        face.center()
+    } else {
+        // In the corner across from the name.
+        face.max - Vec2::splat(t.px(KEY_INSET_SMALL.x)) - side / 2.0
+    };
+    icon.paint(&painter, Rect::from_center_size(at, side), ink);
+}
+
+/// Width of a [`pill`] reading `text`.
+pub fn pill_width(painter: &Painter, t: &PanelTheme, text: &str) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_owned(), control_font(t), Color32::PLACEHOLDER);
+    (galley.size().x + 2.0 * t.px(GAP_L)).round_ui()
+}
+
+/// A choice with round ends over `rect`, softly tinted with the accent while it is `on`.
+pub fn pill(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, text: &str, on: bool) -> Response {
+    let response = hit_at(ui, rect, id, true);
+    let touch = touch(ui, &response, true);
+    let on_t = ui.ctx().animate_bool_with_time(id.with("on"), on, EASE);
+    let painter = ui.painter();
+    let radius = rect.height() / 2.0;
+    let [rest, hot] = PILL_ON;
+    let tint = t.wash(glow(rest, hot, touch.light(t).clamp(0.0, 1.0)));
+    painter.rect_filled(rect, radius, touch.fill(t).lerp_to_gamma(tint, on_t));
+    let font = if on { control_font(t) } else { body_font(t) };
+    let color = t.text.lerp_to_gamma(t.heading, touch.hover);
+    // On its own tint a dark accent has to be darker still.
+    let chosen = t.accent.lerp_to_gamma(t.heading, PILL_DEEPER * t.light);
+    let color = color.lerp_to_gamma(chosen, on_t);
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    ring_focus(ui, t, &response, rect, radius);
+    response
 }
 
 /// A one-line text field of `width`, with `hint` in it while it is empty.

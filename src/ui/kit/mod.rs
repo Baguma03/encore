@@ -729,6 +729,65 @@ mod tests {
     }
 
     #[test]
+    fn keys_stand_out_from_a_panel_and_are_readable() {
+        let place = Rect::from_min_size(Pos2::new(5.0, 5.0), Vec2::new(58.0, 74.0));
+        let draw = |t: &PanelTheme, on: bool, look: KeyLook| {
+            let key = DrawnKey {
+                name: "K",
+                does: on.then_some((Icon::AlbumColours, "Colours")),
+                form: KeyForm::Word,
+            };
+            shapes(|ui| paint_key(ui.painter(), t, place, &key, look))
+        };
+        for t in looks() {
+            for lit in [0.0, 1.0] {
+                for pressed in [0.0, 1.0] {
+                    let faded = 0.0;
+                    let look = KeyLook {
+                        lit,
+                        faded,
+                        pressed,
+                    };
+                    let inks = inks(&t, &draw(&t, true, look));
+                    assert_eq!(inks.len(), 2);
+                    for (text, fill) in inks {
+                        assert!(contrast(text, fill) >= 4.5, "{lit} {fill:?} {text:?}");
+                        assert_eq!(fill == t.lit_accent(-pressed), lit == 1.0);
+                        if lit == 0.0 {
+                            let step = contrast(fill, t.card);
+                            assert!((1.05..=1.65).contains(&step), "{} {step}", t.light);
+                        }
+                    }
+                }
+            }
+            // A key without a use has no face.
+            let filled = |shape: &Shape| matches!(shape, Shape::Rect(r) if r.fill.a() > 0);
+            let look = KeyLook::default();
+            assert!(!draw(&t, false, look).iter().any(filled));
+            assert!(draw(&t, true, look).iter().any(filled));
+        }
+    }
+
+    #[test]
+    fn pills_are_drawn_readable() {
+        let place = Rect::from_min_size(Pos2::new(5.0, 5.0), Vec2::new(90.0, 32.0));
+        for t in looks() {
+            let over = Event::PointerMoved(place.center());
+            let states = [(false, false), (false, true), (true, false), (true, true)];
+            for (on, hovered) in states {
+                let events = if hovered { vec![over.clone()] } else { vec![] };
+                let drawn = shapes_after(events, |ui| {
+                    pill(ui, &t, place, egui::Id::unique("pill"), "Right", on);
+                });
+                let (text, fill) = inks(&t, &drawn)[0];
+                assert!(contrast(text, fill) >= 4.5, "{on} {fill:?} {text:?}");
+                // Softly tinted at most.
+                assert!(contrast(t.card, fill) < 1.9, "{on} {fill:?}");
+            }
+        }
+    }
+
+    #[test]
     fn segments_are_drawn_readable() {
         for t in looks() {
             let drawn = shapes(|ui| {

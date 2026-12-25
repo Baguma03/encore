@@ -220,6 +220,7 @@ impl AppWindow {
         let (place, open) = self.placed(ctx, t);
         if shown <= 0.0 {
             home::forget(ctx);
+            shortcuts::forget(ctx);
             return None;
         }
         let all = place.all();
@@ -340,6 +341,9 @@ fn contents(
     if page != Page::Home {
         home::forget(ui.ctx());
     }
+    if page != Page::Shortcuts {
+        shortcuts::forget(ui.ctx());
+    }
     let columns = columns(t, page, place.page);
     let height = place.page.height() - 2.0 * t.px(GAP_XL);
     let mut chosen = None;
@@ -361,7 +365,7 @@ fn contents(
                         chosen =
                             display::show(ui, t, env.settings, height, columns).map(Choice::Set);
                     }
-                    Page::Shortcuts => shortcuts::show(ui, t),
+                    Page::Shortcuts => shortcuts::show(ui, t, height),
                     Page::About => about::show(ui, t, env, columns),
                     // Dialogs of their own, which the window makes room for.
                     Page::Lyrics | Page::Export => {}
@@ -381,7 +385,7 @@ mod snapshot {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use egui::{Event, Pos2};
+    use egui::{Event, Key, Pos2};
     use encore::lyrics::{lrc, LyricsState};
 
     use super::*;
@@ -444,7 +448,9 @@ mod snapshot {
     /// on or off, where repeat alone is on by default, and `_TITLE=long` gives the songs long
     /// titles and artists. `_VOLUME=<percent>` sets the volume, 40 by default, or `none` for a
     /// player without one, and `_BAR=song` puts the pointer on the song in the controls,
-    /// `_BAR=play` on their play button and `_BAR=volume` opens the volume's slider.
+    /// `_BAR=play` on their play button and `_BAR=volume` opens the volume's slider. `_POINT=<x>,<y>`
+    /// puts it anywhere else, where it clicks and leaves with `_CLICK=on`, and `_HOLD=<key>` holds
+    /// that key down.
     /// `_NAV=folded|open` folds the navigation to its icons or not, and `_FOLDING=<frames>` changes
     /// that so many frames of 1/30 s before the picture. With the
     /// window closed `_MENU=rest` shows the menu button, and `_MENU=hovered` with the pointer on
@@ -653,6 +659,12 @@ mod snapshot {
                 part => panic!("no {part}"),
             }
         });
+        let point = env("POINT").map(|at| {
+            let (x, y) = at.split_once(',').expect("<x>,<y>");
+            Pos2::new(x.parse().expect("x"), y.parse().expect("y"))
+        });
+        let clicks = env("CLICK").is_some();
+        let hold = env("HOLD").map(|name| Key::from_name(&name).expect("a key"));
         let (gpu, mut glass) = (r.state(), Glass::default());
         for i in 0..20 {
             // It opens in the second frame.
@@ -679,6 +691,27 @@ mod snapshot {
                     4 | 5 if clicks => vec![button(i == 4)],
                     _ => vec![],
                 };
+            }
+            if i == 3 {
+                let mut events = events.lock().expect("events");
+                events.extend(point.map(Event::PointerMoved));
+                events.extend(hold.map(|key| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }));
+            }
+            if let Some(pos) = point.filter(|_| clicks && (4..7).contains(&i)) {
+                let event = Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: i == 4,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let event = if i == 6 { Event::PointerGone } else { event };
+                events.lock().expect("events").push(event);
             }
             r.frame(f64::from(i) / 30.0, |ui| {
                 let view = View {
@@ -904,6 +937,8 @@ mod tests {
         texts: Vec<Text>,
         /// Filled boxes, with the area that they are cut off at.
         boxes: Vec<(Rect, Rect)>,
+        /// The colour that each of them is filled with.
+        fills: Vec<egui::Color32>,
         /// Those of them that can be seen and are no shadows.
         solid: Vec<(Rect, Rect)>,
         /// Whether each filled box is a shadow, in the order in which they are drawn.
@@ -942,6 +977,7 @@ mod tests {
                 }),
                 Shape::Rect(r) => {
                     self.boxes.push((r.rect, clip));
+                    self.fills.push(r.fill);
                     self.shadows.push(r.blur_width > 0.0);
                     if r.blur_width == 0.0 && r.fill != egui::Color32::TRANSPARENT {
                         self.solid.push((r.rect, clip));
@@ -1671,9 +1707,10 @@ mod tests {
                 let boxes = boxes.map(|(rect, _)| rect.top());
                 let tops = texts.iter().map(|t| t.rect.top()).chain(boxes);
                 let first = tops.fold(f32::INFINITY, f32::min);
-                // The cards of Home are in the middle of theirs.
+                // Home and the keyboard are in the middle of theirs.
+                let middle = matches!(page, Page::Home | Page::Shortcuts);
                 assert!(
-                    (first - top).abs() < 1.5 || page == Page::Home,
+                    (first - top).abs() < 1.5 || (middle && first > top - 1.5),
                     "{screen:?} {page:?} {first} {top}"
                 );
                 // Where such a button would be.
@@ -1926,46 +1963,290 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shortcuts_line_up_in_one_column_or_two() {
-        let columns = [1, 2, 2, 2, 2, 2];
-        for ((screen, ..), columns) in SCREENS.into_iter().zip(columns) {
-            let mut b = Bench::new(screen, Page::Shortcuts);
-            let drawn = b.frame(vec![]);
-            let t = theme(b.screen);
-            // What is cut off at the edges of the page; the rest of it scrolls.
-            let page = b.parts().page;
-            let texts = drawn.texts.iter();
-            let on_page: Vec<&Text> = texts.filter(|t| page.contains_rect(t.clip)).collect();
-            let mut lefts = [None; 2];
-            let mut end = 0.0_f32;
-            for shortcut in shortcuts::SHORTCUTS {
-                let text = on_page.iter().find(|t| t.text == shortcut.description);
-                let text = text.unwrap_or_else(|| panic!("no {}", shortcut.description));
-                let first = matches!(shortcut.group, Group::Playback | Group::Display);
-                let column = usize::from(columns == 2 && !first);
-                let left = text.rect.left();
-                assert_eq!(*lefts[column].get_or_insert(left), left, "{}", text.text);
-                if column == 0 {
-                    end = end.max(text.rect.right());
-                }
+    /// The Shortcuts page with room for words on its keys, for icons alone and the list, and for the
+    /// list alone.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Keys {
+        Words,
+        Icons,
+        List,
+    }
 
-                // Its keys end before it.
-                let from = [page.left(), page.center().x][column];
-                let keys = on_page.iter().filter(|key| {
-                    let level = (key.rect.center().y - text.rect.center().y).abs() < t.px(4.0);
-                    level && (from..left).contains(&key.rect.left())
-                });
-                let ends: Vec<f32> = keys.map(|key| key.rect.right()).collect();
-                assert!(!ends.is_empty(), "{screen:?} {}", text.text);
-                let room = left - t.px(GAP_M);
-                assert!(ends.iter().all(|end| *end <= room), "{}", text.text);
+    /// The Shortcuts page at rest at every size, with the sidebar folded and unfolded.
+    fn keyboards() -> impl Iterator<Item = (Bench, Keys)> {
+        let forms = [
+            [Keys::List; 2],
+            [Keys::Icons; 2],
+            [Keys::Words; 2],
+            [Keys::Words; 2],
+            [Keys::Icons; 2],
+            [Keys::Words; 2],
+        ];
+        let screens = SCREENS.into_iter().zip(forms);
+        screens.flat_map(|((screen, ..), forms)| {
+            let both = [true, false].into_iter().zip(forms);
+            both.map(move |(folded, form)| (Bench::folded(screen, Page::Shortcuts, folded), form))
+        })
+    }
+
+    /// The faces of the raised keys on the page, each with its name, the texts and the icon on it.
+    fn raised_keys<'a>(b: &Bench, drawn: &'a Drawn) -> Vec<(Rect, Vec<&'a Text>, Vec<Rect>)> {
+        let page = b.parts().page;
+        let mut keys: Vec<(Rect, Vec<&Text>, Vec<Rect>)> = vec![];
+        for (rect, clip) in &drawn.solid {
+            let on = |inner: Rect| rect.expand(0.6).contains_rect(inner);
+            let texts = drawn.texts.iter().filter(|t| t.clip == page && on(t.rect));
+            let texts: Vec<&Text> = texts.collect();
+            let marks = drawn.marks.iter().map(|(mark, _)| *mark);
+            let marks: Vec<Rect> = marks.filter(|mark| on(*mark)).collect();
+            // The foot and the edge of a key are below its face.
+            let high = rect.height() > 26.0 * theme(b.screen).scale;
+            let pill = Group::ALL
+                .iter()
+                .any(|g| texts.iter().any(|t| t.text == g.title()));
+            let pill = pill && marks.is_empty();
+            if *clip == page && high && !pill && !texts.is_empty() {
+                keys.retain(|(_, others, _)| others[0].rect != texts[0].rect);
+                keys.push((*rect, texts, marks));
             }
-            // The keys of the second column start well after the first.
-            let first_keys = page.left() + t.px(GAP_XL + GAP_L);
-            let step = lefts[1].zip(lefts[0]).map(|(second, first)| second - first);
-            let apart = step.map(|step| first_keys + step - end >= t.px(2.0 * GAP_L));
-            assert_eq!(apart, (columns == 2).then_some(true), "{screen:?}");
+        }
+        keys
+    }
+
+    /// The names of the keys that are lit up in full.
+    fn lit(b: &Bench, drawn: &Drawn) -> Vec<String> {
+        let accent = theme(b.screen).accent;
+        let page = b.parts().page;
+        let boxes = drawn.boxes.iter().zip(&drawn.fills);
+        let boxes = boxes.filter(|((_, clip), fill)| *clip == page && **fill == accent);
+        let names = boxes.map(|((rect, _), _)| {
+            let mut texts = drawn.texts.iter();
+            let on = |t: &&Text| rect.contains_rect(t.rect);
+            texts.find(on).expect("a name").text.clone()
+        });
+        let mut names: Vec<String> = names.collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Puts the pointer at `pos` and returns what shows 0.15 s later.
+    fn hover(b: &mut Bench, pos: Pos2) -> Drawn {
+        b.frame(vec![Event::PointerMoved(pos)]);
+        b.frame(vec![]);
+        b.frame(vec![]);
+        b.frame(vec![])
+    }
+
+    /// The middle of the first text on the page that reads `text`.
+    fn on_page(b: &mut Bench, text: &str) -> Pos2 {
+        let page = b.parts().page;
+        let drawn = b.frame(vec![]);
+        let shown = drawn.on(page, text);
+        shown.unwrap_or_else(|| panic!("no {text}")).rect.center()
+    }
+
+    #[test]
+    fn every_shortcut_is_on_a_key_or_in_the_list() {
+        for (mut b, form) in keyboards() {
+            let screen = b.screen;
+            let page = b.parts().page;
+            let drawn = b.frame(vec![]);
+            let has = |text: &str| drawn.on(page, text).is_some();
+            let mut wanted: Vec<&str> = Group::ALL.into_iter().flat_map(shortcuts::names).collect();
+            wanted.sort_unstable();
+            let keys = raised_keys(&b, &drawn);
+            let mut names: Vec<&str> = keys.iter().map(|(_, t, _)| t[0].text.as_str()).collect();
+            names.sort_unstable();
+            if form == Keys::List {
+                assert_eq!(names, [""; 0], "{screen}");
+            } else {
+                assert_eq!(names, wanted, "{screen}");
+            }
+            for shortcut in shortcuts::SHORTCUTS {
+                let listed = has(shortcut.description);
+                assert_eq!(
+                    listed && has("Click"),
+                    form != Keys::Words,
+                    "{screen} {}",
+                    shortcut.description
+                );
+            }
+            assert_eq!(has("Colours"), form == Keys::Words, "{screen}");
+            assert_eq!(lit(&b, &drawn), [""; 0], "{screen}");
+        }
+    }
+
+    #[test]
+    fn words_and_icons_are_on_their_keys() {
+        for (mut b, form) in keyboards() {
+            let screen = b.screen;
+            let t = theme(screen);
+            let drawn = b.frame(vec![]);
+            for (face, texts, icons) in raised_keys(&b, &drawn) {
+                let name = &texts[0].text;
+                // Low keys have no word, and narrow ones of them no icon.
+                let low = matches!(name.as_str(), "Esc" | "F11");
+                let words = if form == Keys::Words && !low { 2 } else { 1 };
+                assert_eq!(texts.len(), words, "{screen} {name}");
+                assert!(icons.len() == 1 || (low && icons.is_empty()), "{screen}");
+                let inner = face.shrink2(Vec2::new(t.px(2.0), 0.0));
+                for text in &texts {
+                    assert!(inner.contains_rect(text.rect), "{screen} {name}");
+                }
+                for icon in icons {
+                    assert!(inner.contains_rect(icon), "{screen} {name}");
+                    for text in &texts {
+                        // Letters take the middle of their line.
+                        let ink = text.rect.shrink2(Vec2::new(0.0, 0.28 * text.rect.height()));
+                        assert!(!ink.intersects(icon), "{screen} {name} {ink:?} {icon:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_is_in_the_middle_of_the_page() {
+        for (mut b, form) in keyboards() {
+            // The list alone scrolls.
+            if form == Keys::List {
+                continue;
+            }
+            let screen = b.screen;
+            let t = theme(screen);
+            let page = b.parts().page;
+            let drawn = b.frame(vec![]);
+            let boxes = drawn.boxes.iter();
+            let boxes = boxes.filter(|(rect, clip)| *clip == page && !rect.contains_rect(page));
+            let texts = drawn.texts.iter().filter(|t| t.clip == page);
+            let all = boxes.map(|(rect, _)| *rect).chain(texts.map(|t| t.rect));
+            let all = all.fold(Rect::NOTHING, Rect::union);
+            let off = all.center() - page.center();
+            assert!(off.x.abs() <= t.px(1.5), "{screen} {off}");
+            assert!(off.y.abs() <= t.px(5.0), "{screen} {off}");
+            // All of it shows at once.
+            let inner = page.shrink(t.px(GAP_XL) - 1.0);
+            assert!(inner.contains_rect(all), "{screen} {form:?} {all:?}");
+        }
+    }
+
+    #[test]
+    fn a_group_lights_its_keys_and_no_others() {
+        for (mut b, form) in keyboards() {
+            if form == Keys::List {
+                continue;
+            }
+            let screen = b.screen;
+            for group in Group::ALL {
+                let pill = on_page(&mut b, group.title());
+                let wanted = shortcuts::names(group);
+                let drawn = hover(&mut b, pill);
+                assert_eq!(lit(&b, &drawn), wanted, "{screen} {group:?}");
+                let rest = b.frame(vec![]).repaint;
+                assert!(rest > Duration::from_secs(60), "{screen} {rest:?}");
+                // Without a click it goes out with the pointer.
+                let away = Pos2::new(1.0, 1.0);
+                let drawn = hover(&mut b, away);
+                assert_eq!(lit(&b, &drawn), [""; 0], "{screen}");
+                for on in [true, false] {
+                    assert_eq!(b.click(pill), None, "{screen}");
+                    let drawn = hover(&mut b, away);
+                    let wanted = if on { wanted.clone() } else { vec![] };
+                    assert_eq!(lit(&b, &drawn), wanted, "{screen} {group:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chosen_group_is_let_go_with_the_page() {
+        let mut b = Bench::folded([1920.0, 1080.0], Page::Shortcuts, false);
+        let away = Pos2::new(1.0, 1.0);
+        for close in [false, true] {
+            let pill = on_page(&mut b, "Export");
+            b.click(pill);
+            let drawn = hover(&mut b, away);
+            assert_eq!(lit(&b, &drawn), ["E", "[", "]"]);
+            if close {
+                b.window.close();
+            } else {
+                b.window.open(Page::About);
+            }
+            settle(&mut b);
+            b.window.open(Page::Shortcuts);
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            assert_eq!(lit(&b, &drawn), [""; 0], "{close}");
+        }
+    }
+
+    #[test]
+    fn a_key_under_the_pointer_lights_up_and_the_line_says_what_it_does() {
+        for (mut b, form) in keyboards() {
+            if form == Keys::List {
+                continue;
+            }
+            let screen = b.screen;
+            let rest = "With Shift: U goes back one font, Y opens the lyrics page";
+            for (key, line) in [
+                (
+                    "U",
+                    "U shows the next display font, with Shift it goes back one font",
+                ),
+                ("T", "T shows or hides the date and clock"),
+                ("<", "< goes to the previous song"),
+                // Keys without a use.
+                ("W", rest),
+                ("Caps", rest),
+            ] {
+                let at = on_page(&mut b, key);
+                let drawn = hover(&mut b, at);
+                let wanted = if line == rest { vec![] } else { vec![key] };
+                assert_eq!(lit(&b, &drawn), wanted, "{screen}");
+                let rest = b.frame(vec![]).repaint;
+                assert!(rest > Duration::from_secs(60), "{screen} {rest:?}");
+                // Below keys without words the list says it.
+                assert_eq!(drawn.has(line), form == Keys::Words, "{screen} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pressed_key_lights_up() {
+        let mut b = Bench::folded([1920.0, 1080.0], Page::Shortcuts, false);
+        let event = |key, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (key, names) in [
+            (Key::K, vec!["K"]),
+            (Key::Comma, vec!["<"]),
+            // One without a use.
+            (Key::W, vec![]),
+        ] {
+            for down in [true, false] {
+                let drawn = b.frame(vec![event(key, down)]);
+                assert_eq!(drawn.choice, None);
+                b.frame(vec![]);
+                b.frame(vec![]);
+                let drawn = b.frame(vec![]);
+                // Pressed, the accent is darker.
+                let t = theme(b.screen);
+                let dark = drawn.fills.contains(&t.lit_accent(-1.0));
+                assert_eq!(dark, down && !names.is_empty(), "{key:?}");
+                if dark {
+                    let boxes = drawn.boxes.iter().zip(&drawn.fills);
+                    let mut faces = boxes.filter(|(_, fill)| **fill == t.lit_accent(-1.0));
+                    let face = faces.next().expect("a face").0 .0;
+                    let mut texts = drawn.texts.iter();
+                    let on = texts.find(|text| face.contains_rect(text.rect));
+                    assert_eq!(on.expect("a name").text, names[0]);
+                }
+            }
         }
     }
 

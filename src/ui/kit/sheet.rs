@@ -12,11 +12,12 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 2790];
+const SIZE: [u32; 2] = [1480, 3010];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
 const CELL_HEIGHT: f32 = 48.0;
+const KEY_CELL: f32 = 84.0;
 /// Width of an icon's column, and the icons side by side.
 const ICON_CELL: f32 = 69.0;
 const ICON_COLUMNS: usize = 20;
@@ -76,7 +77,33 @@ fn bar(ui: &mut Ui, t: &PanelTheme, id: egui::Id, lit: bool, on: bool) -> Respon
     bar_button(ui, t, place, id, &button)
 }
 
-const CONTROLS: [(&str, Draw); 25] = [
+/// A choice of a page.
+fn group(ui: &mut Ui, t: &PanelTheme, id: egui::Id, on: bool) -> Response {
+    let width = pill_width(ui.painter(), t, "Playback");
+    let place = ui.allocate_space(Vec2::new(width, t.px(PILL_HEIGHT))).1;
+    pill(ui, t, place, id, "Playback", on)
+}
+
+/// A key of a drawn keyboard, which has no use when it is off.
+fn key(ui: &mut Ui, t: &PanelTheme, id: egui::Id, form: KeyForm, size: Vec2, on: bool) -> Response {
+    let place = ui.allocate_space(size * t.scale).1;
+    let response = hit_at(ui, place, id, on);
+    let key = DrawnKey {
+        name: "K",
+        does: on.then_some((Icon::AlbumColours, "Colours")),
+        form,
+    };
+    let share = |on| if on { 1.0 } else { 0.0 };
+    let look = KeyLook {
+        lit: share(response.hovered()),
+        faded: 0.0,
+        pressed: share(response.is_pointer_button_down_on()),
+    };
+    paint_key(ui.painter(), t, place, &key, look);
+    response
+}
+
+const CONTROLS: [(&str, Draw); 29] = [
     ("Chip", |ui, t, _, on| chip(ui, t, "Classic", false, on)),
     ("Chip, selected", |ui, t, _, on| {
         chip(ui, t, "Classic", true, on)
@@ -145,6 +172,14 @@ const CONTROLS: [(&str, Draw); 25] = [
     ("Field", |ui, t, id, _| {
         field(ui, t, id, &mut "Lanterns".to_owned(), "", 200.0)
     }),
+    ("Pill", |ui, t, id, _| group(ui, t, id, false)),
+    ("Pill, on", |ui, t, id, _| group(ui, t, id, true)),
+    ("Key", |ui, t, id, on| {
+        key(ui, t, id, KeyForm::Word, Vec2::new(58.0, 74.0), on)
+    }),
+    ("Key, small", |ui, t, id, on| {
+        key(ui, t, id, KeyForm::Icon, Vec2::new(42.0, 46.0), on)
+    }),
     ("Page", |ui, t, _, on| nav(ui, t, false, on)),
     ("Page, showing", |ui, t, _, on| nav(ui, t, true, on)),
     ("Row, off", |ui, t, _, on| {
@@ -192,6 +227,8 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
     for (i, (kind, draw)) in CONTROLS.into_iter().enumerate() {
         let height = if kind.starts_with("Full") || kind == "Upright slider" {
             FULL_ROW + GAP_S
+        } else if kind.starts_with("Key") {
+            KEY_CELL
         } else {
             CELL_HEIGHT
         };
@@ -201,11 +238,11 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
                 let size = Vec2::new(t.px(CELL), t.px(height));
                 let (place, _) = ui.allocate_exact_size(size, Sense::hover());
                 let missing = match state {
-                    State::Disabled => ["Field", "Floating", "Upright"]
+                    State::Disabled => ["Field", "Floating", "Upright", "Pill"]
                         .iter()
                         .any(|k| kind.starts_with(k)),
                     State::Focused => {
-                        let kinds = ["Floating", "Upright", "Seek", "Tile"];
+                        let kinds = ["Floating", "Upright", "Seek", "Tile", "Key"];
                         kinds.iter().any(|k| kind.starts_with(k))
                     }
                     _ => false,

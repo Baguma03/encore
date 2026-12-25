@@ -119,8 +119,8 @@ Encore starts fullscreen. `Esc` or `q` quits, `f` toggles fullscreen and `?` sho
 | `?`                                   | Show/hide the keyboard shortcuts overlay                                                               |
 | `Esc` / `q`                           | Quit (`Esc` closes the shortcuts overlay first when it is open; `q` always quits)                      |
 
-### Keyboard shortcuts overlay
-`?` opens a "Keyboard shortcuts" cheatsheet over a dimmed backdrop: a dark card with the keys grouped into Playback, Lyrics, Display, Export and App across three columns, each key drawn as an outlined monospace key cap beside its description, with alternative keys separated by a `/` and the keys of a combination joined by a `+`. Press `?` again, press `Esc`, click the × in the card's corner, or click outside the card to close it; the click does not toggle play/pause. Other keys keep working while it is open. While the export panel or the lyrics manager is open, `?` does nothing.
+### The Shortcuts page
+`?` opens the Shortcuts page: a drawn keyboard on which every key that Encore uses is a raised cap with an icon and a word for what it does. Point at a key and it lights up, and the line below says in full what it does, with `Shift` too. The groups below the keyboard (Playback, Display, Lyrics, Export and App) light up their keys while you point at them; a click keeps a group lit until the next click on it. Where the window is too narrow for words the keys have icons alone and the full list stands below them, and in a small window there is only the list. Press `?` again, press `Esc` or click outside the panels to close the window; that click does not toggle play/pause. Other keys keep working while the page is open. While the export panel or the lyrics manager is open, `?` does nothing.
 
 ## Documentation
 - [Layouts and appearance](docs/layouts.md): the layouts, album colours, up next, moving backdrop and backgrounds
