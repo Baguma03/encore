@@ -111,7 +111,7 @@ fn groups(env: &Env<'_>, window: Vec2, fps: f32) -> [Group; 3] {
     .map(|(title, facts)| Group { title, facts })
 }
 
-/// What the page is about, as large as a song and its artist on the Now playing page.
+/// What the page is about, as large as a song and its artist on the Home page.
 fn name(ui: &mut Ui, t: &PanelTheme) {
     let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
     let name = RichText::new("Encore").font(lead_font(t)).color(t.heading);

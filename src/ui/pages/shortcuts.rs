@@ -12,8 +12,8 @@ const ROW: f32 = 30.0;
 /// Width of the keys, and the room that the descriptions beside them need.
 const KEYS: f32 = 124.0;
 const DESCRIPTIONS: f32 = 198.0;
-/// Room between two columns, that between the texts of two cards side by side.
-const COLUMN_GAP: f32 = 3.0 * GAP_L;
+/// Room between two columns.
+const COLUMN_GAP: f32 = 2.0 * GAP_L;
 
 /// What triggers a shortcut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

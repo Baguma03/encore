@@ -1,15 +1,14 @@
-//! The Now playing page: the song with its cover, what comes next, and how the player goes on.
+//! The Home page: the song with its cover, and what comes next.
 
 use egui::emath::GuiRounding;
 use egui::{Align, Align2, Layout, Sense, Ui, UiBuilder, Vec2};
 
 use super::{Choice, Env, Page};
 use crate::config::Source;
-use crate::player::{Command, Origin, PlayerState, SongInfo};
+use crate::player::{Origin, PlayerState, SongInfo};
 use crate::ui::kit::{
-    body_font, card, card_with, control_font, empty_state, heading, lead_font, lead_line_font,
-    muted, paint_large_cover, paint_thumb, setting_row, settings as rows, small_font, switch_row,
-    Clamped, Icon, RowsAt, Setting, GAP_L, GAP_M, GAP_S, GAP_XL,
+    body_font, card, control_font, empty_state, heading, lead_font, lead_line_font, muted,
+    paint_large_cover, paint_thumb, small_font, Clamped, Icon, RowsAt, GAP_L, GAP_M, GAP_S, GAP_XL,
 };
 use crate::ui::panel_theme::PanelTheme;
 
@@ -17,14 +16,10 @@ use crate::ui::panel_theme::PanelTheme;
 const COVER_SHARE: f32 = 0.64;
 /// Least side of the cover, however low the page is.
 const MIN_COVER: f32 = 176.0;
-/// Side of the cover from which on the player's settings fit beside it, below the song.
-const ROWS_BESIDE: f32 = 360.0;
 /// The page is a poster, with the cover above the song, where that cover has at least this side and
 /// the song beside it would leave at least this height empty.
 const POSTER_COVER: f32 = 300.0;
 const POSTER_EMPTY: f32 = 80.0;
-/// Width of the page from which on the cards at the end of a poster are side by side.
-const CARDS_IN_LINE: f32 = 560.0;
 /// Side of the next song's cover.
 const THUMB: f32 = 44.0;
 /// Between the next song's title and its artist.
@@ -110,19 +105,17 @@ pub fn show(
     let next = next.as_ref();
     let plan = Beside::fitting(ui, t, next, height, columns);
     let poster_plan = Poster::fitting(ui, t, song, next, height);
-    let command = match poster_plan.filter(|_| plan.empty >= t.px(POSTER_EMPTY)) {
+    match poster_plan.filter(|_| plan.empty >= t.px(POSTER_EMPTY)) {
         Some(plan) => poster(ui, t, env, next, plan),
         None => beside(ui, t, env, song, next, &plan, columns),
-    };
-    command.map(Choice::Playback)
+    }
+    None
 }
 
 /// The page with the song beside its cover.
 struct Beside {
     /// Side of the cover.
     side: f32,
-    /// The player's settings are beside the cover too.
-    rows: bool,
     /// Height that the page leaves empty at its end.
     empty: f32,
 }
@@ -142,12 +135,9 @@ impl Beside {
         let room = height - next.map_or(0.0, |_| next_height(ui, t) + gap);
         let share = COVER_SHARE * ui.available_width();
         let side = share.min(room).max(t.px(MIN_COVER)).floor();
-        let rows = columns > 1 || side >= t.px(ROWS_BESIDE);
-        let below = if rows { 0.0 } else { player_height(t) + gap };
         Self {
             side,
-            rows,
-            empty: room - side - below,
+            empty: room - side,
         }
     }
 }
@@ -161,34 +151,21 @@ fn beside(
     next: Option<&Next<'_>>,
     plan: &Beside,
     columns: usize,
-) -> Option<Command> {
+) {
     let gap = t.px(GAP_M);
-    let rows_beside = plan.rows;
-    let mut command = None;
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = t.px(if rows_beside { GAP_XL } else { GAP_L });
+        ui.spacing_mut().item_spacing.x = t.px(if columns > 1 { GAP_XL } else { GAP_L });
         let (cover, _) = ui.allocate_exact_size(Vec2::splat(plan.side), Sense::hover());
         paint_large_cover(ui.painter(), t, cover, &env.art);
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             texts(ui, t, texts_of(ui, t, song, Align::Min));
-            // What follows ends level with the cover.
-            let next = next.filter(|_| columns > 1);
-            let mut least = 0.0;
-            if next.is_some() {
-                least += next_height(ui, t) + gap;
-            }
-            if rows_beside {
-                least += player_height(t);
-            }
-            let top = ui.next_widget_position().y;
-            ui.add_space((cover.bottom() - least - top).max(gap));
-            if let Some(next) = next {
+            if let Some(next) = next.filter(|_| columns > 1) {
+                // It ends level with the cover.
                 let height = next_height(ui, t);
+                let top = ui.next_widget_position().y;
+                ui.add_space((cover.bottom() - height - top).max(gap));
                 up_next(ui, t, env, next, height);
-            }
-            if rows_beside {
-                command = player(ui, t, env.player);
             }
         });
     });
@@ -196,21 +173,16 @@ fn beside(
         let height = next_height(ui, t);
         up_next(ui, t, env, next, height);
     }
-    if !rows_beside {
-        command = player(ui, t, env.player);
-    }
-    command
 }
 
-/// The page as a poster: the cover above the song, and the cards at its end.
+/// The page as a poster: the cover above the song, and what comes next at its end.
 struct Poster<'a> {
     /// Height of the page, and the side of the cover.
     height: f32,
     side: f32,
     texts: Vec<Clamped<'a>>,
-    /// Height of the cards, and whether they are side by side.
-    cards: f32,
-    in_line: bool,
+    /// Height of the card at its end, or 0 without one.
+    card: f32,
 }
 
 impl<'a> Poster<'a> {
@@ -223,35 +195,21 @@ impl<'a> Poster<'a> {
         height: f32,
     ) -> Option<Self> {
         let width = ui.available_width();
-        let gap = t.px(GAP_M);
-        let in_line = width >= t.px(CARDS_IN_LINE);
-        let player = player_height(t);
-        let cards = match next.map(|_| next_height(ui, t)) {
-            Some(next) if in_line => next.max(player),
-            Some(next) => next + gap + player,
-            None => player,
-        };
+        let card = next.map_or(0.0, |_| next_height(ui, t));
         let texts = texts_of(ui, t, song, Align::Center);
-        let room = height - texts_height(t, &texts) - cards - 2.0 * t.px(GAP_XL);
+        let room = height - texts_height(t, &texts) - card - 2.0 * t.px(GAP_XL);
         let side = width.min(room).floor();
         (side >= t.px(POSTER_COVER)).then_some(Self {
             height,
             side,
             texts,
-            cards,
-            in_line,
+            card,
         })
     }
 }
 
 /// Draws the page as the poster `plan`.
-fn poster(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    env: &Env<'_>,
-    next: Option<&Next<'_>>,
-    plan: Poster<'_>,
-) -> Option<Command> {
+fn poster(ui: &mut Ui, t: &PanelTheme, env: &Env<'_>, next: Option<&Next<'_>>, plan: Poster<'_>) {
     let size = Vec2::new(ui.available_width(), plan.height);
     let (page, _) = ui.allocate_exact_size(size, Sense::hover());
     let cover = Align2::CENTER_TOP
@@ -264,20 +222,10 @@ fn poster(
     let mut middle = ui.new_child(UiBuilder::new().max_rect(below).layout(layout));
     texts(&mut middle, t, plan.texts);
 
-    let cards = page.with_min_y((page.bottom() - plan.cards).round_ui());
-    let mut ui = ui.new_child(UiBuilder::new().max_rect(cards));
-    let Some(next) = next else {
-        return player(&mut ui, t, env.player);
-    };
-    if plan.in_line {
-        ui.columns_const(|[left, right]| {
-            up_next(left, t, env, next, plan.cards);
-            player(right, t, env.player)
-        })
-    } else {
-        let height = next_height(&ui, t);
-        up_next(&mut ui, t, env, next, height);
-        player(&mut ui, t, env.player)
+    if let Some(next) = next {
+        let card = page.with_min_y((page.bottom() - plan.card).round_ui());
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(card));
+        up_next(&mut ui, t, env, next, plan.card);
     }
 }
 
@@ -362,50 +310,4 @@ fn up_next(ui: &mut Ui, t: &PanelTheme, env: &Env<'_>, next: &Next<'_>, height: 
             line.show(&mut ui);
         }
     });
-}
-
-/// What the player does at the end of a song: the settings, whether each is on, and what turns it.
-fn player_rows(player: &PlayerState) -> [(Setting<'static>, bool, Command); 2] {
-    [
-        (
-            Setting::compact(Icon::Shuffle, "Shuffle"),
-            player.random,
-            Command::ToggleRandom,
-        ),
-        (
-            Setting::compact(Icon::Repeat, "Repeat"),
-            player.repeat,
-            Command::ToggleRepeat,
-        ),
-    ]
-}
-
-const PLAYER: Setting<'static> = Setting::compact(Icon::Audio, "Player");
-
-/// Height of the card of [`player`].
-fn player_height(t: &PanelTheme) -> f32 {
-    RowsAt::Both.room(t) + 3.0 * PLAYER.height(t)
-}
-
-/// The player followed, and its settings.
-fn player(ui: &mut Ui, t: &PanelTheme, state: &PlayerState) -> Option<Command> {
-    card_with(ui, t, RowsAt::Both, None, |ui| {
-        rows(ui, |ui| {
-            let name = state.source.as_deref().map(player_name).unwrap_or_default();
-            let half = (ui.available_width() / 2.0).floor();
-            setting_row(ui, t, &PLAYER, half, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let name = egui::RichText::new(name).font(body_font(t)).color(t.body);
-                    ui.add(egui::Label::new(name).truncate());
-                });
-            });
-            let mut command = None;
-            for (setting, on, toggles) in player_rows(state) {
-                if switch_row(ui, t, &setting, on).clicked() {
-                    command = Some(toggles);
-                }
-            }
-            command
-        })
-    })
 }

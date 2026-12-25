@@ -21,7 +21,6 @@ use super::kit::{
 };
 use super::panel_theme::PanelTheme;
 use super::widgets::{ease, lerp};
-use super::window::STRIP_HEIGHT;
 
 /// Width of a notification.
 const WIDTH: f32 = 320.0;
@@ -100,8 +99,9 @@ pub enum Clicked {
 #[derive(Default)]
 pub struct Toasts {
     items: Vec<Toast>,
-    /// The app window that the toasts were last above, which they fade out over as it closes.
-    window: Option<Rect>,
+    /// The page of the app window that the toasts were last above, which they fade out over as the
+    /// window closes.
+    page: Option<Rect>,
 }
 
 impl Toasts {
@@ -121,22 +121,22 @@ impl Toasts {
     }
 
     /// Draws the toasts and `progress` in the colours and at the scale of `theme`, above the app
-    /// window over `window` while that is open, and returns what was clicked.
+    /// window while that is open, with its page over `page`, and returns what was clicked.
     pub fn show(
         &mut self,
         ctx: &Context,
         theme: &PanelTheme,
-        window: Option<Rect>,
+        page: Option<Rect>,
         progress: Option<&Progress>,
     ) -> Option<Clicked> {
-        theme.scope(ctx, || self.show_themed(ctx, theme, window, progress))
+        theme.scope(ctx, || self.show_themed(ctx, theme, page, progress))
     }
 
     fn show_themed(
         &mut self,
         ctx: &Context,
         t: &PanelTheme,
-        window: Option<Rect>,
+        page: Option<Rect>,
         progress: Option<&Progress>,
     ) -> Option<Clicked> {
         let now = ctx.input(|i| i.time);
@@ -144,10 +144,10 @@ impl Toasts {
             item.shown_at
                 .is_none_or(|at| now - at < item.ttl.as_secs_f64())
         });
-        self.window = window.or(self.window);
+        self.page = page.or(self.page);
         // Followed without toasts too, so that the first one starts in its place.
-        let moved = ctx.animate_bool_with_time(Id::unique("toasts-moved"), window.is_some(), MOVE);
-        let above = self.window.filter(|_| moved > 0.5);
+        let moved = ctx.animate_bool_with_time(Id::unique("toasts-moved"), page.is_some(), MOVE);
+        let above = self.page.filter(|_| moved > 0.5);
 
         // The nearest to the edge first: the progress, then the newest.
         let progress = progress.map(|p| Card::progress(ctx, t, p));
@@ -195,33 +195,27 @@ impl Toasts {
 }
 
 /// Where notifications of these `heights` are on `screen`, the one nearest to the edge first: up
-/// from the bottom-right corner, or down from the top while the app window over `window` is open.
-/// They lie beside a window that is docked at a side, where that leaves them room. Else they lie
-/// above it, or over its header up to the button that closes it, and never on its playback strip.
-/// Those that find no room are left out, but never the first.
-fn stack(heights: &[f32], screen: Rect, window: Option<Rect>, t: &PanelTheme) -> Vec<Rect> {
+/// from the bottom-right corner, or down from the top centre while the app window is open, with its
+/// page over `page`. Where the window leaves them no room above it they lie over the top of the
+/// page, and never on the controls below it. Those that find no room are left out, but never the
+/// first.
+fn stack(heights: &[f32], screen: Rect, page: Option<Rect>, t: &PanelTheme) -> Vec<Rect> {
     let gap = t.px(GAP_M);
     let width = t.px(WIDTH);
     let far = t.px(GAP_XL);
-    let whole = screen.height() - 2.0 * far;
-    let middle = |part: Rect| part.center().x - width / 2.0;
     // Their left edge, the room between the edge and the first, and the height that all have.
-    let (left, margin, room) = match window {
-        None => (screen.right() - far - width, far, whole),
-        Some(window) => match beside(screen, window) {
-            Some(free) if free.width() >= width + 2.0 * far => (middle(free), far, whole),
-            _ => {
-                let above = window.top() - screen.top() >= t.px(ROOM_ABOVE);
-                let (left, margin) = if above {
-                    (middle(screen), far)
-                } else {
-                    let close = window.right() - t.px(GAP_L + CONTROL_HEIGHT);
-                    (close - width, t.px(GAP_S))
-                };
-                let end = window.bottom() - t.px(STRIP_HEIGHT + GAP_S);
-                (left, margin, end - screen.top() - margin)
-            }
-        },
+    let (left, margin, room) = match page {
+        None => {
+            let left = screen.right() - far - width;
+            (left, far, screen.height() - 2.0 * far)
+        }
+        Some(page) => {
+            let above = page.top() - screen.top() >= t.px(ROOM_ABOVE);
+            let margin = if above { far } else { t.px(GAP_S) };
+            let end = page.bottom() - t.px(GAP_S);
+            let left = screen.center().x - width / 2.0;
+            (left, margin, end - screen.top() - margin)
+        }
     };
     let mut used = 0.0;
     let mut places = vec![];
@@ -229,7 +223,7 @@ fn stack(heights: &[f32], screen: Rect, window: Option<Rect>, t: &PanelTheme) ->
         if !places.is_empty() && used + height > room {
             break;
         }
-        let top = if window.is_some() {
+        let top = if page.is_some() {
             screen.top() + margin + used
         } else {
             screen.bottom() - margin - used - height
@@ -239,19 +233,6 @@ fn stack(heights: &[f32], screen: Rect, window: Option<Rect>, t: &PanelTheme) ->
         used += height + gap;
     }
     places
-}
-
-/// The larger part of `screen` beside `window`, or `None` when that is in the middle.
-fn beside(screen: Rect, window: Rect) -> Option<Rect> {
-    let left = window.left() - screen.left();
-    let right = screen.right() - window.right();
-    if (left - right).abs() <= 1.0 {
-        None
-    } else if left > right {
-        Some(screen.with_max_x(window.left()))
-    } else {
-        Some(screen.with_min_x(window.right()))
-    }
 }
 
 /// What a card is for.
@@ -408,7 +389,7 @@ pub fn open_on_desktop(target: impl AsRef<OsStr>) {
 mod tests {
     use egui::{Event, PointerButton, RawInput};
 
-    use super::super::window::{placement, Dock, Prefer};
+    use super::super::window::{placement, Placement};
     use super::*;
 
     const SCREENS: [[f32; 2]; 6] = [
@@ -426,15 +407,9 @@ mod tests {
     }
 
     /// The app window when Encore's own has the size `screen`.
-    fn app_window(screen: Vec2) -> Rect {
+    fn app_window(screen: Vec2) -> Placement {
         let t = PanelTheme::new(None, false, screen);
-        placement(whole(screen), t.scale, false, Prefer::default()).rect
-    }
-
-    /// The end of the header of `window`, with the button that closes it.
-    fn close_button(window: Rect, t: &PanelTheme) -> Rect {
-        let size = Vec2::new(t.px(GAP_L + CONTROL_HEIGHT), t.px(56.0));
-        egui::Align2::RIGHT_TOP.align_size_within_rect(size, window)
+        placement(whole(screen), t.scale)
     }
 
     /// Toasts in an egui context without a screen.
@@ -445,7 +420,7 @@ mod tests {
         time: f64,
         toasts: Toasts,
         progress: Option<Progress>,
-        window: Option<Rect>,
+        page: Option<Rect>,
         clicked: Option<Clicked>,
     }
 
@@ -461,7 +436,7 @@ mod tests {
                 time: 0.0,
                 toasts: Toasts::default(),
                 progress: None,
-                window: None,
+                page: None,
                 clicked: None,
             }
         }
@@ -487,7 +462,7 @@ mod tests {
             let mut output = self.ctx.run_ui(input, |ui| {
                 let ctx = ui.ctx().clone();
                 let progress = self.progress.as_ref();
-                self.clicked = self.toasts.show(&ctx, &self.t, self.window, progress);
+                self.clicked = self.toasts.show(&ctx, &self.t, self.page, progress);
             });
             output.textures_delta.clear();
             let mut cards = vec![];
@@ -555,24 +530,22 @@ mod tests {
     }
 
     #[test]
-    fn toasts_are_at_the_top_and_leave_the_foot_of_an_open_window_free() {
-        for screen in SCREENS {
-            for count in [1, 2, 3, 6, 12] {
+    fn toasts_are_at_the_top_centre_and_clear_of_the_controls_with_the_window_open() {
+        let sizes = SCREENS.into_iter().chain([[860.0, 998.0], [981.0, 998.0]]);
+        for screen in sizes {
+            for count in [1, 2, 3, 6, 12, 30] {
                 let mut b = Bench::new(screen).exporting();
                 let window = app_window(b.screen);
-                b.window = Some(window);
+                b.page = Some(window.page);
                 b.push(count - 1);
                 let cards = b.settled();
-                let foot = window.bottom() - b.t.px(STRIP_HEIGHT);
-                // In the middle above the window, or over its header, as far as its button.
-                let middle = if window.top() >= b.t.px(ROOM_ABOVE) {
-                    b.screen.x / 2.0
-                } else {
-                    window.right() - b.t.px(GAP_L + CONTROL_HEIGHT + WIDTH / 2.0)
-                };
+                let end = window.page.bottom();
                 for card in &cards {
-                    assert!((card.center().x - middle).abs() < 0.6, "{card:?}");
-                    assert!(card.bottom() <= foot, "{screen:?} {count} {card:?}");
+                    let off = card.center().x - b.screen.x / 2.0;
+                    assert!(off.abs() < 0.6, "{card:?}");
+                    assert!(card.bottom() <= end, "{screen:?} {count} {card:?}");
+                    assert!(card.bottom() < window.controls.top(), "{card:?}");
+                    assert!(!card.intersects(window.sidebar), "{card:?}");
                     assert!(whole(b.screen).contains_rect(*card), "{card:?}");
                 }
                 for pair in cards.windows(2) {
@@ -580,96 +553,10 @@ mod tests {
                     assert!((gap - b.t.px(GAP_M)).abs() < 0.2, "{pair:?}");
                 }
                 // Only those that find no room are missing.
-                let next = cards[cards.len() - 1].bottom() + b.t.px(GAP_M) + cards[0].height();
-                assert!(cards.len() == count || next + b.t.px(GAP_S) > foot - 1.0);
+                let last = cards[cards.len() - 1];
+                let next = last.bottom() + b.t.px(GAP_M) + last.height();
+                assert!(cards.len() == count || next + b.t.px(GAP_S) > end - 1.0);
                 assert!(cards.len() >= count.min(2), "{screen:?} {count}");
-            }
-        }
-    }
-
-    #[test]
-    fn toasts_are_beside_a_window_docked_at_a_side() {
-        let mut beside = 0;
-        for screen in SCREENS {
-            for right in [false, true] {
-                let mut b = Bench::new(screen).exporting();
-                let prefer = Prefer {
-                    right,
-                    bottom: false,
-                };
-                let place = placement(whole(b.screen), b.t.scale, true, prefer);
-                let window = place.rect;
-                b.window = Some(window);
-                b.push(2);
-                let cards = b.settled();
-                let free = match place.dock {
-                    Some(Dock::Left) => window.right()..=b.screen.x,
-                    Some(Dock::Right) => 0.0..=window.left(),
-                    // It takes the whole width: they are where they are with it in the middle.
-                    _ => {
-                        assert!(cards.iter().all(|card| card.intersects(window)));
-                        continue;
-                    }
-                };
-                beside += 1;
-                let middle = (free.start() + free.end()) / 2.0;
-                assert_eq!(cards.len(), 3);
-                assert_eq!(cards[0].top(), b.t.px(GAP_XL), "{screen:?}");
-                for card in &cards {
-                    assert!(
-                        (card.center().x - middle).abs() < 0.6,
-                        "{screen:?} {card:?}"
-                    );
-                    assert!(free.contains(&(card.left() - b.t.px(GAP_XL))));
-                    assert!(free.contains(&(card.right() + b.t.px(GAP_XL))));
-                }
-            }
-        }
-        // 1280x720, 1920x1080 and 3840x2160, at both sides.
-        assert_eq!(beside, 6);
-    }
-
-    #[test]
-    fn toasts_need_enough_room_beside_the_window() {
-        let t = PanelTheme::default();
-        let screen = whole(Vec2::new(1280.0, 720.0));
-        let left = |window: Rect| stack(&[60.0], screen, Some(window), &t)[0].left();
-        let width = WIDTH + 2.0 * GAP_XL;
-        let edge = |free: f32| screen.shrink(GAP_XL).with_max_x(screen.right() - free);
-        assert_eq!(left(edge(width)), screen.right() - width + GAP_XL);
-        let over = edge(width - 1.0);
-        assert_eq!(
-            left(over),
-            over.right() - GAP_L - CONTROL_HEIGHT - WIDTH,
-            "over the header"
-        );
-        // One in the middle leaves the same at both sides, however much that is.
-        for shrink in [40.0, 400.0] {
-            let window = screen.shrink2(Vec2::new(shrink, 100.0));
-            for off in [-0.5, 0.0, 0.5] {
-                let window = window.translate(Vec2::new(off, 0.0));
-                assert_eq!(left(window), screen.center().x - WIDTH / 2.0);
-            }
-        }
-    }
-
-    #[test]
-    fn toasts_never_lie_on_the_close_button_or_the_strip() {
-        for screen in SCREENS.into_iter().chain([[860.0, 998.0], [981.0, 998.0]]) {
-            for i in 0..8 {
-                let (docked, right, bottom) = (i & 1 > 0, i & 2 > 0, i & 4 > 0);
-                let t = PanelTheme::new(None, false, screen.into());
-                let screen = whole(screen.into());
-                let window = placement(screen, t.scale, docked, Prefer { right, bottom }).rect;
-                let strip = window.with_min_y(window.bottom() - t.px(STRIP_HEIGHT));
-                let heights = [t.px(60.0); 30];
-                for card in stack(&heights, screen, Some(window), &t) {
-                    for part in [close_button(window, &t), strip] {
-                        let shared = card.intersect(part);
-                        assert!(!shared.is_positive(), "{screen} {i} {card:?} {part:?}");
-                    }
-                    assert!(screen.contains_rect(card), "{screen} {i} {card:?}");
-                }
             }
         }
     }
@@ -679,14 +566,20 @@ mod tests {
         for screen in SCREENS {
             let mut b = Bench::new(screen);
             let window = app_window(b.screen);
-            b.window = Some(window);
+            b.page = Some(window.page);
             b.toasts.push(Toast::new("Display font: Figtree", LONG));
             let card = b.settled()[0];
             if screen[1] >= 1080.0 {
-                assert!(card.bottom() + b.t.px(GAP_S) <= window.top(), "{screen:?}");
+                assert!(
+                    card.bottom() + b.t.px(GAP_S) <= window.page.top(),
+                    "{screen:?}"
+                );
             } else {
-                // Else it reaches no further than the header.
-                assert!(card.bottom() < window.top() + b.t.px(56.0), "{screen:?}");
+                // Else it covers no more than the first line of the page.
+                assert!(
+                    card.bottom() < window.page.top() + b.t.px(56.0),
+                    "{screen:?}"
+                );
             }
         }
     }
@@ -694,7 +587,7 @@ mod tests {
     #[test]
     fn a_toast_without_room_waits_until_there_is_some() {
         let mut b = Bench::new([640.0, 480.0]);
-        b.window = Some(app_window(b.screen));
+        b.page = Some(app_window(b.screen).page);
         b.push(8);
         let fit = b.settled().len();
         assert!((2..8).contains(&fit), "{fit}");
@@ -710,19 +603,16 @@ mod tests {
     }
 
     #[test]
-    fn long_texts_leave_the_foot_of_the_window_free() {
+    fn long_texts_leave_the_controls_free() {
         let mut b = Bench::new([640.0, 480.0]).exporting();
         let window = app_window(b.screen);
-        b.window = Some(window);
+        b.page = Some(window.page);
         let text = "The encoder stopped before the end of the clip. ".repeat(40);
         let toast = Toast::new(text.clone(), LONG).warning(Some(text));
         b.toasts.push(toast);
         let cards = b.settled();
         assert_eq!(cards.len(), 2);
-        assert!(
-            cards[1].bottom() <= window.bottom() - STRIP_HEIGHT,
-            "{cards:?}"
-        );
+        assert!(cards[1].bottom() < window.controls.top(), "{cards:?}");
     }
 
     #[test]
@@ -730,11 +620,11 @@ mod tests {
         let mut b = Bench::new([1920.0, 1080.0]);
         b.push(1);
         let corner = b.settled()[0];
-        let window = Some(app_window(b.screen));
-        b.window = window;
+        let page = Some(app_window(b.screen).page);
+        b.page = page;
         let above = b.settled()[0];
         for (opens, from, to) in [(false, above, corner), (true, corner, above)] {
-            b.window = window.filter(|_| opens);
+            b.page = page.filter(|_| opens);
             let frames: Vec<_> = (0..12).map(|_| b.frame(vec![])[0]).collect();
             let moved = frames.iter().position(|(card, _)| *card != from);
             let moved = moved.expect("it moves");
@@ -752,7 +642,7 @@ mod tests {
     fn the_first_toast_starts_in_its_place() {
         let mut b = Bench::new([1920.0, 1080.0]);
         assert!(b.settled().is_empty());
-        b.window = Some(app_window(b.screen));
+        b.page = Some(app_window(b.screen).page);
         assert!(b.settled().is_empty());
         b.push(1);
         for _ in 0..12 {

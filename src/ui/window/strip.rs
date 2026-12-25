@@ -1,5 +1,5 @@
-//! The playback strip across the bottom of the app window: the song, the transport and a seek bar,
-//! the same on every page.
+//! The controls of the app window: a floating bar with the song, the transport and a seek bar, the
+//! same on every page.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,40 +11,34 @@ use egui::{Align2, Color32, FontId, Galley, Pos2, Rect, Sense, Ui, Vec2};
 use crate::art::ArtTextures;
 use crate::player::{Command, PlayState, PlayerState};
 use crate::ui::kit::{
-    control_font, icon_button, paint_cover, play_button, seek_bar, small_font, text_button, Icon,
-    TimeText, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL, ICON,
+    control_font, icon_button, paint_cover, play_button, seek_bar, small_font, Icon, TimeText,
+    CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S, GAP_XL,
 };
 use crate::ui::panel_theme::PanelTheme;
-use crate::ui::{clamp_seek, fmt_time, seek_target, SEEK_STEP, SYNC_STEP};
+use crate::ui::{clamp_seek, fmt_time};
 
-pub const HEIGHT: f32 = 56.0;
-/// Widths of the strip from which on it has the title and artist, the cover, and the buttons that
-/// seek by a step.
-const TITLE_FROM: f32 = 723.0;
-const COVER_FROM: f32 = 567.0;
-const STEPS_FROM: f32 = 515.0;
+/// The most width of the bar.
+pub const WIDTH: f32 = 840.0;
 /// Side of the cover, and of the play button.
 const COVER: f32 = 40.0;
 const PLAY: f32 = 40.0;
-/// The least and the most width of the title and artist, and the share that they take of what a
-/// strip has beyond [`TITLE_FROM`]. The seek bar has the rest.
+/// The least width of the title and artist, without which they go.
 const TITLE: f32 = 140.0;
-const WIDE_TITLE: f32 = 280.0;
-const TITLE_SHARE: f32 = 0.4;
-/// Width of a button that seeks by a step.
-const STEP: f32 = 40.0;
-/// Height of such a button.
-const STEP_HEIGHT: f32 = 26.0;
 /// Between the title and the artist.
 const LINE_GAP: f32 = 1.0;
+/// The times are below the seek bar when it would be shorter than this between them.
+const BAR: f32 = 120.0;
 /// The seek bar goes, and the times with it, when it would be shorter than this.
 const MIN_BAR: f32 = 40.0;
+/// How far the seek bar is above the middle, and the times below it, where they are below it.
+const BAR_RISE: f32 = 8.0;
+const TIMES_DROP: f32 = 12.0;
 /// What the elapsed time has room for; longer songs take more.
 const TIME: &str = "00:00";
 const NO_TIME: &str = "-:--";
 const NOTHING: &str = "Nothing is playing";
 
-/// What the strip shows besides the player's state.
+/// What the bar shows besides the player's state.
 #[derive(Clone, Copy, Default)]
 pub struct Playing<'a> {
     /// Where the song is.
@@ -53,76 +47,84 @@ pub struct Playing<'a> {
     pub cover: Option<&'a ArtTextures>,
 }
 
-/// Where the parts of the strip are.
+/// Where the parts of the bar are.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Places {
     cover: Option<Rect>,
     title: Option<Rect>,
+    shuffle: Rect,
     previous: Rect,
     play: Rect,
     next: Rect,
-    /// Back and forward.
-    steps: Option<[Rect; 2]>,
+    repeat: Rect,
     /// The elapsed time, the seek bar and the length.
     seek: Option<[Rect; 3]>,
 }
 
 impl Places {
-    /// The parts that fit a strip over `rect`, whose times are as wide as `times`. In the `sync`
-    /// mode the buttons that seek by a step are always there.
-    fn of(rect: Rect, t: &PanelTheme, sync: bool, times: [f32; 2]) -> Self {
-        let from = |width: f32| rect.width() >= t.px(width);
-        let mut left = rect.left() + t.px(GAP_XL);
-        if !from(COVER_FROM) {
-            // The icon of the first button, not its unseen edge, is level with the page.
-            left -= t.px((CONTROL_HEIGHT - ICON) / 2.0);
-        }
-        let mut take = |width: f32, height: f32, gap: f32| {
-            let corner = Pos2::new(left, rect.center().y - height / 2.0).round_ui();
-            left += width + t.px(gap);
-            Rect::from_min_size(corner, Vec2::new(width, height))
+    /// The parts that fit a bar over `rect`, whose times are as wide as `times`. The play button is
+    /// in its middle, with the song on the left and the seek bar on the right.
+    fn of(rect: Rect, t: &PanelTheme, times: [f32; 2]) -> Self {
+        let middle = rect.center();
+        let at = |x: f32, width: f32, height: f32| {
+            Rect::from_center_size(Pos2::new(x, middle.y), Vec2::new(width, height)).round_ui()
         };
-        let (cover, play, side) = (t.px(COVER), t.px(PLAY), t.px(CONTROL_HEIGHT));
-        let cover = from(COVER_FROM).then(|| take(cover, cover, GAP_M));
-        let title = from(TITLE_FROM).then(|| {
-            let more = TITLE_SHARE * (rect.width() - t.px(TITLE_FROM));
-            let width = (t.px(TITLE) + more).min(t.px(WIDE_TITLE)).floor();
-            take(width, t.px(COVER), GAP_L)
-        });
-        let previous = take(side, side, GAP_S);
-        let play = take(play, play, GAP_S);
-        let next = take(side, side, GAP_M);
-        let steps = (sync || from(STEPS_FROM)).then(|| {
-            let (width, height) = (t.px(STEP), t.px(STEP_HEIGHT));
-            [take(width, height, GAP_S), take(width, height, GAP_M)]
-        });
-        let [elapsed, length] = times;
-        let elapsed = take(elapsed, side, GAP_M);
-        let end = rect.right() - t.px(GAP_XL);
-        let bar = end - length - t.px(GAP_M) - (elapsed.right() + t.px(GAP_M));
-        let seek = (bar >= t.px(MIN_BAR))
-            .then(|| [elapsed, take(bar, side, GAP_M), take(length, side, 0.0)]);
+        let (side, gap) = (t.px(CONTROL_HEIGHT), t.px(GAP_S));
+        let near = t.px(PLAY) / 2.0 + gap + side / 2.0;
+        let far = near + side + gap;
+        let button = |off: f32| at(middle.x + off, side, side);
+        let (shuffle, repeat) = (button(-far), button(far));
+
+        let end = shuffle.left() - t.px(GAP_L);
+        let cover = t.px(COVER);
+        let cover = at(rect.left() + t.px(GAP_M) + cover / 2.0, cover, cover);
+        let title = cover
+            .with_min_x(cover.right() + t.px(GAP_M))
+            .with_max_x(end);
         Self {
-            cover,
-            title,
-            previous,
-            play,
-            next,
-            steps,
-            seek,
+            cover: (cover.right() <= end).then_some(cover),
+            title: (title.width() >= t.px(TITLE)).then_some(title),
+            shuffle,
+            previous: button(-near),
+            play: at(middle.x, t.px(PLAY), t.px(PLAY)),
+            next: button(near),
+            repeat,
+            seek: Self::seek(
+                repeat
+                    .with_min_x(repeat.right() + t.px(GAP_L))
+                    .with_max_x(rect.right() - t.px(GAP_XL)),
+                t,
+                times,
+            ),
         }
+    }
+
+    /// The seek bar in `room` with a time at each end, or below it where that leaves it too short.
+    fn seek(room: Rect, t: &PanelTheme, times: [f32; 2]) -> Option<[Rect; 3]> {
+        let [elapsed, length] = times;
+        let elapsed = room.with_max_x(room.left() + elapsed);
+        let length = room.with_min_x(room.right() - length);
+        let gap = t.px(GAP_M);
+        let bar = room
+            .with_min_x(elapsed.right() + gap)
+            .with_max_x(length.left() - gap);
+        if bar.width() >= t.px(BAR) {
+            return Some([elapsed, bar, length]);
+        }
+        let below = Vec2::new(0.0, t.px(TIMES_DROP));
+        let bar = room.translate(Vec2::new(0.0, -t.px(BAR_RISE)));
+        let times_fit = elapsed.right() + gap <= length.left();
+        (bar.width() >= t.px(MIN_BAR) && times_fit)
+            .then(|| [elapsed.translate(below), bar, length.translate(below)])
     }
 }
 
-/// Draws the strip over the whole of `ui` and returns what it asks of the player. Its two buttons
-/// for a step seek by [`SEEK_STEP`], or in the `sync` mode, where the lyrics take the keys for the
-/// song, by [`SYNC_STEP`].
+/// Draws the bar over the whole of `ui` and returns what it asks of the player.
 pub fn show(
     ui: &mut Ui,
     t: &PanelTheme,
     player: &PlayerState,
     playing: &Playing<'_>,
-    sync: bool,
 ) -> Option<Command> {
     let song = player.current.as_ref();
     let live = song.is_some();
@@ -135,7 +137,7 @@ pub fn show(
     let now = fmt_time(playing.position);
     let widest = [TIME, &now].map(|text| time(ui, text, t.muted).width());
     let elapsed_width = widest[0].max(widest[1]).max(total.width());
-    let places = Places::of(ui.max_rect(), t, sync, [elapsed_width, total.width()]);
+    let places = Places::of(ui.max_rect(), t, [elapsed_width, total.width()]);
 
     if let Some(place) = places.cover {
         paint_cover(ui.painter(), t, place, playing.cover.filter(|_| live));
@@ -152,54 +154,68 @@ pub fn show(
     }
 
     let id = |name: &str| ui.scope_id().with(name);
-    // The tooltip: what a button does and its key, if the lyrics leave it that.
-    let tip = |what: &str, key: Option<&str>| match key {
-        _ if !live => NOTHING.to_owned(),
-        Some(key) => format!("{what} ({key})"),
-        None => what.to_owned(),
-    };
-    let own_key = |key| Some(key).filter(|_| !sync);
+    let tip = |what: &str| if live { what } else { NOTHING }.to_owned();
     let mut command = None;
 
-    let skips = [
+    let shuffle = if player.random {
+        "Turn shuffle off"
+    } else {
+        "Turn shuffle on"
+    };
+    let repeat = if player.repeat {
+        "Turn repeat off"
+    } else {
+        "Turn repeat on"
+    };
+    let buttons = [
+        (
+            places.shuffle,
+            Icon::Shuffle,
+            shuffle,
+            player.random,
+            Command::ToggleRandom,
+        ),
         (
             places.previous,
             Icon::Previous,
-            "Previous song",
-            "<",
+            "Previous song (<)",
+            false,
             Command::Previous,
         ),
-        (places.next, Icon::Next, "Next song", ">", Command::Next),
+        (
+            places.next,
+            Icon::Next,
+            "Next song (>)",
+            false,
+            Command::Next,
+        ),
+        (
+            places.repeat,
+            Icon::Repeat,
+            repeat,
+            player.repeat,
+            Command::ToggleRepeat,
+        ),
     ];
-    for (place, icon, what, key, does) in skips {
-        let button = icon_button(ui, t, place, id(what), icon, false, live);
-        if button.on_hover_text(tip(what, own_key(key))).clicked() {
+    for (i, (place, icon, what, on, does)) in buttons.into_iter().enumerate() {
+        let id = ui.scope_id().with(i);
+        let button = icon_button(ui, t, place, id, icon, on && live, live);
+        if button.on_hover_text(tip(what)).clicked() {
             command = Some(does);
         }
     }
     let on = player.state == PlayState::Playing;
     let button = play_button(ui, t, places.play, id("play"), on, live);
-    let what = if on { "Pause" } else { "Play" };
-    let key = if sync { "P" } else { "Space" };
-    if button.on_hover_text(tip(what, Some(key))).clicked() {
+    let what = if on { "Pause (Space)" } else { "Play (Space)" };
+    if button.on_hover_text(tip(what)).clicked() {
         command = Some(Command::TogglePause);
     }
-    let step = if sync { SYNC_STEP } else { SEEK_STEP };
-    let secs = step.as_secs();
-    let ways = [(false, "−", "Back", "←"), (true, "+", "Forward", "→")];
-    for (place, (forward, sign, what, key)) in places.steps.into_iter().flatten().zip(ways) {
-        let button = text_button(ui, t, place, id(what), &format!("{sign}{secs} s"), live);
-        let what = format!("{what} {secs} seconds");
-        if button.on_hover_text(tip(&what, Some(key))).clicked() {
-            let to = seek_target(playing.position, step, forward, duration);
-            command = Some(Command::SeekTo(to));
-        }
-    }
 
-    if let Some([elapsed, bar, end]) = places.seek {
+    if let Some([mut elapsed, bar, end]) = places.seek {
         let progress = length.map_or(0.0, |d| {
             (playing.position.as_secs_f32() / d.as_secs_f32()).clamp(0.0, 1.0)
         });
+        let below = elapsed.center().y > bar.center().y;
         let bar = seek_bar(ui, t, bar, id("seek"), progress, length.is_some());
         let target = |fraction: f32| length.map(|d| clamp_seek(d.mul_f32(fraction), duration));
         if let Some(to) = bar.seek.and_then(target) {
@@ -211,7 +227,12 @@ pub fn show(
             None if live => (now, t.text),
             None => (NO_TIME.to_owned(), t.muted),
         };
-        time(ui, &text, color).paint(ui.painter(), elapsed);
+        let text = time(ui, &text, color);
+        if below {
+            // It starts where the bar does.
+            elapsed.set_width(text.width());
+        }
+        text.paint(ui.painter(), elapsed);
         total.paint(ui.painter(), end);
     }
     command
@@ -261,6 +282,7 @@ mod tests {
     use super::*;
     use crate::art::{cover_images, upload};
     use crate::player::{Origin, SongInfo};
+    use crate::ui::kit::BAR_HEIGHT;
 
     fn s(secs: u64) -> Duration {
         Duration::from_secs(secs)
@@ -274,37 +296,39 @@ mod tests {
     }
 
     fn strip(width: f32, t: &PanelTheme) -> Rect {
-        let size = Vec2::new(t.px(width), t.px(HEIGHT));
+        let size = Vec2::new(t.px(width), t.px(BAR_HEIGHT));
         Rect::from_min_size(Pos2::new(100.0, 200.0), size)
     }
 
+    /// Every part that is there, from left to right, the times on a line of their own included.
+    fn parts(p: &Places) -> Vec<Rect> {
+        let buttons = [p.shuffle, p.previous, p.play, p.next, p.repeat];
+        let song = p.cover.into_iter().chain(p.title);
+        let seek = p.seek.into_iter().flatten();
+        song.chain(buttons).chain(seek).collect()
+    }
+
     #[test]
-    fn parts_go_in_order_as_the_strip_gets_narrower() {
+    fn parts_go_in_order_as_the_bar_gets_narrower() {
         for scale in [1.0, 4.0 / 3.0, 2.0] {
             let t = scaled(scale);
-            let times = [42.0 * scale; 2];
-            // Title, cover and steps.
+            // Whether the times are beside the seek bar, and the title and the cover there.
             for (width, there) in [
-                (1040.0, [true, true, true]),
-                (723.0, [true, true, true]),
-                (722.0, [false, true, true]),
-                (567.0, [false, true, true]),
-                (566.0, [false, false, true]),
-                (515.0, [false, false, true]),
-                (514.0, [false, false, false]),
+                (840.0, [true, true, true]),
+                (740.0, [true, true, true]),
+                (720.0, [false, true, true]),
+                (633.0, [false, true, true]),
+                (631.0, [false, false, true]),
+                (516.0, [false, false, true]),
                 (320.0, [false, false, false]),
             ] {
-                for sync in [false, true] {
-                    let p = Places::of(strip(width, &t), &t, sync, times);
-                    let shown = [p.title.is_some(), p.cover.is_some(), p.steps.is_some()];
-                    let [title, cover, steps] = there;
-                    let expected = [title, cover, steps || sync];
-                    assert_eq!(shown, expected, "{scale} {width} {sync}");
-                    // Where nothing else can go the seek bar has its least length.
-                    let [_, bar, _] = p.seek.map_or([Rect::ZERO; 3], |s| s);
-                    if width >= 515.0 {
-                        assert!(bar.width() >= t.px(120.0), "{scale} {width} {bar:?}");
-                    }
+                let p = Places::of(strip(width, &t), &t, [42.0 * scale; 2]);
+                let [elapsed, bar, _] = p.seek.unwrap_or([Rect::ZERO; 3]);
+                let beside = p.seek.is_some() && elapsed.center().y == bar.center().y;
+                let shown = [beside, p.title.is_some(), p.cover.is_some()];
+                assert_eq!(shown, there, "{scale} {width}");
+                if width >= 516.0 {
+                    assert!(bar.width() >= t.px(120.0), "{scale} {width} {bar:?}");
                 }
             }
         }
@@ -316,20 +340,20 @@ mod tests {
             let t = scaled(scale);
             for width in 270..1300 {
                 let rect = strip(width as f32, &t);
-                for sync in [false, true] {
-                    for time in [42.0, 60.0] {
-                        let p = Places::of(rect, &t, sync, [time * scale; 2]);
-                        let parts = [p.cover, p.title, Some(p.previous), Some(p.play)];
-                        let parts = parts.into_iter().chain([Some(p.next)]).flatten();
-                        let parts: Vec<Rect> = parts
-                            .chain(p.steps.into_iter().flatten())
-                            .chain(p.seek.into_iter().flatten())
-                            .collect();
-                        for part in &parts {
-                            assert!(rect.contains_rect(*part), "{scale} {width} {sync} {part:?}");
-                        }
-                        for pair in parts.windows(2) {
-                            assert!(pair[0].right() < pair[1].left(), "{scale} {width}");
+                for time in [42.0, 60.0] {
+                    let p = Places::of(rect, &t, [time * scale; 2]);
+                    // The play button is in the middle, whatever is beside it.
+                    let off = p.play.center() - rect.center();
+                    assert!(off.length() < 0.05, "{scale} {width} {off:?}");
+                    let parts = parts(&p);
+                    for (i, part) in parts.iter().enumerate() {
+                        assert!(rect.contains_rect(*part), "{scale} {width} {part:?}");
+                        assert!(part.is_positive(), "{scale} {width} {part:?}");
+                        for other in &parts[i + 1..] {
+                            let shared = part.intersect(*other);
+                            let apart = !shared.is_positive() || shared.height() < t.px(12.0);
+                            // A row of text is less high than the place it is in the middle of.
+                            assert!(apart, "{scale} {width} {part:?} {other:?}");
                         }
                     }
                 }
@@ -337,7 +361,7 @@ mod tests {
         }
     }
 
-    /// The strip in an egui context without a screen.
+    /// The bar in an egui context without a screen.
     struct Bench {
         ctx: Context,
         t: PanelTheme,
@@ -346,13 +370,14 @@ mod tests {
         player: PlayerState,
         position: Duration,
         cover: Option<ArtTextures>,
-        sync: bool,
     }
 
     #[derive(Default)]
     struct Drawn {
         command: Option<Command>,
         texts: Vec<(String, Rect)>,
+        /// The middle and the fill of every disc.
+        discs: Vec<(Pos2, Color32)>,
         /// The middle of the last colon of each time.
         colons: Vec<(String, f32)>,
         pictures: Vec<TextureId>,
@@ -392,7 +417,6 @@ mod tests {
                 player: PlayerState::snapshot(song, s(50), PlayState::Playing),
                 position: s(50),
                 cover: None,
-                sync: false,
             }
         }
 
@@ -408,7 +432,7 @@ mod tests {
                 times = [width(TIME), width("3:20")];
             });
             output.textures_delta.clear();
-            Places::of(self.rect(), &self.t, self.sync, times)
+            Places::of(self.rect(), &self.t, times)
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Drawn {
@@ -427,7 +451,7 @@ mod tests {
                     position: self.position,
                     cover: self.cover.as_ref(),
                 };
-                let command = show(&mut ui, &self.t, &self.player, &playing, self.sync);
+                let command = show(&mut ui, &self.t, &self.player, &playing);
                 drawn.command = drawn.command.or(command);
             });
             output.textures_delta.clear();
@@ -445,6 +469,7 @@ mod tests {
                         drawn.texts.push((said, rect));
                     }
                     Shape::Rect(r) => drawn.pictures.push(r.fill_texture_id()),
+                    Shape::Circle(c) => drawn.discs.push((c.center, c.fill)),
                     _ => {}
                 }
             }
@@ -473,39 +498,72 @@ mod tests {
         }
     }
 
-    /// The buttons of a strip with what each asks for at 50 seconds.
-    fn buttons(p: Places, step: u64) -> [(Rect, Command); 5] {
-        let [back, forward] = p.steps.expect("steps");
+    /// The buttons of a bar with what each asks for.
+    fn buttons(p: Places) -> [(Rect, Command); 5] {
         [
+            (p.shuffle, Command::ToggleRandom),
             (p.previous, Command::Previous),
             (p.play, Command::TogglePause),
             (p.next, Command::Next),
-            (back, Command::SeekTo(s(50 - step))),
-            (forward, Command::SeekTo(s(50 + step))),
+            (p.repeat, Command::ToggleRepeat),
         ]
     }
 
     #[test]
     fn each_button_sends_its_command() {
-        for (sync, step) in [(false, 5), (true, 3)] {
-            for width in [1040.0, 723.0, 566.0, 515.0] {
+        for width in [1040.0, 840.0, 700.0, 516.0, 300.0] {
+            for state in [PlayState::Playing, PlayState::Paused] {
                 let mut b = Bench::new(width);
-                b.sync = sync;
-                for (place, command) in buttons(b.places(), step) {
+                b.player.state = state;
+                for (place, command) in buttons(b.places()) {
                     assert_eq!(b.click(place.center()), [command], "{width}");
                 }
             }
         }
-        // A step goes on from the position shown, where a seek may be ahead of the player.
-        let mut b = Bench::new(1040.0);
-        b.position = s(90);
-        let [back, forward] = b.places().steps.expect("steps");
-        assert_eq!(b.click(back.center()), [Command::SeekTo(s(85))]);
-        assert_eq!(b.click(forward.center()), [Command::SeekTo(s(95))]);
-        // While the song is paused too.
-        b.player.state = PlayState::Paused;
-        let play = b.places().play.center();
-        assert_eq!(b.click(play), [Command::TogglePause]);
+    }
+
+    #[test]
+    fn shuffle_and_repeat_show_what_the_player_does() {
+        let mut b = Bench::new(840.0);
+        let places = b.places();
+        // The fill of a button, and what its tooltip says it does.
+        let mut look = |place: Rect, random: bool, repeat: bool| {
+            b.player.random = random;
+            b.player.repeat = repeat;
+            b.frame(vec![Event::PointerMoved(Pos2::ZERO)]);
+            for _ in 0..5 {
+                b.frame(vec![]);
+            }
+            let rest = b.frame(vec![]);
+            let fill = rest.discs.iter().find(|(at, _)| *at == place.center());
+            let fill = fill.expect("button").1;
+            let mut tips = vec![];
+            for i in 0..20 {
+                let over = place.center() + Vec2::new(i.min(1) as f32, 0.0);
+                let events = vec![Event::PointerMoved(over)];
+                tips = b.frame(if i < 2 { events } else { vec![] }).texts;
+            }
+            let tip = tips.into_iter().map(|(text, _)| text);
+            (
+                fill,
+                tip.filter(|text| text.starts_with("Turn"))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for other in [false, true] {
+            for (place, name) in [(places.shuffle, "shuffle"), (places.repeat, "repeat")] {
+                let mut with = |on: bool| match name {
+                    "shuffle" => look(place, on, other),
+                    _ => look(place, other, on),
+                };
+                let (off, turns_on) = with(false);
+                let (on, turns_off) = with(true);
+                assert_eq!(off, Color32::TRANSPARENT, "{name}");
+                assert!(on.a() > 0, "{name}");
+                assert_eq!(turns_on, [format!("Turn {name} on")]);
+                assert_eq!(turns_off, [format!("Turn {name} off")]);
+            }
+        }
     }
 
     #[test]
@@ -513,7 +571,7 @@ mod tests {
         let mut b = Bench::new(1040.0);
         let places = b.places();
         let [_, bar, _] = places.seek.expect("seek bar");
-        let mut all: Vec<Pos2> = buttons(places, 5).map(|(p, _)| p.center()).to_vec();
+        let mut all: Vec<Pos2> = buttons(places).map(|(p, _)| p.center()).to_vec();
         all.push(bar.center());
         for at in all {
             assert_eq!(b.click(at).len(), 1);
@@ -581,10 +639,6 @@ mod tests {
         let [_, bar, _] = b.places().seek.expect("seek bar");
         assert_ne!(b.click(bar.center()), []);
         assert_eq!(b.frame(vec![]).cursor, CursorIcon::PointingHand);
-        // Steps work without it.
-        b.player.current.as_mut().expect("song").duration = None;
-        let [_, forward] = b.places().steps.expect("steps");
-        assert_eq!(b.click(forward.center()), [Command::SeekTo(s(55))]);
     }
 
     #[test]
@@ -596,7 +650,7 @@ mod tests {
         let drawn = b.frame(vec![]);
         assert!(drawn.find(NOTHING).is_some(), "{:?}", drawn.texts);
         assert_eq!(drawn.find("0:00"), None);
-        for (place, command) in buttons(places, 5) {
+        for (place, command) in buttons(places) {
             assert_eq!(b.click(place.center()), [], "{command:?}");
         }
         let [_, bar, _] = places.seek.expect("seek bar");
@@ -630,24 +684,18 @@ mod tests {
     }
 
     #[test]
-    fn the_title_gets_more_room_in_a_wider_strip() {
+    fn the_title_has_the_room_up_to_the_buttons() {
         for scale in [1.0, 4.0 / 3.0, 2.0] {
             let t = scaled(scale);
-            for (width, expected) in [
-                (723.0, 140.0),
-                (797.0, 169.6),
-                (1040.0, 266.8),
-                (1073.0, 280.0),
-                (1300.0, 280.0),
-            ] {
-                let title = Places::of(strip(width, &t), &t, false, [42.0; 2]).title;
+            for (width, expected) in [(632.0, 140.0), (720.0, 184.0), (840.0, 244.0)] {
+                let title = Places::of(strip(width, &t), &t, [42.0; 2]).title;
                 let title = title.expect("title").width();
                 let off = expected * scale - title;
-                assert!((-0.1..1.0).contains(&off), "{scale} {width} {title}");
+                assert!(off.abs() < 0.2, "{scale} {width} {title}");
             }
         }
         // A title of ordinary length fits there.
-        for width in [797.0, 1040.0] {
+        for width in [720.0, 840.0] {
             let mut b = Bench::new(width);
             let title = "Lanterns Over Water";
             b.player.current.as_mut().expect("song").title = title.into();
@@ -660,7 +708,7 @@ mod tests {
 
     #[test]
     fn the_buttons_do_not_move_with_the_song() {
-        for width in [723.0, 797.0, 1040.0] {
+        for width in [516.0, 720.0, 840.0] {
             let mut b = Bench::new(width);
             let mut at = vec![];
             for (title, length) in [
@@ -674,7 +722,8 @@ mod tests {
                 let song = b.player.current.as_mut().expect("song");
                 (song.title, song.duration) = (title.into(), length);
                 let drawn = b.frame(vec![]);
-                at.push(["−5 s", "+5 s"].map(|step| drawn.find(step).expect("step")));
+                let row = drawn.discs.iter().map(|(at, _)| *at);
+                at.push(row.collect::<Vec<_>>());
             }
             at.dedup();
             assert_eq!(at.len(), 1, "{width} {at:?}");
@@ -685,7 +734,7 @@ mod tests {
     fn a_long_title_is_cut_off_and_in_full_in_a_tooltip() {
         let long = "Lanterns Over Water, or What the Harbour Kept".to_owned();
         for title in ["Lanterns", &long] {
-            let mut b = Bench::new(1040.0);
+            let mut b = Bench::new(840.0);
             b.player.current.as_mut().expect("song").title = title.to_owned();
             let place = b.places().title.expect("title");
             let drawn = b.frame(vec![Event::PointerMoved(place.center())]);

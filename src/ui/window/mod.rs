@@ -1,194 +1,106 @@
-//! The app window: one window over the layout with a sidebar to go from page to page, a header, the
-//! page itself, which scrolls, and the playback strip below it. It is as large as Encore's own
-//! window leaves room for, up to a size that every page shares.
+//! The app window: three panels over the layout, with the display between them. The navigation goes
+//! from page to page, the page scrolls beside it, and the controls of the song float below the
+//! page. The window is as large as Encore's own leaves room for, up to a size that every page
+//! shares.
 
 mod menu_button;
 mod sidebar;
 mod strip;
 
-use egui::emath::GuiRounding;
 use egui::{
-    Align2, Area, Context, Frame, Id, Margin, Modal, Order, Pos2, Rect, ScrollArea, Sense, Ui,
-    UiBuilder, UiKind, Vec2,
+    Area, Context, Frame, Id, Margin, Modal, Order, Rect, ScrollArea, Sense, Shape, Ui, UiBuilder,
+    UiKind, Vec2,
 };
 
 pub use super::pages::Choice;
 pub use menu_button::MenuButton;
-pub use strip::{Playing, HEIGHT as STRIP_HEIGHT};
+pub use strip::Playing;
 
-use super::kit::{
-    self, icon_button, side, title_font, Icon, Material, CONTROL_HEIGHT, GAP_L, GAP_M, GAP_S,
-    GAP_XL, NAV_HEIGHT,
-};
-use super::pages::{about, display, now_playing, shortcuts, Env, Page};
+use super::kit::{Material, BAR_HEIGHT, BAR_RADIUS, GAP_M, GAP_XL, WINDOW_RADIUS};
+use super::pages::{about, display, home, shortcuts, Env, Page};
 use super::panel_theme::PanelTheme;
-use super::widgets::{ease, lerp};
+use super::widgets::ease;
 use super::with_alpha;
 
-/// The largest size, and the height it can grow to where there is no room for the width.
+/// The largest size of the panels together, and the height it can grow to where there is no room
+/// for the width.
 const SIZE: Vec2 = Vec2::new(1240.0, 800.0);
 const TALL: f32 = 1100.0;
 /// Width of Encore's window below which the sidebar has icons alone and the height can grow.
 const NARROW: f32 = 980.0;
-/// Least room between the window and the edges of Encore's own.
+/// Least room between the panels and the edges of Encore's own window.
 const EDGE: f32 = 24.0;
-const HEADER: f32 = 56.0;
-/// Middle of what is in the header, that of the sidebar's first entry.
-const HEADER_MIDDLE: f32 = GAP_M + NAV_HEIGHT / 2.0;
-/// From the header to the top of a page, which is level with the sidebar's second entry.
-const PAGE_TOP: f32 = GAP_M + NAV_HEIGHT + GAP_S - HEADER;
 /// Width of a page, its padding included, from which on it has two columns.
 const TWO_COLUMNS: f32 = 860.0;
-/// The same for the Display page. Its cards are narrow, and side by side all of them show in a
-/// window docked above or below the lyrics.
+/// The same for the Display page, whose cards are narrow.
 const DISPLAY_COLUMNS: f32 = 780.0;
 
-/// Width of a docked window beside the lyrics, and the least that it leaves of Encore's.
-const DOCKED_WIDTH: f32 = 640.0;
-const FREE_WIDTH: f32 = 480.0;
-/// Height of one above or below them, and the least that it leaves.
-const DOCKED_HEIGHT: f32 = 480.0;
-const FREE_HEIGHT: f32 = 400.0;
-
-/// Opacity of the scrim over the layout, and while the window is docked.
+/// Opacity of the scrim over the layout.
 const SCRIM: f32 = 130.0 / 255.0;
-const DOCKED_SCRIM: f32 = 30.0 / 255.0;
-/// Seconds that the window takes to move between two places.
-const MOVE: f32 = 0.25;
 const ID: &str = "app-window";
 /// Seconds that the window takes to fade in or out.
 const FADE: f32 = 0.15;
 
-/// The side and the end of Encore's window that a docked window goes to, clear of the lyrics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Prefer {
-    /// Right, not left, where there is room beside the lyrics.
-    pub right: bool,
-    /// At the bottom, not at the top, where there is room only above or below them.
-    pub bottom: bool,
-}
-
-/// The edge that a docked window is at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dock {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-/// Where the window is.
+/// Where the panels of the window are.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
-    pub rect: Rect,
-    /// `None` when it is in the middle.
-    pub dock: Option<Dock>,
+    pub sidebar: Rect,
+    pub page: Rect,
+    pub controls: Rect,
     /// The sidebar has icons alone.
     pub sidebar_icons: bool,
 }
 
-/// Where the window is on `screen`, the whole of Encore's window, with its sizes scaled by
-/// `scale`. When it is to be `docked`, it goes to the edges that `prefer` names if it leaves enough
-/// of the display free there: to the side, or else to the top or the bottom of a tall window.
-pub fn placement(screen: Rect, scale: f32, docked: bool, prefer: Prefer) -> Placement {
+/// Where the panels are on `screen`, the whole of Encore's window, with their sizes scaled by
+/// `scale`: together in the middle of it, the sidebar and the page side by side, and the controls
+/// in the middle below the page.
+pub fn placement(screen: Rect, scale: f32) -> Placement {
+    let px = |v: f32| (v * scale).round();
     let narrow = screen.width() < NARROW * scale;
     let height = if narrow { TALL } else { SIZE.y };
     let most = Vec2::new(SIZE.x, height) * scale;
     let room = screen.size() - Vec2::splat(2.0 * EDGE * scale);
     let size = most.min(room).max(Vec2::ZERO).floor();
-    let beside = Vec2::new((DOCKED_WIDTH * scale).floor(), size.y);
-    let across = Vec2::new(size.x, (DOCKED_HEIGHT * scale).floor().min(size.y));
-    let free = screen.size() - Vec2::splat(EDGE * scale) - Vec2::new(beside.x, across.y);
-    let (dock, size) = if docked && free.x >= FREE_WIDTH * scale {
-        let side = if prefer.right {
-            Dock::Right
-        } else {
-            Dock::Left
-        };
-        (Some(side), beside)
-    } else if docked && screen.height() > screen.width() && free.y >= FREE_HEIGHT * scale {
-        let end = if prefer.bottom {
-            Dock::Bottom
-        } else {
-            Dock::Top
-        };
-        (Some(end), across)
-    } else {
-        (None, size)
-    };
-    let align = match dock {
-        None => Align2::CENTER_CENTER,
-        Some(Dock::Left) => Align2::LEFT_CENTER,
-        Some(Dock::Right) => Align2::RIGHT_CENTER,
-        Some(Dock::Top) => Align2::CENTER_TOP,
-        Some(Dock::Bottom) => Align2::CENTER_BOTTOM,
-    };
-    let inside = screen.shrink(EDGE * scale);
-    let corner = align.align_size_within_rect(size, inside);
-    Placement {
-        rect: Rect::from_min_size(corner.min.floor(), size),
-        dock,
-        sidebar_icons: narrow || dock.is_some(),
-    }
-}
+    let corner = (screen.center() - size / 2.0).floor();
+    let all = Rect::from_min_size(corner, size);
 
-/// The window on its way between two places, or at rest in one.
-#[derive(Clone, Copy, Debug)]
-struct Place {
-    rect: Rect,
-    /// Width of the sidebar.
-    sidebar: f32,
-    /// Where it comes to rest. The page is laid out for that all along.
-    rest: Placement,
-}
-
-impl Place {
-    /// `moved` of the way from the place `from`, where `rest` is the one that the window goes to.
-    fn between(
-        from: Placement,
-        to: Placement,
-        rest: Placement,
-        moved: f32,
-        t: &PanelTheme,
-    ) -> Self {
-        let rect = from.rect.lerp_towards(&to.rect, moved);
-        Self {
-            rect: Rect::from_min_size(rect.min.round(), rect.size().round()),
-            sidebar: lerp(sidebar_width(from, t), sidebar_width(to, t), moved).round(),
-            rest,
-        }
-    }
-}
-
-fn sidebar_width(place: Placement, t: &PanelTheme) -> f32 {
-    t.px(if place.sidebar_icons {
+    let gap = px(GAP_M);
+    let width = px(if narrow {
         sidebar::ICONS_WIDTH
     } else {
         sidebar::WIDTH
-    })
+    });
+    let foot = (all.bottom() - px(BAR_HEIGHT)).max(all.top());
+    let end = (foot - gap).max(all.top());
+    let sidebar = all
+        .with_max_x(all.right().min(all.left() + width))
+        .with_max_y(end);
+    let page = sidebar
+        .with_min_x(all.right().min(sidebar.right() + gap))
+        .with_max_x(all.right());
+    // As much room on the left of the controls as on the right, in whole points.
+    let beside = ((page.width() - px(strip::WIDTH)) / 2.0).ceil().max(0.0);
+    let controls = page.shrink2(Vec2::new(beside, 0.0)).with_min_y(foot);
+    Placement {
+        sidebar,
+        page,
+        controls: controls.with_max_y(all.bottom()),
+        sidebar_icons: narrow,
+    }
 }
 
-/// The parts of the window.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Parts {
-    sidebar: Rect,
-    header: Rect,
-    page: Rect,
-    strip: Rect,
-}
+impl Placement {
+    fn all(&self) -> Rect {
+        self.sidebar.union(self.page).union(self.controls)
+    }
 
-impl Parts {
-    /// The parts of a window over `rect` whose sidebar is `sidebar` wide.
-    fn of(rect: Rect, sidebar: f32, t: &PanelTheme) -> Self {
-        let (sidebar, rest) = rect.split_left_right_at_x(rect.left() + sidebar);
-        let (header, rest) = rest.split_top_bottom_at_y(rest.top() + t.px(HEADER));
-        let (page, strip) = rest.split_top_bottom_at_y(rest.bottom() - t.px(STRIP_HEIGHT));
-        Self {
-            sidebar,
-            header,
-            page,
-            strip,
-        }
+    /// What is beside the controls, below the other panels, which is outside the window.
+    fn beside_controls(&self) -> [Rect; 2] {
+        let foot = self.all().with_min_y(self.page.bottom());
+        [
+            foot.with_max_x(self.controls.left()),
+            foot.with_min_x(self.controls.right()),
+        ]
     }
 }
 
@@ -198,16 +110,13 @@ pub struct AppWindow {
     open: bool,
     /// The page that shows, or that showed last while the window is closed.
     page: Page,
-    /// Where it docks: what suits the display, or did when it docked.
-    prefer: Prefer,
 }
 
 impl Default for AppWindow {
     fn default() -> Self {
         Self {
             open: false,
-            page: Page::NowPlaying,
-            prefer: Prefer::default(),
+            page: Page::Home,
         }
     }
 }
@@ -219,35 +128,8 @@ impl AppWindow {
     }
 
     /// Where the window is, or `None` while it is closed.
-    pub fn rect(&self, ctx: &Context, t: &PanelTheme) -> Option<Rect> {
-        self.open.then(|| self.rest(ctx, t).rect)
-    }
-
-    /// Where the window comes to rest with the page it shows.
-    fn rest(&self, ctx: &Context, t: &PanelTheme) -> Placement {
-        let docked = self.page.docks();
-        placement(ctx.content_rect(), t.scale, docked, self.prefer)
-    }
-
-    /// How far the window has faded in, from 0 to 1.
-    fn shown(&self, ctx: &Context) -> f32 {
-        ctx.animate_bool_with_time(Id::unique(ID), self.open, FADE)
-    }
-
-    /// How far the window has moved from the middle to where it docks, from 0 to 1. It moves only
-    /// while it is there in full, so one that opens is in its place at once.
-    fn docked(&self, ctx: &Context, t: &PanelTheme) -> f32 {
-        let docked = self.rest(ctx, t).dock.is_some();
-        let time = if self.shown(ctx) < 1.0 { 0.0 } else { MOVE };
-        ctx.animate_bool_with_time(Id::unique(ID).with("dock"), docked, time)
-    }
-
-    /// Follows the edges that suit the display best, `prefer`, while the window is not docked. A
-    /// docked one stays where it is, whatever is changed in it.
-    pub fn follow(&mut self, ctx: &Context, t: &PanelTheme, prefer: Prefer) {
-        if self.shown(ctx) <= 0.0 || self.docked(ctx, t) <= 0.0 {
-            self.prefer = prefer;
-        }
+    pub fn place(&self, ctx: &Context, t: &PanelTheme) -> Option<Placement> {
+        self.open.then(|| placement(ctx.content_rect(), t.scale))
     }
 
     /// Opens the window on `page`, or switches to it.
@@ -265,7 +147,7 @@ impl AppWindow {
         self.open = !self.open;
     }
 
-    /// Draws the window over the layout, fading in and out as it opens and closes, on a base made
+    /// Draws the window over the layout, fading in and out as it opens and closes, on panels made
     /// of `material`, and returns what is chosen in it. While it is open no click reaches the
     /// layout.
     pub fn show(
@@ -276,56 +158,62 @@ impl AppWindow {
         env: &Env<'_>,
         playing: &Playing<'_>,
     ) -> Option<Choice> {
-        let docked = ease(self.docked(ctx, t));
-        let shown = ease(self.shown(ctx));
+        let id = Id::unique(ID);
+        let shown = ease(ctx.animate_bool_with_time(id, self.open, FADE));
         if shown <= 0.0 {
             return None;
         }
-        let [from, to] =
-            [false, true].map(|docked| placement(ctx.content_rect(), t.scale, docked, self.prefer));
-        let place = Place::between(from, to, self.rest(ctx, t), docked, t);
-        let scrim = shown * lerp(SCRIM, DOCKED_SCRIM, docked);
-        let choice = t.scope(ctx, || {
-            let contents = |ui: &mut Ui| contents(ui, t, place, self.page, env, playing);
-            self.show_modal(ctx, t, material, [shown, scrim], place.rect, contents)
-        });
-        choice.filter(|_| self.open)
-    }
-
-    fn show_modal(
-        &self,
-        ctx: &Context,
-        t: &PanelTheme,
-        material: &Material<'_>,
-        [shown, scrim]: [f32; 2],
-        rect: Rect,
-        contents: impl FnOnce(&mut Ui) -> Option<Choice>,
-    ) -> Option<Choice> {
-        let id = Id::unique(ID);
+        let place = placement(ctx.content_rect(), t.scale);
+        let all = place.all();
         let area = Area::new(id)
             .kind(UiKind::Modal)
             .sense(Sense::hover())
             .order(Order::Foreground)
-            .fixed_pos(rect.min)
-            .default_size(rect.size())
+            .fixed_pos(all.min)
+            .default_size(all.size())
             .constrain(false)
             .interactable(self.open)
             .fade_in(false);
         let modal = Modal::new(id)
             .area(area)
             .frame(Frame::NONE)
-            .backdrop_color(with_alpha(t.scrim, scrim))
-            .show(ctx, |ui| {
+            .backdrop_color(with_alpha(t.scrim, shown * SCRIM));
+        let choice = t.scope(ctx, || {
+            let modal = modal.show(ctx, |ui| {
                 ui.multiply_opacity(shown);
-                ui.allocate_exact_size(rect.size(), Sense::hover());
-                ui.painter().add(material.base(ctx, t, rect));
-                contents(ui)
+                ui.allocate_exact_size(all.size(), Sense::hover());
+                let panels = [
+                    (place.sidebar, WINDOW_RADIUS),
+                    (place.page, WINDOW_RADIUS),
+                    (place.controls, BAR_RADIUS),
+                ];
+                let bases = panels.map(|(rect, radius)| material.base(ctx, t, rect, radius));
+                ui.painter().extend(shadows_first(bases));
+                contents(ui, t, &place, self.page, env, playing)
             });
-        if modal.backdrop_response.clicked() {
-            return Some(Choice::Close);
-        }
-        modal.inner
+            if modal.backdrop_response.clicked() {
+                return Some(Choice::Close);
+            }
+            modal.inner
+        });
+        choice.filter(|_| self.open)
     }
+}
+
+/// The shapes of `bases` with their shadows, the first of each, below all of them, so that no panel
+/// casts its shadow on another.
+fn shadows_first(bases: [Shape; 3]) -> Vec<Shape> {
+    let mut shadows = vec![];
+    let mut faces = vec![];
+    for base in bases {
+        let Shape::Vec(mut base) = base else {
+            continue;
+        };
+        faces.extend(base.split_off(1));
+        shadows.extend(base);
+    }
+    shadows.extend(faces);
+    shadows
 }
 
 /// A ui of its own for the part of the window over `rect`, which cuts off what goes beyond it.
@@ -338,50 +226,41 @@ fn part(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
 fn contents(
     ui: &mut Ui,
     t: &PanelTheme,
-    place: Place,
+    place: &Placement,
     page: Page,
     env: &Env<'_>,
     playing: &Playing<'_>,
 ) -> Option<Choice> {
-    let parts = Parts::of(place.rect, place.sidebar, t);
-    ui.painter().add(side(t, parts.sidebar));
-    let mut ui_side = part(ui, "sidebar", parts.sidebar);
-    // The labels go only once the sidebar has no room for them.
-    let icons = place.sidebar <= t.px(sidebar::ICONS_WIDTH);
-    let choice = sidebar::show(&mut ui_side, t, page, icons, env);
-    let closed = header(ui, t, parts.header, page.title());
-    ui.painter().add(kit::strip(t, parts.strip));
-    let mut ui_strip = part(ui, "strip", parts.strip);
-    let command = strip::show(&mut ui_strip, t, env.player, playing, false);
+    let mut closed = false;
+    for (i, rect) in place.beside_controls().into_iter().enumerate() {
+        let id = ui.scope_id().with(("beside", i));
+        closed |= ui.interact(rect, id, Sense::click()).clicked();
+    }
+    let mut ui_side = part(ui, "sidebar", place.sidebar);
+    let choice = sidebar::show(&mut ui_side, t, page, place.sidebar_icons, env);
+    let mut ui_strip = part(ui, "strip", place.controls);
+    let command = strip::show(&mut ui_strip, t, env.player, playing);
 
-    // Moving, the window uncovers or cuts off a page that is as wide as it will be at rest.
-    let rest = Parts::of(place.rest.rect, sidebar_width(place.rest, t), t).page;
-    let width = rest.width();
-    let mut body = part(ui, "page", parts.page.with_max_x(parts.page.left() + width));
-    body.shrink_clip_rect(parts.page);
+    let mut body = part(ui, "page", place.page);
     let two = if page == Page::Display {
         DISPLAY_COLUMNS
     } else {
         TWO_COLUMNS
     };
-    let columns = if width < t.px(two) { 1 } else { 2 };
-    let height = rest.height() - t.px(PAGE_TOP) - t.px(GAP_XL);
+    let columns = if place.page.width() < t.px(two) { 1 } else { 2 };
+    let height = place.page.height() - 2.0 * t.px(GAP_XL);
     let mut chosen = None;
     // Each page keeps its place.
     ScrollArea::vertical()
         .id_salt(page.title())
         .auto_shrink(false)
         .show(&mut body, |ui| {
-            let side = t.px(GAP_XL);
-            let padding = Margin {
-                top: t.px(PAGE_TOP) as i8,
-                ..Margin::from(Vec2::splat(side))
-            };
+            let padding = Margin::from(Vec2::splat(t.px(GAP_XL)));
             Frame::new()
                 .inner_margin(padding)
                 .show(ui, |ui| match page {
-                    Page::NowPlaying => {
-                        chosen = now_playing::show(ui, t, env, height, columns);
+                    Page::Home => {
+                        chosen = home::show(ui, t, env, height, columns);
                     }
                     Page::Display => {
                         chosen =
@@ -399,34 +278,12 @@ fn contents(
         .or(closed.then_some(Choice::Close))
 }
 
-/// The title of the page, and the button that closes the window; returns whether it is clicked.
-fn header(ui: &Ui, t: &PanelTheme, rect: Rect, title: &str) -> bool {
-    let middle = rect.top() + t.px(HEADER_MIDDLE);
-    let left = Pos2::new(rect.left() + t.px(GAP_XL), middle);
-    let font = title_font(t);
-    ui.painter()
-        .text(left, Align2::LEFT_CENTER, title, font, t.heading);
-    let side = t.px(CONTROL_HEIGHT);
-    let center = Pos2::new(rect.right() - t.px(GAP_L) - side / 2.0, middle);
-    let place = Rect::from_center_size(center, Vec2::splat(side)).round_ui();
-    let close = icon_button(
-        ui,
-        t,
-        place,
-        ui.scope_id().with("close"),
-        Icon::Cross,
-        false,
-        true,
-    );
-    close.on_hover_text("Close (Esc)").clicked()
-}
-
 #[cfg(test)]
 mod snapshot {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use egui::Event;
+    use egui::{Event, Pos2};
     use encore::lyrics::{lrc, LyricsState};
 
     use super::*;
@@ -476,8 +333,7 @@ mod snapshot {
 
     /// Renders Encore with the app window open to the PNG named by `ENCORE_WINDOW_SNAPSHOT`, or
     /// `window.png` in the temp folder. `ENCORE_WINDOW_SNAPSHOT_PAGE` names the page, `about` by
-    /// default, or is `none` for a closed window. With `_FROM`, another page, the window is on its
-    /// way from there. `_LAYOUT` gives the layout behind it by its id,
+    /// default, or is `none` for a closed window. `_LAYOUT` gives the layout behind it by its id,
     /// `_FRAME=<width>x<height>` sets the size, 1920x1080 by default, `_COVER=<image file>` gives
     /// the cover and `_THEME=dark|light|cover` picks the theme. `_NEXT=<image file>` gives the next
     /// song a cover, and `_NEXT=off` leaves it out. `_SOURCE=mpris` takes a player that does not
@@ -485,7 +341,8 @@ mod snapshot {
     /// player. `_ALBUM=off` leaves out the album, `_ALIGN=left` puts the lyrics on the left,
     /// `_TINT=off` turns the album colours off, and `_FONTS=one` leaves one display font.
     /// `_TOASTS=<count>` adds notifications, and `_EXPORT=on` the progress of an export. `_PLAY=paused`
-    /// pauses the song, and `_TITLE=long` gives it a long title and artist. With the window closed
+    /// pauses the song, `_MODES=on|off` turns shuffle and repeat both on or off, where repeat alone is
+    /// on by default, and `_TITLE=long` gives the song a long title and artist. With the window closed
     /// `_MENU=rest` shows the menu button, and `_MENU=hovered` with the pointer on it.
     #[test]
     #[ignore = "needs a GPU"]
@@ -496,7 +353,6 @@ mod snapshot {
         let page = env("PAGE").unwrap_or_else(|| "about".into());
         let mut window = AppWindow::default();
         let page = (page != "none").then(|| page_named(&page));
-        let from = env("FROM").map(|page| page_named(&page));
         let mut toasts = Toasts::default();
         let ttl = Duration::from_secs(8);
         let saved = "Saved: Marlow Fern - Lanterns Over Water (0m26-0m41) 9x16.mp4";
@@ -545,7 +401,9 @@ mod snapshot {
         let mut player = PlayerState::snapshot(song.clone(), Duration::from_secs(41), play);
         player.queue_len = 48;
         player.source = Some("MPD".into());
-        player.repeat = true;
+        let modes = env("MODES");
+        player.random = modes.as_deref() == Some("on");
+        player.repeat = modes.as_deref() != Some("off");
         if next.as_deref() != Some("off") {
             player.next = Some(SongInfo {
                 id: 2,
@@ -641,13 +499,8 @@ mod snapshot {
         });
         let mut pixels = Vec::new();
         for i in 0..20 {
-            // It opens in the second frame, and is halfway to another place in the last one.
-            let opened = match i {
-                1 => from.or(page),
-                16 => page,
-                _ => None,
-            };
-            if let Some(page) = opened {
+            // It opens in the second frame.
+            if let Some(page) = page.filter(|_| i == 1) {
                 steer(&mut window, chosen(Choice::Page(page)));
                 assert_eq!(window.page(), Some(page), "not a page of the window");
             }
@@ -681,9 +534,9 @@ mod snapshot {
                 (layout.draw)(ui, &view);
                 let ctx = ui.ctx().clone();
                 menu_button.show(&ctx, &theme, window.page().is_some());
-                window.follow(&ctx, &theme, settings.prefer());
                 window.show(&ctx, &theme, &material, &shown, &playing);
-                toasts.show(&ctx, &theme, window.rect(&ctx, &theme), progress.as_ref());
+                let page = window.place(&ctx, &theme).map(|place| place.page);
+                toasts.show(&ctx, &theme, page, progress.as_ref());
             });
             pixels = frame.expect("frame").to_vec();
         }
@@ -699,7 +552,7 @@ mod tests {
     use std::time::Duration;
 
     use egui::{
-        CursorIcon, Event, Key, Modifiers, MouseWheelUnit, PointerButton, RawInput, Shape,
+        CursorIcon, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput,
         TextureId, TouchPhase,
     };
     use encore::lyrics::LyricsState;
@@ -708,27 +561,21 @@ mod tests {
     use crate::app::keys::{chosen, key_action, Action, Open, Press};
     use crate::app::settings::{Change, Settings};
     use crate::art::Thumb;
-    use crate::config::{
-        Config, FontEntry, LyricsAlign, LyricsFlow, LyricsWriting, Source, WindowTheme,
-    };
+    use crate::config::{Config, FontEntry, LyricsFlow, LyricsWriting, Source, WindowTheme};
     use crate::layout::Layout;
     use crate::player::{Command, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
+    use crate::ui::kit::{GAP_L, NAV_HEIGHT};
     use crate::ui::pages::shortcuts::Group;
     use crate::ui::panel_theme::is_light;
     use crate::ui::toasts::{Clicked, Progress, Toast, Toasts};
     use crate::ui::{ArtView, View};
 
     /// The pages that the window shows itself.
-    const PAGES: [Page; 4] = [
-        Page::NowPlaying,
-        Page::Display,
-        Page::Shortcuts,
-        Page::About,
-    ];
+    const PAGES: [Page; 4] = [Page::Home, Page::Display, Page::Shortcuts, Page::About];
 
-    /// Sizes of Encore's window, with that of the app window in each and whether its sidebar has
-    /// icons alone.
+    /// Sizes of Encore's window, with that of the panels together in each and whether the sidebar
+    /// has icons alone.
     const SCREENS: [([f32; 2], [f32; 2], bool); 6] = [
         ([640.0, 480.0], [592.0, 432.0], true),
         ([909.0, 998.0], [861.0, 950.0], true),
@@ -742,130 +589,76 @@ mod tests {
         PanelTheme::new(None, false, screen)
     }
 
-    /// Where the window is with a page that does not dock.
-    fn centred(screen: Rect, scale: f32) -> Placement {
-        placement(screen, scale, false, Prefer::default())
-    }
-
     fn whole(screen: Vec2) -> Rect {
         Rect::from_min_size(Pos2::ZERO, screen)
     }
 
+    /// Every size of Encore's window that the tests of the panels go through.
+    fn every_screen() -> impl Iterator<Item = Vec2> {
+        let named = SCREENS.into_iter().map(|(screen, ..)| Vec2::from(screen));
+        let widths = (400..2000).step_by(37).map(|w| Vec2::new(w as f32, 700.0));
+        let heights = (300..2000).step_by(41).map(|h| Vec2::new(909.0, h as f32));
+        named.chain(widths).chain(heights)
+    }
+
     #[test]
-    fn the_window_is_centred_inside_its_margins() {
+    fn the_panels_are_together_in_the_middle() {
         for (screen, size, icons) in SCREENS {
             let screen = Vec2::from(screen);
-            let scale = theme(screen).scale;
-            let place = centred(whole(screen), scale);
-            assert_eq!(place.dock, None, "{screen}");
-            assert_eq!(place.rect.size(), Vec2::from(size), "{screen}");
+            let place = placement(whole(screen), theme(screen).scale);
+            assert_eq!(place.all().size(), Vec2::from(size), "{screen}");
             assert_eq!(place.sidebar_icons, icons, "{screen}");
-            let off = place.rect.center() - whole(screen).center();
+        }
+        for screen in every_screen() {
+            let scale = theme(screen).scale;
+            let all = placement(whole(screen), scale).all();
+            let off = all.center() - whole(screen).center();
             assert!(off.abs().max_elem() <= 0.5, "{screen} {off}");
             let inside = whole(screen).shrink(EDGE * scale);
-            assert!(inside.contains_rect(place.rect), "{screen} {place:?}");
+            assert!(inside.contains_rect(all), "{screen} {all:?}");
         }
     }
 
     #[test]
-    fn the_window_grows_taller_only_where_encore_is_narrow() {
-        let size = |w, h| centred(whole(Vec2::new(w, h)), 1.0).rect.size();
-        assert_eq!(size(979.0, 1400.0), Vec2::new(931.0, 1100.0));
-        assert_eq!(size(980.0, 1400.0), Vec2::new(932.0, 800.0));
-        assert_eq!(size(20.0, 20.0), Vec2::ZERO);
-    }
-
-    const PREFER: [Prefer; 4] = [
-        Prefer {
-            right: false,
-            bottom: false,
-        },
-        Prefer {
-            right: false,
-            bottom: true,
-        },
-        Prefer {
-            right: true,
-            bottom: false,
-        },
-        Prefer {
-            right: true,
-            bottom: true,
-        },
-    ];
-
-    #[test]
-    fn a_docked_window_leaves_enough_of_the_display_free() {
-        // Whether there is room beside the lyrics, and above or below them.
-        let room = [
-            (false, false),
-            (false, true),
-            (true, false),
-            (true, false),
-            (false, true),
-            (true, false),
-        ];
-        for ((screen, ..), (beside, across)) in SCREENS.into_iter().zip(room) {
-            let screen = whole(Vec2::from(screen));
-            let scale = theme(screen.size()).scale;
-            for prefer in PREFER {
-                let place = placement(screen, scale, true, prefer);
-                let middle = centred(screen, scale);
-                let rect = place.rect;
-                assert!(screen.shrink(EDGE * scale).contains_rect(rect), "{place:?}");
-                let side = if prefer.right {
-                    Dock::Right
-                } else {
-                    Dock::Left
-                };
-                let end = if prefer.bottom {
-                    Dock::Bottom
-                } else {
-                    Dock::Top
-                };
-                if beside {
-                    assert_eq!(place.dock, Some(side), "{screen}");
-                    let size = Vec2::new(640.0 * scale, middle.rect.height());
-                    assert_eq!(rect.size(), size, "{screen}");
-                    let (free, edge) = if prefer.right {
-                        (rect.left(), screen.right() - rect.right())
-                    } else {
-                        (screen.right() - rect.right(), rect.left())
-                    };
-                    assert!(free >= 480.0 * scale, "{screen} {free}");
-                    assert_eq!(edge, EDGE * scale, "{screen}");
-                } else if across {
-                    assert_eq!(place.dock, Some(end), "{screen}");
-                    let size = Vec2::new(middle.rect.width(), 480.0 * scale);
-                    assert_eq!(rect.size(), size, "{screen}");
-                    let (free, edge) = if prefer.bottom {
-                        (rect.top(), screen.bottom() - rect.bottom())
-                    } else {
-                        (screen.bottom() - rect.bottom(), rect.top())
-                    };
-                    assert!(free >= 400.0 * scale, "{screen} {free}");
-                    assert_eq!(edge, EDGE * scale, "{screen}");
-                } else {
-                    assert_eq!(place, middle, "{screen}");
-                }
-                let docked = beside || across;
-                assert!(!docked || place.sidebar_icons, "{screen}");
-                // A page that does not dock is in the middle, whatever is preferred.
-                assert_eq!(placement(screen, scale, false, prefer), middle);
+    fn the_panels_keep_their_gap_and_are_aligned() {
+        for screen in every_screen() {
+            let scale = theme(screen).scale;
+            let place = placement(whole(screen), scale);
+            let Placement {
+                sidebar,
+                page,
+                controls,
+                ..
+            } = place;
+            let gap = (12.0 * scale).round();
+            assert_eq!(page.left() - sidebar.right(), gap, "{screen}");
+            assert_eq!(controls.top() - page.bottom(), gap, "{screen}");
+            assert_eq!(page.y_range(), sidebar.y_range(), "{screen}");
+            assert_eq!(controls.center().x, page.center().x, "{screen}");
+            assert_eq!(controls.height(), (64.0 * scale).round(), "{screen}");
+            let width = [200.0, 64.0][usize::from(place.sidebar_icons)];
+            assert_eq!(sidebar.width(), (width * scale).round(), "{screen}");
+            // Narrower than the page where there is room, and never wider.
+            let most = strip::WIDTH * scale + 1.0;
+            assert!(controls.width() <= page.width().min(most), "{screen}");
+            let least = page.width().min(strip::WIDTH * scale) - 2.0;
+            assert!(controls.width() >= least, "{screen}");
+            for panel in [sidebar, page, controls] {
+                assert!(panel.is_positive(), "{screen} {panel:?}");
+                assert_eq!(
+                    panel,
+                    Rect::from_min_max(panel.min.round(), panel.max.round())
+                );
             }
         }
     }
 
     #[test]
-    fn a_window_docks_from_the_least_room_on() {
-        let dock = |w, h| placement(whole(Vec2::new(w, h)), 1.0, true, Prefer::default()).dock;
-        assert_eq!(dock(1144.0, 720.0), Some(Dock::Left));
-        assert_eq!(dock(1143.0, 720.0), None);
-        assert_eq!(dock(800.0, 904.0), Some(Dock::Top));
-        assert_eq!(dock(800.0, 903.0), None);
-        // Only a tall window has the lyrics above or below.
-        assert_eq!(dock(1000.0, 1001.0), Some(Dock::Top));
-        assert_eq!(dock(1000.0, 1000.0), None);
+    fn the_window_grows_taller_only_where_encore_is_narrow() {
+        let size = |w, h| placement(whole(Vec2::new(w, h)), 1.0).all().size();
+        assert_eq!(size(979.0, 1400.0), Vec2::new(931.0, 1100.0));
+        assert_eq!(size(980.0, 1400.0), Vec2::new(932.0, 800.0));
+        assert_eq!(size(20.0, 20.0), Vec2::ZERO);
     }
 
     fn song() -> SongInfo {
@@ -937,6 +730,8 @@ mod tests {
         boxes: Vec<(Rect, Rect)>,
         /// Those of them that can be seen and are no shadows.
         solid: Vec<(Rect, Rect)>,
+        /// Whether each filled box is a shadow, in the order in which they are drawn.
+        shadows: Vec<bool>,
         /// Pictures that boxes are filled with.
         pictures: Vec<TextureId>,
         repaint: Duration,
@@ -951,14 +746,6 @@ mod tests {
             self.find(text).is_some()
         }
 
-        /// The largest text that says this, such as the title of the page.
-        fn title(&self, text: &str) -> Rect {
-            let texts = self.texts.iter().filter(|t| t.text == text);
-            let height = |t: &&Text| t.rect.height();
-            let largest = texts.max_by(|a, b| height(a).total_cmp(&height(b)));
-            largest.expect("title").rect
-        }
-
         fn add(&mut self, shape: &Shape, clip: Rect) {
             match shape {
                 Shape::Vec(shapes) => shapes.iter().for_each(|s| self.add(s, clip)),
@@ -969,6 +756,7 @@ mod tests {
                 }),
                 Shape::Rect(r) => {
                     self.boxes.push((r.rect, clip));
+                    self.shadows.push(r.blur_width > 0.0);
                     if r.blur_width == 0.0 && r.fill != egui::Color32::TRANSPARENT {
                         self.solid.push((r.rect, clip));
                     }
@@ -1008,10 +796,9 @@ mod tests {
             bench
         }
 
-        fn parts(&self) -> Parts {
-            let t = theme(self.screen);
-            let place = self.window.rest(&self.ctx, &t);
-            Parts::of(place.rect, sidebar_width(place, &t), &t)
+        fn parts(&self) -> Placement {
+            let place = self.window.place(&self.ctx, &theme(self.screen));
+            place.expect("an open window")
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Drawn {
@@ -1047,11 +834,10 @@ mod tests {
                 };
                 let ctx = ui.ctx().clone();
                 let material = Material::default();
-                self.window.follow(&ctx, &t, self.settings.prefer());
                 let choice = self.window.show(&ctx, &t, &material, &env, &playing);
                 drawn.choice = drawn.choice.or(choice);
-                let window = self.window.rect(&ctx, &t);
-                let clicked = self.toasts.show(&ctx, &t, window, self.progress.as_ref());
+                let page = self.window.place(&ctx, &t).map(|place| place.page);
+                let clicked = self.toasts.show(&ctx, &t, page, self.progress.as_ref());
                 drawn.clicked = drawn.clicked.take().or(clicked);
             });
             output.textures_delta.clear();
@@ -1090,8 +876,9 @@ mod tests {
         fn entry(&self, index: usize, from_bottom: bool) -> Pos2 {
             let t = theme(self.screen);
             let sidebar = self.parts().sidebar;
-            let step = t.px(NAV_HEIGHT) + t.px(GAP_S);
-            let off = t.px(GAP_M) + t.px(NAV_HEIGHT) / 2.0 + index as f32 * step;
+            let room = sidebar.height() - 2.0 * t.px(GAP_M);
+            let [height, gap] = sidebar::entries(&t, room).map(|v| t.px(v));
+            let off = t.px(GAP_M) + height / 2.0 + index as f32 * (height + gap);
             let y = if from_bottom {
                 sidebar.bottom() - off
             } else {
@@ -1141,7 +928,7 @@ mod tests {
                     let drawn = b.frame(vec![]);
                     // The strip says so too, but not why the page is blocked.
                     why |= drawn.texts.iter().any(|t| {
-                        t.text.contains("Nothing is playing") && t.clip != b.parts().strip
+                        t.text.contains("Nothing is playing") && t.clip != b.parts().controls
                     });
                 }
                 assert_eq!(why, !open, "{page:?}");
@@ -1169,65 +956,151 @@ mod tests {
     }
 
     #[test]
-    fn a_click_outside_closes_the_window_and_one_inside_does_not() {
+    fn the_entries_of_the_sidebar_fit_and_the_actions_are_apart() {
         for (screen, ..) in SCREENS {
-            let mut b = Bench::new(screen, Page::About);
-            let parts = b.parts();
-            let window = parts.sidebar.union(parts.strip);
-            for outside in [
-                Pos2::new(5.0, 5.0),
-                window.left_center() - Vec2::new(4.0, 0.0),
-                window.center_bottom() + Vec2::new(0.0, 4.0),
-            ] {
-                assert_eq!(
-                    b.click(outside),
-                    Some(Choice::Close),
-                    "{screen:?} {outside}"
-                );
-            }
-            for inside in [
-                window.left_top() + Vec2::splat(8.0),
-                parts.header.center(),
-                parts.page.center(),
-                parts.page.left_bottom() + Vec2::new(8.0, -8.0),
-                parts.sidebar.left_center() + Vec2::new(4.0, 0.0),
-                parts.strip.left_center() + Vec2::new(8.0, 0.0),
-                parts.strip.right_bottom() - Vec2::splat(8.0),
-            ] {
-                assert_eq!(b.click(inside), None, "{screen:?} {inside}");
-            }
-            // The close button.
+            let b = Bench::new(screen, Page::About);
             let t = theme(b.screen);
-            let off = t.px(GAP_L) + t.px(CONTROL_HEIGHT) / 2.0;
-            let button = parts.header.right_top() + Vec2::new(-off, t.px(HEADER_MIDDLE));
-            assert_eq!(b.click(button), Some(Choice::Close), "{screen:?}");
-            assert_eq!(b.through, 0, "{screen:?}");
+            let room = b.parts().sidebar.height() - 2.0 * t.px(GAP_M);
+            let [height, gap] = sidebar::entries(&t, room);
+            assert_eq!(height == NAV_HEIGHT, screen[1] > 480.0, "{screen:?}");
+            let apart = b.entry(1, true).y - b.entry(5, false).y - t.px(height);
+            assert!(apart > 1.9 * t.px(gap), "{screen:?} {apart}");
         }
     }
 
     #[test]
-    fn the_strip_works_on_every_page() {
-        let toggle = Some(Choice::Playback(Command::TogglePause));
+    fn a_click_outside_closes_the_window_and_one_inside_does_not() {
         for (screen, ..) in SCREENS {
             for page in PAGES {
                 let mut b = Bench::new(screen, page);
-                let parts = b.parts();
-                assert_eq!(parts.page.bottom(), parts.strip.top());
-                let height = theme(b.screen).px(STRIP_HEIGHT);
-                assert_eq!(parts.strip.height(), height, "{screen:?}");
-                // Its largest button, wherever the parts beside it leave it.
+                let Placement {
+                    sidebar,
+                    page,
+                    controls,
+                    ..
+                } = b.parts();
+                let near = 4.0;
+                let mut outside = vec![
+                    Pos2::new(5.0, 5.0),
+                    sidebar.left_center() - Vec2::new(near, 0.0),
+                    page.right_center() + Vec2::new(near, 0.0),
+                    controls.center_bottom() + Vec2::new(0.0, near),
+                    // Below the sidebar, beside the controls.
+                    Pos2::new(sidebar.center().x, controls.center().y),
+                    controls.left_center() - Vec2::new(near, 0.0),
+                ];
+                if controls.right() + 2.0 * near < page.right() {
+                    outside.push(controls.right_center() + Vec2::new(near, 0.0));
+                }
+                for at in outside {
+                    assert_eq!(b.click(at), Some(Choice::Close), "{screen:?} {at}");
+                }
+                for inside in [
+                    sidebar.left_top() + Vec2::splat(8.0),
+                    sidebar.left_center() + Vec2::new(near, 0.0),
+                    page.left_bottom() + Vec2::new(8.0, -8.0),
+                    page.center_top() + Vec2::new(0.0, near),
+                    controls.left_center() + Vec2::new(near, 0.0),
+                    controls.right_center() - Vec2::new(near, 0.0),
+                    // The gaps between the panels.
+                    Pos2::new((sidebar.right() + page.left()) / 2.0, page.center().y),
+                    Pos2::new(controls.center().x, (page.bottom() + controls.top()) / 2.0),
+                ] {
+                    assert_eq!(b.click(inside), None, "{screen:?} {inside}");
+                }
+                assert_eq!(b.through, 0, "{screen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_panel_casts_its_shadow_on_another() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::About);
+        let place = b.parts();
+        let drawn = b.frame(vec![]);
+        let panels = [place.sidebar, place.page, place.controls];
+        let of = |shadow: bool, panel: Rect| {
+            let boxes = drawn.boxes.iter().zip(&drawn.shadows).enumerate();
+            let mut found = boxes.filter(|(_, ((rect, _), is))| {
+                **is == shadow && (rect.center().x - panel.center().x).abs() < 0.5 && {
+                    // A shadow is moved down.
+                    (rect.size() - panel.size()).length() < 1.0
+                }
+            });
+            found.next().expect("a panel").0
+        };
+        let last = panels.map(|panel| of(true, panel)).into_iter().max();
+        let first = panels.map(|panel| of(false, panel)).into_iter().min();
+        assert!(last < first, "{last:?} {first:?}");
+    }
+
+    /// Everything that can be done with the controls is there, whole and in the same place, on every
+    /// page.
+    #[test]
+    fn the_controls_work_on_every_page() {
+        for (screen, ..) in SCREENS {
+            let mut places = vec![];
+            for page in PAGES {
+                let mut b = Bench::new(screen, page);
                 b.frame(vec![]);
-                let side = theme(b.screen).px(40.0);
                 let drawn = b.frame(vec![]);
-                let play = drawn.boxes.iter().find(|(rect, clip)| {
-                    *clip == parts.strip
-                        && rect.size() == Vec2::splat(side)
-                        && rect.center().x > parts.strip.left() + theme(b.screen).px(70.0)
-                });
-                let (play, _) = play.expect("play button");
-                assert_eq!(b.click(play.center()), toggle, "{screen:?} {page:?}");
+                let bar = b.parts().controls;
+                places.push(b.parts());
+                let middle = bar.center();
+                let t = theme(b.screen);
+                for text in drawn.texts.iter().filter(|t| t.clip == bar) {
+                    assert!(bar.contains_rect(text.rect), "{screen:?} {}", text.text);
+                }
+                assert!(drawn
+                    .texts
+                    .iter()
+                    .any(|t| t.clip == bar && t.text == "0:05"));
+                for (off, command) in [
+                    (-81.0, Command::ToggleRandom),
+                    (-43.0, Command::Previous),
+                    (0.0, Command::TogglePause),
+                    (43.0, Command::Next),
+                    (81.0, Command::ToggleRepeat),
+                ] {
+                    let at = middle + Vec2::new(off * t.scale, 0.0);
+                    let choice = Some(Choice::Playback(command));
+                    assert_eq!(b.click(at), choice, "{screen:?} {page:?}");
+                }
                 assert_eq!(b.window.page(), Some(page));
                 assert_eq!(b.through, 0);
+            }
+            places.dedup();
+            assert_eq!(places.len(), 1, "{screen:?} {places:?}");
+        }
+    }
+
+    #[test]
+    fn no_page_draws_its_own_name_or_a_close_button() {
+        for (screen, ..) in SCREENS {
+            for page in PAGES {
+                let mut b = Bench::new(screen, page);
+                b.frame(vec![]);
+                let drawn = b.frame(vec![]);
+                let Placement { page: area, .. } = b.parts();
+                let on_page = |t: &&Text| area.contains_rect(t.clip);
+                let texts: Vec<&Text> = drawn.texts.iter().filter(on_page).collect();
+                // The Shortcuts page names the others, but not itself.
+                let named = texts.iter().any(|t| t.text == page.title());
+                assert!(!named, "{screen:?} {page:?}");
+                // What it has begins at its padding.
+                let t = theme(b.screen);
+                let top = area.top() + t.px(GAP_XL);
+                let boxes = drawn.solid.iter().filter(|(_, clip)| *clip == area);
+                let boxes = boxes.map(|(rect, _)| rect.top());
+                let tops = texts.iter().map(|t| t.rect.top()).chain(boxes);
+                let first = tops.fold(f32::INFINITY, f32::min);
+                assert!(
+                    (first - top).abs() < 1.5,
+                    "{screen:?} {page:?} {first} {top}"
+                );
+                // Where such a button would be.
+                let corner = area.right_top() + Vec2::new(-t.px(31.0), t.px(32.0));
+                assert_ne!(b.click(corner), Some(Choice::Close), "{screen:?}");
             }
         }
     }
@@ -1241,7 +1114,7 @@ mod tests {
                     b.frame(vec![]);
                 }
                 let rest = b.frame(vec![]);
-                assert!(rest.find(page.title()).is_some());
+                assert!(!rest.texts.is_empty());
                 assert!(
                     rest.repaint > Duration::from_secs(60),
                     "{screen:?} {page:?}"
@@ -1256,11 +1129,12 @@ mod tests {
         for _ in 0..10 {
             b.frame(vec![]);
         }
+        let quit = b.entry(0, true);
         b.window.close();
         // It fades out over a few frames.
         let fading = b.frame(vec![]);
         assert!(fading.find("Encore").is_some());
-        assert_eq!(b.click(b.entry(0, true)), None);
+        assert_eq!(b.click(quit), None);
         for _ in 0..5 {
             b.frame(vec![]);
         }
@@ -1268,7 +1142,7 @@ mod tests {
         assert!(closed.texts.is_empty() && closed.boxes.is_empty());
         assert!(closed.repaint > Duration::from_secs(60));
         let before = b.through;
-        assert_eq!(b.click(b.entry(0, true)), None);
+        assert_eq!(b.click(quit), None);
         assert_eq!(b.through, before + 1);
     }
 
@@ -1312,8 +1186,9 @@ mod tests {
             }
             drawn = b.frame(vec![]);
         }
-        let end = drawn
-            .find(last)
+        let mut texts = drawn.texts.iter();
+        let end = texts
+            .find(|t| t.text == last && on_page(&t.clip))
             .unwrap_or_else(|| panic!("{screen}: no {last}"));
         assert!(page.contains_rect(end.rect), "{screen} {:?}", end.rect);
     }
@@ -1357,7 +1232,7 @@ mod tests {
         b.player.next = (queue == Queue::Next).then(song);
     }
 
-    /// The Now playing page as it is drawn.
+    /// The Home page as it is drawn.
     struct Shown {
         /// The song is below its cover, not beside it.
         poster: bool,
@@ -1366,7 +1241,7 @@ mod tests {
         empty: f32,
     }
 
-    fn now_playing(b: &mut Bench) -> Shown {
+    fn home(b: &mut Bench) -> Shown {
         b.frame(vec![]);
         let drawn = b.frame(vec![]);
         let page = b.parts().page;
@@ -1388,7 +1263,7 @@ mod tests {
     }
 
     #[test]
-    fn now_playing_fits_its_area_at_every_size() {
+    fn home_fits_its_area_at_every_size() {
         let screens = SCREENS.map(|(screen, ..)| screen);
         let others = [
             [860.0, 998.0],
@@ -1401,19 +1276,26 @@ mod tests {
         for screen in screens.into_iter().chain(others) {
             for title in ["Lanterns Over Water", &endless()] {
                 for queue in [Queue::Next, Queue::End, Queue::Untold] {
-                    let mut b = Bench::new(screen, Page::NowPlaying);
+                    let mut b = Bench::new(screen, Page::Home);
                     play(&mut b, title, queue);
-                    let shown = now_playing(&mut b);
+                    let shown = home(&mut b);
                     let t = theme(b.screen);
                     if shown.poster {
                         posters.push((screen, title.len() < 20, queue));
-                        assert!(shown.empty.abs() <= t.px(GAP_XL) + 1.0, "{screen:?}");
+                        // What comes next is at its end.
+                        let ends = shown.empty.abs() <= t.px(GAP_XL) + 1.0;
+                        assert!(ends || queue == Queue::Untold, "{screen:?}");
                         let page = b.parts().page;
                         assert!((shown.cover.center().x - page.center().x).abs() < 1.0);
                         // Its shadow is whole.
                         assert!(shown.cover.left() - page.left() >= t.px(GAP_XL) - 1.0);
                     }
-                    assert_page_fits(&mut b, "Repeat");
+                    let last = match queue {
+                        Queue::Next => "Up next",
+                        Queue::End => "This is the last song in the queue",
+                        Queue::Untold => title,
+                    };
+                    assert_page_fits(&mut b, last);
                 }
             }
         }
@@ -1430,15 +1312,15 @@ mod tests {
     }
 
     #[test]
-    fn now_playing_is_a_poster_from_its_limits_on() {
+    fn home_is_a_poster_from_its_limits_on() {
         // Where the cover beside the song would leave a hole below it.
-        let mut b = Bench::new([909.0, 700.0], Page::NowPlaying);
+        let mut b = Bench::new([909.0, 700.0], Page::Home);
         play(&mut b, "Lanterns Over Water", Queue::Next);
         let mut last: Option<Shown> = None;
         let mut changes = 0;
         for height in (700..=998).step_by(2) {
             b.screen.y = height as f32;
-            let shown = now_playing(&mut b);
+            let shown = home(&mut b);
             let hole = 80.0 + GAP_XL;
             if !shown.poster {
                 assert!(shown.empty < hole + 1.0, "{height} {}", shown.empty);
@@ -1453,15 +1335,15 @@ mod tests {
         assert_eq!(changes, 1);
 
         // Where the texts leave it a large cover.
-        let mut b = Bench::new([981.0, 998.0], Page::NowPlaying);
+        let mut b = Bench::new([981.0, 820.0], Page::Home);
         play(&mut b, "Lanterns Over Water", Queue::Next);
-        let short = now_playing(&mut b);
+        let short = home(&mut b);
         assert!(short.poster && short.cover.width() >= 300.0);
         play(&mut b, &endless(), Queue::Next);
-        assert!(!now_playing(&mut b).poster);
+        assert!(!home(&mut b).poster);
         // With more height for them it has one again.
-        b.screen.x = 979.0;
-        let tall = now_playing(&mut b);
+        b.screen = Vec2::new(979.0, 998.0);
+        let tall = home(&mut b);
         assert!(tall.poster && tall.cover.width() >= 300.0);
     }
 
@@ -1506,12 +1388,13 @@ mod tests {
 
     #[test]
     fn display_has_two_columns_in_less_width_than_other_pages() {
-        // Of the width, 48 are beside the window and 64 are its sidebar.
+        // Of the width, 48 are beside the window, 12 are the gap between the panels and 64 or, in
+        // the wider ones, 200 are the sidebar.
         for (width, page, two) in [
-            (892.0, Page::Display, true),
-            (891.0, Page::Display, false),
-            (979.0, Page::About, true),
-            (971.0, Page::About, false),
+            (904.0, Page::Display, true),
+            (903.0, Page::Display, false),
+            (1120.0, Page::About, true),
+            (1119.0, Page::About, false),
         ] {
             let mut b = Bench::new([width, 998.0], page);
             let drawn = b.frame(vec![]);
@@ -1525,34 +1408,11 @@ mod tests {
     }
 
     #[test]
-    fn the_window_is_right_of_handwritten_lyrics() {
-        for align in [LyricsAlign::Left, LyricsAlign::Right] {
-            for screen in [[1280.0, 720.0], [1920.0, 1080.0]] {
-                for (id, right) in [("handwritten", true), ("classic", false)] {
-                    let mut b = Bench::new(screen, Page::About);
-                    b.settings.layout = layout(id);
-                    b.settings.lyrics_align.insert(layout(id), align);
-                    b.frame(vec![]);
-                    b.window.open(Page::Display);
-                    for _ in 0..10 {
-                        b.frame(vec![]);
-                    }
-                    let left = b.parts().sidebar.left();
-                    assert_eq!(left > screen[0] / 3.0, right, "{id} {screen:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn display_fits_its_area_at_every_size() {
         for (screen, ..) in SCREENS {
-            for prefer in PREFER {
-                let mut b = Bench::new(screen, Page::Display);
-                b.settings.fonts = fonts(&["Figtree", "/nonexistent/A Font With a Name So Long That No Chip Can Take It All In-Regular.ttf", "/nonexistent/B.ttf"]);
-                b.window.prefer = prefer;
-                assert_page_fits(&mut b, "Mouse cursor");
-            }
+            let mut b = Bench::new(screen, Page::Display);
+            b.settings.fonts = fonts(&["Figtree", "/nonexistent/A Font With a Name So Long That No Chip Can Take It All In-Regular.ttf", "/nonexistent/B.ttf"]);
+            assert_page_fits(&mut b, "Mouse cursor");
         }
     }
 
@@ -1707,114 +1567,6 @@ mod tests {
             assert!(name.rect.bottom() < card.rect.top());
             let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
             assert!(drawn.has(version) && drawn.has("Size"));
-        }
-    }
-
-    /// Where the window's page has its title, from the left end of Encore's window.
-    fn title_at(b: &mut Bench, page: Page) -> f32 {
-        b.frame(vec![]).title(page.title()).left()
-    }
-
-    #[test]
-    fn the_window_moves_between_the_middle_and_its_dock() {
-        for (screen, right) in [([1920.0, 1080.0], true), ([3840.0, 2160.0], false)] {
-            let mut b = Bench::new(screen, Page::About);
-            let align = if right {
-                LyricsAlign::Left
-            } else {
-                LyricsAlign::Right
-            };
-            b.settings.lyrics_align.insert(b.settings.layout, align);
-            for _ in 0..10 {
-                b.frame(vec![]);
-            }
-            let start = title_at(&mut b, Page::About);
-            for (to, back) in [(Page::Display, false), (Page::About, true)] {
-                b.window.open(to);
-                let from = title_at(&mut b, to);
-                let end = b.parts().header.left() + theme(b.screen).px(GAP_XL);
-                assert!((from - end).abs() > 100.0, "{from} {end}");
-                let mut last = from;
-                let mut moves = 0;
-                for _ in 0..12 {
-                    let drawn = b.frame(vec![]);
-                    let now = drawn.title(to.title()).left();
-                    assert_eq!((now - last) * (end - last).signum(), (now - last).abs());
-                    let moving = now != last;
-                    moves += usize::from(moving);
-                    // While it moves, the next frame comes at once.
-                    assert!(!moving || now == end || drawn.repaint < Duration::from_millis(50));
-                    last = now;
-                }
-                assert!((4..=6).contains(&moves), "{moves}");
-                assert_eq!(last, end);
-                assert_eq!(last == start, back);
-                let rest = b.frame(vec![]);
-                assert!(rest.repaint > Duration::from_secs(60));
-            }
-        }
-    }
-
-    #[test]
-    fn a_window_opens_in_its_place() {
-        let mut b = Bench::new([1920.0, 1080.0], Page::About);
-        for page in [Page::Display, Page::About] {
-            b.window.close();
-            for _ in 0..10 {
-                b.frame(vec![]);
-            }
-            b.window.open(page);
-            b.frame(vec![]);
-            let end = b.parts().header.left() + theme(b.screen).px(GAP_XL);
-            for _ in 0..5 {
-                assert_eq!(title_at(&mut b, page), end, "{page:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_side_does_not_change_while_the_window_is_docked() {
-        // At the side, and at an end.
-        for (screen, axis) in [([1920.0, 1080.0], 0), ([1080.0, 1920.0], 1)] {
-            let mut b = Bench::new(screen, Page::Display);
-            b.settings.layout = layout("encore-classic");
-            let align = |b: &mut Bench, align| {
-                b.settings
-                    .lyrics_align
-                    .insert(layout("encore-classic"), align);
-                b.settings.lyrics_align.insert(layout("blend"), align);
-            };
-            align(&mut b, LyricsAlign::Left);
-            b.window.close();
-            for _ in 0..10 {
-                b.frame(vec![]);
-            }
-            b.window.open(Page::Display);
-            for _ in 0..10 {
-                b.frame(vec![]);
-            }
-            // Right of the lyrics on the left, and below those at the top.
-            let docked = b.parts();
-            let far = |parts: &Parts, b: &Bench| parts.header.center()[axis] > b.screen[axis] / 2.0;
-            assert!(far(&docked, &b), "{screen:?}");
-
-            align(&mut b, LyricsAlign::Right);
-            b.settings.layout = layout("blend");
-            for _ in 0..10 {
-                b.frame(vec![]);
-            }
-            assert_eq!(b.parts().header, docked.header, "{screen:?}");
-
-            // On another page it is in the middle, and docks anew from there.
-            b.window.open(Page::About);
-            for _ in 0..10 {
-                b.frame(vec![]);
-            }
-            b.window.open(Page::Display);
-            for _ in 0..10 {
-                b.frame(vec![]);
-            }
-            assert!(!far(&b.parts(), &b), "{screen:?}");
         }
     }
 
@@ -2171,9 +1923,9 @@ mod tests {
     }
 
     #[test]
-    fn now_playing_shows_the_song_and_what_comes_next() {
+    fn home_shows_the_song_and_what_comes_next() {
         for (screen, ..) in SCREENS {
-            let mut b = Bench::new(screen, Page::NowPlaying);
+            let mut b = Bench::new(screen, Page::Home);
             let page = b.parts().page;
             let on_page = |b: &mut Bench| -> Vec<String> {
                 b.frame(vec![]);
@@ -2220,16 +1972,16 @@ mod tests {
             for text in ["Slow Harbour", "Up next", end, ""] {
                 assert!(!has(&shown, text), "{screen:?} {text}");
             }
-            for text in ["Lanterns Over Water", "Marlow Fern", "Player"] {
+            for text in ["Lanterns Over Water", "Marlow Fern"] {
                 assert!(has(&shown, text), "{screen:?} {text}");
             }
-            assert_page_fits(&mut b, "Spotify");
+            assert_page_fits(&mut b, "Marlow Fern");
         }
     }
 
     #[test]
     fn the_cover_of_the_next_song_is_never_that_of_another() {
-        let mut b = Bench::new([1920.0, 1080.0], Page::NowPlaying);
+        let mut b = Bench::new([1920.0, 1080.0], Page::Home);
         let image = egui::ColorImage::filled([4, 4], egui::Color32::RED);
         let thumb = crate::art::upload_thumb(&b.ctx, "next.flac", image);
         let id = thumb.texture.id();
@@ -2244,24 +1996,7 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_and_repeat_are_switched_at_the_player() {
-        for (screen, ..) in SCREENS.into_iter().skip(1) {
-            let mut b = Bench::new(screen, Page::NowPlaying);
-            for (label, command) in [
-                ("Shuffle", Command::ToggleRandom),
-                ("Repeat", Command::ToggleRepeat),
-            ] {
-                let choice = click_on(&mut b, label);
-                assert_eq!(choice, Some(Choice::Playback(command)), "{screen:?}");
-            }
-            // The player is no choice.
-            assert_eq!(click_on(&mut b, "Player"), None);
-            assert_eq!(b.window.page(), Some(Page::NowPlaying));
-        }
-    }
-
-    #[test]
-    fn without_a_song_now_playing_says_what_encore_waits_for() {
+    fn without_a_song_home_says_what_encore_waits_for() {
         let some_app = "an app that has media controls, such as a browser or Spotify";
         for (screen, ..) in SCREENS {
             for (source, app, title, hint) in [
@@ -2286,7 +2021,7 @@ mod tests {
                     "in spotify.",
                 ),
             ] {
-                let mut b = Bench::new(screen, Page::NowPlaying);
+                let mut b = Bench::new(screen, Page::Home);
                 b.player = PlayerState::default();
                 b.config.mpd_host = "hunter2@media.lan".into();
                 b.config.source = source;
@@ -2297,7 +2032,7 @@ mod tests {
                 assert!((title.rect.center().x - page.center().x).abs() < 1.0);
                 assert!(drawn.texts.iter().any(|t| t.text.contains(hint)), "{hint}");
                 assert!(!drawn.texts.iter().any(|t| t.text.contains("hunter2")));
-                assert!(!drawn.has("Up next") && !drawn.has("Player"));
+                assert!(!drawn.has("Up next"));
                 let choice = click_on(&mut b, "Open About");
                 assert_eq!(choice, Some(Choice::Page(Page::About)), "{screen:?}");
 

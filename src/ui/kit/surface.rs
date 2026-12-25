@@ -12,7 +12,6 @@ use super::super::backdrop;
 use super::super::panel_theme::{PanelTheme, FOOT};
 use super::super::widgets::lerp;
 use super::super::{cover_rect, with_alpha, ArtView, FULL_UV};
-use super::WINDOW_RADIUS;
 use crate::art::ArtTextures;
 
 /// Brightness of a cover in the base of dark panels, and the mean luminance from which on it is
@@ -23,9 +22,6 @@ const COVER_BRIGHTNESS: f32 = 0.11;
 /// cover has its full opacity.
 const DARK_COVER: f32 = 0.2;
 const LIGHT_COVER: f32 = 0.35;
-
-/// Opacity of the level of the sidebar and of the strip over the base.
-const SIDE: f32 = 0.55;
 
 /// The colour ramp from transparent at the top to opaque at the bottom, over the whole of a
 /// rect: between the middles of the texture's two texels.
@@ -71,10 +67,11 @@ impl<'a> Material<'a> {
         }
     }
 
-    /// The base of a window over `rect`, with its shadow: the covers, strongly tinted, with more
-    /// of their hue towards the bottom, and faint grain against banding.
-    pub fn base(&self, ctx: &Context, t: &PanelTheme, rect: Rect) -> Shape {
-        let radius = CornerRadius::from(t.px(WINDOW_RADIUS));
+    /// The base of a window or panel over `rect`, whose corners have this `radius`, with its shadow:
+    /// the covers, strongly tinted, with more of their hue towards the bottom, and faint grain
+    /// against banding.
+    pub fn base(&self, ctx: &Context, t: &PanelTheme, rect: Rect, radius: f32) -> Shape {
+        let radius = CornerRadius::from(t.px(radius));
         let layer = |fill: Color32| RectShape::filled(rect, radius, fill);
         let [edge, fill] = raised(t, rect, radius, t.base);
         let mut shapes = vec![shadow(t, 12.0, 48.0, 140).as_shape(rect, radius).into()];
@@ -85,7 +82,7 @@ impl<'a> Material<'a> {
             let covers = previous
                 .into_iter()
                 .chain(art.current.map(|a| (a, art.fade)));
-            shapes.extend(covers.flat_map(|(art, opacity)| cover(t, art, opacity, rect)));
+            shapes.extend(covers.flat_map(|(art, opacity)| cover(t, art, opacity, rect, radius)));
             shapes.push(layer(with_alpha(t.base, t.tint())).into());
         }
         let foot = layer(with_alpha(t.foot, FOOT));
@@ -96,31 +93,15 @@ impl<'a> Material<'a> {
     }
 }
 
-/// The left side of a window over `rect`, on its base: a level above it, with a little of the cover
-/// showing through.
-pub fn side(t: &PanelTheme, rect: Rect) -> Shape {
-    let radius = t.px(WINDOW_RADIUS).round() as u8;
-    let radius = CornerRadius {
-        nw: radius,
-        sw: radius,
-        ..CornerRadius::ZERO
-    };
-    RectShape::filled(rect, radius, with_alpha(t.card, SIDE)).into()
-}
-
-/// The strip across the bottom of a window over `rect`, right of its [`side`] and level with it.
-pub fn strip(t: &PanelTheme, rect: Rect) -> Shape {
-    let radius = CornerRadius {
-        se: t.px(WINDOW_RADIUS).round() as u8,
-        ..CornerRadius::ZERO
-    };
-    RectShape::filled(rect, radius, with_alpha(t.card, SIDE)).into()
-}
-
 /// The cover `art` in the base over `rect`, below its tint, with `opacity` over what is there: its
 /// colour field, too soft to show a shape behind text.
-fn cover(t: &PanelTheme, art: &ArtTextures, opacity: f32, rect: Rect) -> [Shape; 2] {
-    let radius = CornerRadius::from(t.px(WINDOW_RADIUS));
+fn cover(
+    t: &PanelTheme,
+    art: &ArtTextures,
+    opacity: f32,
+    rect: Rect,
+    radius: CornerRadius,
+) -> [Shape; 2] {
     let brightness = lerp(dimming(art), 1.0, t.light);
     let color = Color32::BLACK.lerp_to_gamma(Color32::WHITE, brightness);
     let strength = lerp(1.0, strength(art), t.light) * opacity;
@@ -222,6 +203,7 @@ mod tests {
 
     use super::super::super::panel_theme::BRIGHTEST_TEXEL;
     use super::super::super::scheme::{contrast, luminance, mix, to_hsl, Scheme};
+    use super::super::WINDOW_RADIUS;
     use super::*;
     use crate::art::{cover_images, upload, ArtImages};
 
@@ -251,7 +233,7 @@ mod tests {
     fn textures(ctx: &Context, material: &Material, light: bool) -> Vec<TextureId> {
         let t = material.theme(light, WINDOW);
         let rect = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(1184.0, 614.0));
-        let Shape::Vec(shapes) = material.base(ctx, &t, rect) else {
+        let Shape::Vec(shapes) = material.base(ctx, &t, rect, WINDOW_RADIUS) else {
             panic!("the base is several shapes");
         };
         let texture = |shape: &Shape| match shape {
@@ -348,42 +330,6 @@ mod tests {
             let brightest = pixels.into_iter().map(|c| luminance(dark(c)));
             let brightest = brightest.fold(0.0, f32::max);
             assert!(brightest <= most, "cover {i}: {brightest} over {most}");
-        }
-    }
-
-    #[test]
-    fn texts_are_readable_on_the_side_and_the_strip_of_a_window() {
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
-        for color in [RED, BLUE, [0; 3], [255; 3], [250, 220, 40]] {
-            let cover = Color32::from_rgb(color[0], color[1], color[2]);
-            let scheme = Scheme::from_art(cover);
-            for (light, texels) in [(false, [0, BRIGHTEST_TEXEL]), (true, [0, 255])] {
-                let t = PanelTheme::new(Some((&scheme, cover)), light, WINDOW);
-                let Shape::Rect(side) = side(&t, rect) else {
-                    panic!("the side is one shape");
-                };
-                let Shape::Rect(strip) = strip(&t, rect) else {
-                    panic!("the strip is one shape");
-                };
-                assert_eq!(side.fill, strip.fill);
-                for texel in texels {
-                    let top = mix(t.base, Color32::from_gray(texel), t.tint());
-                    for base in [top, mix(t.foot, top, FOOT)] {
-                        let surface = base.blend(side.fill);
-                        for (role, min) in [
-                            (t.heading, 9.0),
-                            (t.text, 7.0),
-                            (t.body, 4.5),
-                            (t.accent, 4.5),
-                            (t.muted, 3.5),
-                            (t.disabled_text(), 3.0),
-                        ] {
-                            let ratio = contrast(role, surface);
-                            assert!(ratio >= min, "{color:?} light {light} {ratio}");
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -581,9 +527,8 @@ mod tests {
 
     /// Measured with the cover in the base, which makes it lighter than its own level.
     #[test]
-    fn the_side_the_strip_and_the_cards_stand_out_from_the_page() {
+    fn the_cards_stand_out_from_the_page() {
         let ctx = Context::default();
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
         for (name, stripes) in [
             ("bright", &[(14, SKY), (12, SAND), (6, CORAL)][..]),
             ("violet", &[(20, [140, 40, 170]), (12, [60, 30, 110])]),
@@ -595,29 +540,18 @@ mod tests {
             let field = images(32, 32, |x, _| colors[x as usize]).field.pixels;
             for light in [false, true] {
                 let t = theme(&art, light);
-                let [side, strip] = [side(&t, rect), strip(&t, rect)].map(|shape| match shape {
-                    Shape::Rect(shape) => shape.fill,
-                    _ => panic!("one shape"),
-                });
                 let brightness = if light { 1.0 } else { dimming(&art) };
                 let strength = if light { strength(&art) } else { 1.0 };
-                // At the top of the page and, for the strip too, at its foot. A card is a step
-                // above both.
-                for (over, foot, min) in [
-                    (side, 0.0, 1.05),
-                    (side, FOOT, 1.05),
-                    (strip, FOOT, 1.05),
-                    (t.card, 0.0, 1.11),
-                    (t.card, FOOT, 1.11),
-                ] {
+                // At the top of the page and at its foot.
+                for foot in [0.0, FOOT] {
                     let ratios = field.iter().map(|&texel| {
                         let cover = Color32::BLACK.lerp_to_gamma(texel, brightness);
                         let under = mix(cover, t.base, strength);
                         let page = mix(t.foot, mix(t.base, under, t.tint()), foot);
-                        contrast(page.blend(over), page)
+                        contrast(t.card, page)
                     });
                     let mean = ratios.sum::<f32>() / field.len() as f32;
-                    assert!(mean >= min, "{name} {light} {over:?} {foot} {mean}");
+                    assert!(mean >= 1.11, "{name} {light} {foot} {mean}");
                 }
             }
         }

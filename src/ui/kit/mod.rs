@@ -40,8 +40,13 @@ const SMALL: f32 = 12.5;
 /// the widest.
 const DIGIT: f32 = 0.62;
 
-/// Corner radii.
+/// Height of a floating bar, whose ends are round.
+pub const BAR_HEIGHT: f32 = 64.0;
+
+/// Corner radii: of a window and of each of its panels, of a floating bar, of a card and of a
+/// control.
 pub const WINDOW_RADIUS: f32 = 20.0;
+pub const BAR_RADIUS: f32 = BAR_HEIGHT / 2.0;
 pub const CARD_RADIUS: f32 = 14.0;
 pub const CONTROL_RADIUS: f32 = 12.0;
 
@@ -173,7 +178,7 @@ pub fn window<R>(
     let under = ui.painter().add(Shape::Noop);
     let frame = Frame::new().inner_margin(window_margin(t));
     let shown = frame.show(ui, contents);
-    let base = material.base(ui.ctx(), t, shown.response.rect);
+    let base = material.base(ui.ctx(), t, shown.response.rect, WINDOW_RADIUS);
     ui.painter().set(under, base);
     shown.inner
 }
@@ -688,13 +693,14 @@ mod tests {
     const PLACE: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(60.0, 40.0));
 
     /// An entry of a sidebar with its label.
-    fn nav(ui: &mut Ui, t: &PanelTheme, emphasis: Emphasis, enabled: bool) -> Response {
+    fn nav(ui: &mut Ui, t: &PanelTheme, on: bool, enabled: bool) -> Response {
         let item = NavItem {
             icon: Icon::About,
             label: "Right",
-            emphasis,
+            on,
             blocked: (!enabled).then_some("Why"),
             icon_only: false,
+            height: NAV_HEIGHT,
         };
         nav_item(ui, t, &item)
     }
@@ -712,7 +718,7 @@ mod tests {
                 let setting = Setting::full(Icon::Motion, "Motion", "Hint");
                 switch_row(ui, t, &setting.blocked(Some("Why")), true);
             },
-            |ui, t| drop(nav(ui, t, Emphasis::Secondary, false)),
+            |ui, t| drop(nav(ui, t, false, false)),
         ];
         for t in looks() {
             for (i, draw) in controls.into_iter().enumerate() {
@@ -727,19 +733,6 @@ mod tests {
                     assert_ne!(fill, t.accent, "{i}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn a_disabled_text_button_is_readable_on_a_card() {
-        for t in looks() {
-            let id = Id::unique("step");
-            let drawn = shapes(|ui| drop(text_button(ui, &t, PLACE, id, "+5 s", false)));
-            let [(text, fill)] = inks(&t, &drawn)[..] else {
-                panic!("one text");
-            };
-            let fill = t.card.blend(fill);
-            assert!(contrast(text, fill) >= 3.0, "{fill:?} {text:?}");
         }
     }
 
@@ -760,15 +753,13 @@ mod tests {
 
     #[test]
     fn a_press_darkens_and_stays_readable() {
-        let controls: [Draw; 8] = [
+        let controls: [Draw; 6] = [
             |ui, t| drop(chip(ui, t, "Right", true, true)),
             |ui, t| drop(chip(ui, t, "Right", false, true)),
             |ui, t| drop(button(ui, t, Emphasis::Secondary, None, "Right", true)),
             |ui, t| drop(button(ui, t, Emphasis::Quiet, None, "Right", true)),
             |ui, t| drop(segmented(ui, t, &["Right", "Left"], 1, true)),
-            |ui, t| drop(nav(ui, t, Emphasis::Secondary, true)),
-            |ui, t| drop(nav(ui, t, Emphasis::Quiet, true)),
-            |ui, t| drop(text_button(ui, t, PLACE, Id::unique("step"), "+5 s", true)),
+            |ui, t| drop(nav(ui, t, false, true)),
         ];
         let pos = Pos2::new(30.0, 15.0);
         let hovered = vec![Event::PointerMoved(pos)];
@@ -839,11 +830,10 @@ mod tests {
                 takes_click(|ui| button(ui, &t, Emphasis::Primary, None, "Save", enabled)),
                 takes_click(|ui| icon_button(ui, &t, place, id, Icon::Cross, false, enabled)),
                 takes_click(|ui| nudge(ui, &t, place, id, Icon::Plus, enabled)),
-                takes_click(|ui| nav(ui, &t, Emphasis::Secondary, enabled)),
-                takes_click(|ui| text_button(ui, &t, place, id, "+5 s", enabled)),
+                takes_click(|ui| nav(ui, &t, false, enabled)),
                 takes_click(|ui| play_button(ui, &t, place, id, true, enabled)),
             ];
-            assert_eq!(taken, [enabled; 8]);
+            assert_eq!(taken, [enabled; 7]);
         }
     }
 

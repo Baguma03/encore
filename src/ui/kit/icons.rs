@@ -28,7 +28,9 @@ type Point = [f32; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
-    // Pages, besides the song and the lyrics.
+    // Pages, besides the lyrics.
+    /// A house.
+    Home,
     /// A screen.
     Display,
     /// An arrow out of a tray.
@@ -84,7 +86,8 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 39] = [
+    pub const ALL: [Icon; 40] = [
+        Icon::Home,
         Icon::Display,
         Icon::Export,
         Icon::Shortcuts,
@@ -140,6 +143,17 @@ impl Icon {
             blur: 1.0 / ppp,
         };
         match self {
+            Icon::Home => {
+                let house = [
+                    [4.0, 10.0],
+                    [12.0, 3.33],
+                    [20.0, 10.0],
+                    [20.0, 20.0],
+                    [4.0, 20.0],
+                ];
+                pen.outline(&house, 2.5);
+                pen.line(&[[12.0, 14.67], [12.0, 20.0]]);
+            }
             Icon::Display => {
                 pen.frame([2.67, 4.0], [21.33, 16.0], 3.0);
                 pen.line(&[[12.0, 16.0], [12.0, 20.0]]);

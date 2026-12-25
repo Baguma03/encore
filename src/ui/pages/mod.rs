@@ -3,7 +3,7 @@
 
 pub mod about;
 pub mod display;
-pub mod now_playing;
+pub mod home;
 pub mod shortcuts;
 
 use egui::Key;
@@ -19,7 +19,7 @@ use crate::player::{Command, PlayerState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    NowPlaying,
+    Home,
     Display,
     Lyrics,
     Export,
@@ -30,7 +30,7 @@ pub enum Page {
 impl Page {
     /// Every page, in the order of the sidebar.
     pub const ALL: [Self; 6] = [
-        Self::NowPlaying,
+        Self::Home,
         Self::Display,
         Self::Lyrics,
         Self::Export,
@@ -40,7 +40,7 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::NowPlaying => "Now playing",
+            Self::Home => "Home",
             Self::Display => "Display",
             Self::Lyrics => "Lyrics",
             Self::Export => "Export",
@@ -51,7 +51,7 @@ impl Page {
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::NowPlaying => Icon::Song,
+            Self::Home => Icon::Home,
             Self::Display => Icon::Display,
             Self::Lyrics => Icon::Lyrics,
             Self::Export => Icon::Export,
@@ -81,12 +81,6 @@ impl Page {
             Self::Lyrics | Self::Export if !song => Some("Nothing is playing"),
             _ => None,
         }
-    }
-
-    /// Whether the window makes way for the display while it shows the page, which is about what
-    /// can be seen there.
-    pub fn docks(self) -> bool {
-        self == Self::Display
     }
 }
 

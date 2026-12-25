@@ -12,7 +12,7 @@ use crate::export::render::Renderer;
 use crate::ui::panel_theme::{is_light, theme_named};
 use crate::ui::ArtView;
 
-const SIZE: [u32; 2] = [1480, 2416];
+const SIZE: [u32; 2] = [1480, 2320];
 /// Width of the names in front of the rows of controls, and of a cell with one of them.
 const NAME: f32 = 132.0;
 const CELL: f32 = 250.0;
@@ -51,19 +51,20 @@ struct Cell {
 /// Draws a control, enabled or not, with an id for those that take one.
 type Draw = fn(&mut Ui, &PanelTheme, egui::Id, bool) -> Response;
 
-/// A page of the sidebar, or an action when `emphasis` is quiet.
-fn nav(ui: &mut Ui, t: &PanelTheme, emphasis: Emphasis, on: bool) -> Response {
+/// An entry of a sidebar, `showing` or not.
+fn nav(ui: &mut Ui, t: &PanelTheme, showing: bool, on: bool) -> Response {
     let item = NavItem {
         icon: Icon::Shortcuts,
         label: "Shortcuts",
-        emphasis,
+        on: showing,
         blocked: (!on).then_some("Why"),
         icon_only: false,
+        height: NAV_HEIGHT,
     };
     nav_item(ui, t, &item)
 }
 
-const CONTROLS: [(&str, Draw); 23] = [
+const CONTROLS: [(&str, Draw); 21] = [
     ("Chip", |ui, t, _, on| chip(ui, t, "Classic", false, on)),
     ("Chip, selected", |ui, t, _, on| {
         chip(ui, t, "Classic", true, on)
@@ -95,10 +96,6 @@ const CONTROLS: [(&str, Draw); 23] = [
         let place = square(ui, t);
         nudge(ui, t, place, id, Icon::Plus, on)
     }),
-    ("Text button", |ui, t, id, on| {
-        let place = ui.allocate_space(Vec2::new(40.0, 26.0) * t.scale).1;
-        text_button(ui, t, place, id, "−5 s", on)
-    }),
     ("Play", |ui, t, id, on| {
         let place = square(ui, t);
         play_button(ui, t, place, id, false, on)
@@ -119,13 +116,8 @@ const CONTROLS: [(&str, Draw); 23] = [
     ("Field", |ui, t, id, _| {
         field(ui, t, id, &mut "Lanterns".to_owned(), "", 200.0)
     }),
-    ("Page", |ui, t, _, on| nav(ui, t, Emphasis::Secondary, on)),
-    ("Page, showing", |ui, t, _, on| {
-        nav(ui, t, Emphasis::Primary, on)
-    }),
-    ("Side action", |ui, t, _, on| {
-        nav(ui, t, Emphasis::Quiet, on)
-    }),
+    ("Page", |ui, t, _, on| nav(ui, t, false, on)),
+    ("Page, showing", |ui, t, _, on| nav(ui, t, true, on)),
     ("Row, off", |ui, t, _, on| {
         let setting = Setting::compact(Icon::Motion, "Motion");
         switch_row(ui, t, &setting.blocked((!on).then_some("Why")), false)

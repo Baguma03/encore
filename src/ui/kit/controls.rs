@@ -12,11 +12,11 @@ use egui::{
 use super::super::panel_theme::PanelTheme;
 use super::super::scheme::{mix, Ink};
 use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
-use super::super::{font_bold, font_light, with_alpha, ArtView};
+use super::super::{font_light, with_alpha, ArtView};
 use super::surface::crop;
 use super::{
     body_font, control_font, fill_accent, margin, raised, shadow, wrapping, Icon, ACTION_HEIGHT,
-    CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, SMALL,
+    CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
 };
 use crate::art::ArtTextures;
 
@@ -36,8 +36,9 @@ const TRACK_DEPTH: f32 = 1.6;
 /// Side of an icon, on a button and in front of a text alike.
 pub const ICON: f32 = 18.0;
 const MIN_CHIP: f32 = 64.0;
-/// Height of an entry of a sidebar.
+/// Height of an entry of a sidebar, and in a low one.
 pub const NAV_HEIGHT: f32 = 40.0;
+pub const NAV_LOW: f32 = 36.0;
 const SWITCH: Vec2 = Vec2::new(40.0, 24.0);
 /// Room between the edge of a track and the segment or knob in it.
 const INSET: f32 = 3.0;
@@ -424,46 +425,39 @@ pub fn button(
 pub struct NavItem<'a> {
     pub icon: Icon,
     pub label: &'a str,
-    /// Primary for the page that is showing, secondary for the others and quiet for an action.
-    pub emphasis: Emphasis,
+    /// It is the page that is showing.
+    pub on: bool,
     /// Why the entry cannot be used, or `None` when it can.
     pub blocked: Option<&'a str>,
     /// Only the icon shows; the label is a tooltip.
     pub icon_only: bool,
+    /// [`NAV_HEIGHT`] or [`NAV_LOW`].
+    pub height: f32,
 }
 
-/// Draws `item` as a block as wide as the sidebar has room for.
+/// Draws `item` as a row as wide as the sidebar has room for, which is filled only while it is on or
+/// under the pointer.
 pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
     let enabled = item.blocked.is_none();
-    let size = Vec2::new(ui.available_width(), t.px(NAV_HEIGHT));
+    let size = Vec2::new(ui.available_width(), t.px(item.height));
     let (rect, response) = hit(ui, size, enabled);
     let touch = touch(ui, &response, enabled);
-    let on = item.emphasis == Emphasis::Primary;
     let on_t = ui
         .ctx()
-        .animate_bool_with_time(response.id.with("on"), on, EASE);
+        .animate_bool_with_time(response.id.with("on"), item.on, EASE);
     let painter = ui.painter();
     let radius = t.px(CONTROL_RADIUS);
-    let color = match (item.emphasis, enabled) {
-        (Emphasis::Quiet, false) => t.disabled_text(),
-        (Emphasis::Primary | Emphasis::Secondary, false) => {
-            painter.rect_filled(rect, radius, t.disabled_fill(false));
-            t.disabled_text()
+    let color = if enabled {
+        painter.rect_filled(rect, radius, t.layer(glow(0, 14, touch.light(t))));
+        if on_t > 0.0 {
+            let mut painter = painter.clone();
+            painter.multiply_opacity(on_t);
+            fill_accent(&painter, t, rect, radius, touch.light(t));
         }
-        (Emphasis::Quiet, true) => {
-            painter.rect_filled(rect, radius, t.layer(glow(0, 14, touch.light(t))));
-            t.text.lerp_to_gamma(t.heading, touch.hover)
-        }
-        (Emphasis::Primary | Emphasis::Secondary, true) => {
-            painter.extend(raised(t, rect, radius, touch.fill(t)));
-            if on_t > 0.0 {
-                let mut painter = painter.clone();
-                painter.multiply_opacity(on_t);
-                fill_accent(&painter, t, rect, radius, touch.light(t));
-            }
-            let rest = t.text.lerp_to_gamma(t.heading, touch.hover);
-            rest.lerp_to_gamma(t.on_accent, on_t)
-        }
+        let rest = t.text.lerp_to_gamma(t.heading, touch.hover);
+        rest.lerp_to_gamma(t.on_accent, on_t)
+    } else {
+        t.disabled_text()
     };
     if item.icon_only {
         item.icon.paint(painter, icon_place(t, rect), color);
@@ -485,7 +479,8 @@ pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
     }
 }
 
-/// A round button with only an icon, laid over `rect`; `on` while what it opens is showing.
+/// A round button with only an icon, laid over `rect`; `on` while what it opens is showing or what
+/// it turns on is on.
 pub fn icon_button(
     ui: &Ui,
     t: &PanelTheme,
@@ -501,7 +496,8 @@ pub fn icon_button(
     let rest = t.layer(glow(0, 22, touch.light(t)));
     let fill = rest.lerp_to_gamma(t.wash(glow(44, 60, touch.light(t))), on_t);
     let color = if enabled {
-        t.text.lerp_to_gamma(t.heading, touch.hover.max(on_t))
+        let rest = t.text.lerp_to_gamma(t.heading, touch.hover);
+        rest.lerp_to_gamma(t.accent, on_t)
     } else {
         t.disabled_text()
     };
@@ -509,31 +505,6 @@ pub fn icon_button(
     let radius = rect.height() / 2.0;
     painter.circle_filled(rect.center(), radius, fill);
     icon.paint(painter, icon_place(t, rect), color);
-    ring_focus(ui, t, &response, rect, radius);
-    response
-}
-
-/// A small button with only a short text on a faint fill, laid over `rect`.
-pub fn text_button(
-    ui: &Ui,
-    t: &PanelTheme,
-    rect: Rect,
-    id: Id,
-    text: &str,
-    enabled: bool,
-) -> Response {
-    let response = hit_at(ui, rect, id, enabled);
-    let touch = touch(ui, &response, enabled);
-    let (rest, color) = if enabled {
-        (14, t.text.lerp_to_gamma(t.heading, touch.hover))
-    } else {
-        (8, t.disabled_text())
-    };
-    let painter = ui.painter();
-    let radius = rect.height() / 2.0;
-    painter.rect_filled(rect, radius, t.layer(glow(rest, 32, touch.light(t))));
-    let font = font_bold(t.px(SMALL));
-    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
     ring_focus(ui, t, &response, rect, radius);
     response
 }

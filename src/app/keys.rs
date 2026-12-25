@@ -162,7 +162,7 @@ fn page_action(page: Page) -> Action {
     match page {
         Page::Lyrics => Action::OpenLyricsPanel,
         Page::Export => Action::OpenExport,
-        Page::NowPlaying | Page::Display | Page::Shortcuts | Page::About => Action::OpenPage(page),
+        Page::Home | Page::Display | Page::Shortcuts | Page::About => Action::OpenPage(page),
     }
 }
 
@@ -326,8 +326,8 @@ mod tests {
         page: Some(Page::Shortcuts),
         ..NONE
     };
-    const NOW_PLAYING: Open = Open {
-        page: Some(Page::NowPlaying),
+    const HOME: Open = Open {
+        page: Some(Page::Home),
         ..NONE
     };
     const DISPLAY: Open = Open {
@@ -344,12 +344,7 @@ mod tests {
     };
 
     /// The pages that are not dialogs.
-    const OWN_PAGES: [Page; 4] = [
-        Page::NowPlaying,
-        Page::Display,
-        Page::Shortcuts,
-        Page::About,
-    ];
+    const OWN_PAGES: [Page; 4] = [Page::Home, Page::Display, Page::Shortcuts, Page::About];
 
     fn act(key: Key, open: Open) -> Option<Action> {
         key_action(Press::key(key), open)
@@ -641,7 +636,7 @@ mod tests {
             window.page()
         };
         // At first the first one.
-        assert_eq!(press(Key::Tab), Some(Page::NowPlaying));
+        assert_eq!(press(Key::Tab), Some(Page::Home));
         assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
         assert_eq!(press(Key::Tab), None);
         assert_eq!(press(Key::Tab), Some(Page::Shortcuts));
@@ -654,7 +649,7 @@ mod tests {
         assert_eq!(press(Key::Num2), Some(Page::Display));
         assert_eq!(press(Key::Tab), None);
         assert_eq!(press(Key::Tab), Some(Page::Display));
-        assert_eq!(press(Key::Num1), Some(Page::NowPlaying));
+        assert_eq!(press(Key::Num1), Some(Page::Home));
     }
 
     #[test]
@@ -766,7 +761,7 @@ mod tests {
     #[test]
     fn keys_with_the_window_on_a_page_of_its_own() {
         for (open, page) in [
-            (NOW_PLAYING, Page::NowPlaying),
+            (HOME, Page::Home),
             (DISPLAY, Page::Display),
             (SHORTCUTS, Page::Shortcuts),
             (ABOUT, Page::About),
@@ -785,7 +780,7 @@ mod tests {
                 (Press::key(Key::E), Action::OpenExport),
                 key(Key::Questionmark, Page::Shortcuts),
                 key(Key::D, Page::About),
-                (Press::key(Key::Num1), Action::OpenPage(Page::NowPlaying)),
+                (Press::key(Key::Num1), Action::OpenPage(Page::Home)),
                 (Press::key(Key::Num2), Action::OpenPage(Page::Display)),
                 (Press::key(Key::Num3), Action::OpenLyricsPanel),
                 (Press::key(Key::Num4), Action::OpenExport),
@@ -799,7 +794,7 @@ mod tests {
 
     #[test]
     fn only_fullscreen_acts_while_typing() {
-        for open in [NONE, NOW_PLAYING, DISPLAY, SHORTCUTS, EXPORT, LYRICS, ABOUT] {
+        for open in [NONE, HOME, DISPLAY, SHORTCUTS, EXPORT, LYRICS, ABOUT] {
             let typing = Open {
                 typing: true,
                 ..open
@@ -828,7 +823,7 @@ mod tests {
 
     #[test]
     fn pages_that_need_a_song_do_nothing_without_one() {
-        for open in [NONE, NOW_PLAYING, DISPLAY, ABOUT, SHORTCUTS] {
+        for open in [NONE, HOME, DISPLAY, ABOUT, SHORTCUTS] {
             let open = Open {
                 song: false,
                 ..open
@@ -881,7 +876,7 @@ mod tests {
 
     #[test]
     fn the_window_and_the_dialogs_cover_the_layout() {
-        for open in [NOW_PLAYING, DISPLAY, ABOUT, SHORTCUTS, EXPORT, LYRICS] {
+        for open in [HOME, DISPLAY, ABOUT, SHORTCUTS, EXPORT, LYRICS] {
             assert!(open.covers(), "{open:?}");
         }
         assert!(!NONE.covers());
@@ -985,12 +980,12 @@ mod tests {
         let mut b = Bench::default();
         b.frame(vec![]);
         assert_eq!(b.frame(vec![DOWN()]), [Action::ToggleWindow]);
-        assert_eq!(b.window.page(), Some(Page::NowPlaying));
+        assert_eq!(b.window.page(), Some(Page::Home));
         for _ in 0..3 {
             assert_eq!(b.frame(vec![DOWN()]), []);
         }
         assert_eq!(b.frame(vec![UP()]), []);
-        assert_eq!(b.window.page(), Some(Page::NowPlaying));
+        assert_eq!(b.window.page(), Some(Page::Home));
         // The next press, with its repeats and its release in the same frame.
         let events = vec![DOWN(), DOWN(), UP()];
         assert_eq!(b.frame(events), [Action::ToggleWindow]);

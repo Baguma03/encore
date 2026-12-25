@@ -455,7 +455,7 @@ impl App {
         let env = lyrics_panel::Env {
             provider: &self.lyrics,
             elapsed: playing.then_some(position),
-            dock_right: self.settings.prefer().right,
+            dock_right: self.settings.lyrics_left(),
             lyrics_visible: self.settings.lyrics_enabled,
             playing: state.state == PlayState::Playing,
             typing: self.keys.typing(),
@@ -747,7 +747,6 @@ impl eframe::App for App {
         if self.menu_button.show(&ctx, &theme, covered) {
             self.run_action(&ctx, Action::ToggleWindow, &state);
         }
-        self.window.follow(&ctx, &theme, self.settings.prefer());
         if let Some(choice) = self.show_window(&ctx, &theme, &state, &lyrics.state, position) {
             self.run_action(&ctx, keys::chosen(choice), &state);
         }
@@ -756,8 +755,8 @@ impl eframe::App for App {
         self.show_lyrics_panel(&ctx, &theme, &state, position);
         self.poll_exports(&ctx);
         let progress = self.export_progress();
-        let window = self.window.rect(&ctx, &theme);
-        match self.toasts.show(&ctx, &theme, window, progress.as_ref()) {
+        let page = self.window.place(&ctx, &theme).map(|place| place.page);
+        match self.toasts.show(&ctx, &theme, page, progress.as_ref()) {
             Some(Clicked::Cancel) => {
                 if let Some(job) = &self.export_job {
                     job.cancel();

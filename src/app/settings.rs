@@ -5,9 +5,7 @@ use std::collections::HashMap;
 
 use crate::config::{Config, LyricsAlign, LyricsFlow, LyricsWriting, WindowTheme};
 use crate::layout::Layout;
-use crate::ui::encore_classic;
 use crate::ui::fonts::{self, DisplayFonts, TextLook};
-use crate::ui::window::Prefer;
 
 /// A change of one setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,15 +124,11 @@ impl Settings {
         align.unwrap_or(self.layout.lyrics_align)
     }
 
-    /// Where a window over the display leaves the lyrics in view: on the right when they are on the
-    /// left, as the Handwritten layout always has them, else on the left. In a tall window they are
-    /// at the top of the Encore Classic layout, and in the lower part of the others.
-    pub fn prefer(&self) -> Prefer {
-        Prefer {
-            right: self.layout.writes_lyrics
-                || (self.layout.aligns_lyrics && self.lyrics_align() == LyricsAlign::Left),
-            bottom: self.layout.id == encore_classic::LAYOUT.id,
-        }
+    /// Whether the lyrics are on the left of the display, as the Handwritten layout always has them.
+    /// A dialog that leaves them in view is then on the right.
+    pub fn lyrics_left(&self) -> bool {
+        self.layout.writes_lyrics
+            || (self.layout.aligns_lyrics && self.lyrics_align() == LyricsAlign::Left)
     }
 
     pub fn apply(&mut self, change: Change) -> Effect {
@@ -405,24 +399,23 @@ mod tests {
     }
 
     #[test]
-    fn the_window_keeps_off_the_lyrics() {
+    fn the_side_of_the_lyrics_is_that_of_the_layout() {
         let mut s = settings(&["Figtree"]);
-        for (id, align, right, bottom) in [
-            ("encore-classic", LyricsAlign::Left, true, true),
-            ("encore-classic", LyricsAlign::Right, false, true),
-            ("blend", LyricsAlign::Left, true, false),
-            ("blend", LyricsAlign::Right, false, false),
+        for (id, align, left) in [
+            ("encore-classic", LyricsAlign::Left, true),
+            ("encore-classic", LyricsAlign::Right, false),
+            ("blend", LyricsAlign::Left, true),
+            ("blend", LyricsAlign::Right, false),
             // These do not follow the alignment.
-            ("classic", LyricsAlign::Left, false, false),
-            ("vibrant", LyricsAlign::Left, false, false),
-            ("handwritten", LyricsAlign::Left, true, false),
-            ("handwritten", LyricsAlign::Right, true, false),
+            ("classic", LyricsAlign::Left, false),
+            ("vibrant", LyricsAlign::Left, false),
+            ("handwritten", LyricsAlign::Left, true),
+            ("handwritten", LyricsAlign::Right, true),
         ] {
             let layout = layout(id);
             s.layout = layout;
             s.lyrics_align.insert(layout, align);
-            let prefer = Prefer { right, bottom };
-            assert_eq!(s.prefer(), prefer, "{} {align:?}", layout.name);
+            assert_eq!(s.lyrics_left(), left, "{} {align:?}", layout.name);
         }
     }
 
