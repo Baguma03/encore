@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use egui::{Area, Context, Event, Modifiers, PointerButton, RawInput};
+use egui::{Area, Context, Event, Frame, Modifiers, PointerButton, RawInput};
 use image::RgbaImage;
 
 use super::*;
@@ -83,6 +83,20 @@ fn group(ui: &mut Ui, t: &PanelTheme, id: egui::Id, on: bool) -> Response {
     pill(ui, t, place, id, "Playback", on)
 }
 
+/// A button that is easy to hit.
+fn large(
+    ui: &mut Ui,
+    t: &PanelTheme,
+    id: egui::Id,
+    text: &str,
+    tinted: bool,
+    on: bool,
+) -> Response {
+    let size = Vec2::new(120.0, MAIN_HEIGHT) * t.scale;
+    let place = ui.allocate_space(size).1;
+    large_button(ui, t, place, id, text, tinted, on)
+}
+
 /// A side action that is a word alone.
 fn word(ui: &mut Ui, t: &PanelTheme, id: egui::Id, strong: bool, on: bool) -> Response {
     let size = text_button_size(ui.painter(), t, "Insert time", strong);
@@ -109,22 +123,18 @@ fn key(ui: &mut Ui, t: &PanelTheme, id: egui::Id, form: KeyForm, size: Vec2, on:
     response
 }
 
-const CONTROLS: [(&str, Draw); 31] = [
-    ("Chip", |ui, t, _, on| chip(ui, t, "Classic", false, on)),
-    ("Chip, selected", |ui, t, _, on| {
-        chip(ui, t, "Classic", true, on)
-    }),
+const CONTROLS: [(&str, Draw); 29] = [
     ("Segments", |ui, t, _, on| {
         segmented(ui, t, &OPTIONS, 0, on).swap_remove(1)
     }),
     ("Segment, selected", |ui, t, _, on| {
         segmented(ui, t, &OPTIONS, 1, on).swap_remove(1)
     }),
-    ("Primary", |ui, t, _, on| {
-        button(ui, t, Emphasis::Primary, "Export", on)
+    ("Large button", |ui, t, id, on| {
+        large(ui, t, id, "Back", false, on)
     }),
-    ("Secondary", |ui, t, _, on| {
-        button(ui, t, Emphasis::Secondary, "Cancel", on)
+    ("Large button, tinted", |ui, t, id, on| {
+        large(ui, t, id, "Stamp", true, on)
     }),
     ("Icon button", |ui, t, id, on| {
         let place = square(ui, t);
@@ -237,7 +247,7 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
         }
     });
     for (i, (kind, draw)) in CONTROLS.into_iter().enumerate() {
-        let height = if ["Full", "Upright", "Main"]
+        let height = if ["Full", "Upright", "Main", "Large"]
             .iter()
             .any(|k| kind.starts_with(k))
         {
@@ -373,7 +383,6 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
     line(ui, "Body text", body_font(t), t.body);
     line(ui, "Quiet text", body_font(t), t.muted);
     line(ui, "A hint, small", small_font(t), t.muted);
-    line(ui, "0:42.50", mono_font(t), t.heading);
     // The two are equally wide.
     ui.horizontal(|ui| {
         for time in ["0:41", "1:11"] {
@@ -409,7 +418,6 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
     let size = Vec2::new(ui.available_width(), t.px(PAGE_ROW));
     for (text, fill) in [("In a list", None), ("Selected", Some(t.selected))] {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        fill_well(ui.painter(), t, rect);
         if let Some(fill) = fill {
             ui.painter().rect_filled(rect, t.px(CONTROL_RADIUS), fill);
         }
@@ -472,6 +480,16 @@ fn nothing(ui: &mut Ui, t: &PanelTheme) {
     });
 }
 
+/// Things that belong together, away from the others.
+fn group_of(ui: &mut Ui, t: &PanelTheme, contents: impl FnOnce(&mut Ui)) {
+    let margin = margin(t, GAP_L, GAP_L);
+    Frame::new().inner_margin(margin).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = t.px(GAP_M);
+        contents(ui)
+    });
+}
+
 fn sheet(
     ui: &mut Ui,
     t: &PanelTheme,
@@ -480,14 +498,14 @@ fn sheet(
     cells: &mut Vec<Cell>,
 ) {
     ui.spacing_mut().item_spacing = Vec2::splat(t.px(GAP_M));
-    card(ui, t, |ui| controls(ui, t, cells));
-    card(ui, t, |ui| icons(ui, t));
+    group_of(ui, t, |ui| controls(ui, t, cells));
+    group_of(ui, t, |ui| icons(ui, t));
     ui.horizontal_top(|ui| {
         let width = ((ui.available_width() - 2.0 * t.px(GAP_M)) / 3.0).floor();
         for column in 0..3 {
             ui.vertical(|ui| {
                 ui.set_width(width);
-                card(ui, t, |ui| match column {
+                group_of(ui, t, |ui| match column {
                     0 => sample(ui, t, Density::Page),
                     1 => sample(ui, t, Density::Full),
                     _ => surfaces(ui, t, cover),
@@ -497,7 +515,7 @@ fn sheet(
     });
     lyrics(ui, t, material);
     nothing(ui, t);
-    card(ui, t, |ui| logos(ui, t));
+    group_of(ui, t, |ui| logos(ui, t));
 }
 
 /// Hands the queued events to egui, which the renderer has no way to.

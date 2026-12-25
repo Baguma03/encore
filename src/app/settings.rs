@@ -26,6 +26,10 @@ pub enum Change {
     LyricsAlign,
     /// The next way in which the lyrics move, or in which they are written.
     LyricsFlow,
+    /// This alignment, way to move and way to be written, chosen from a list.
+    AlignLyrics(LyricsAlign),
+    FlowLyrics(LyricsFlow),
+    WriteLyrics(LyricsWriting),
     /// The display font at this place of the list.
     Font(usize),
     NextFont,
@@ -181,6 +185,20 @@ impl Settings {
             }
             Change::LyricsFlow => {
                 self.lyrics_flow = self.lyrics_flow.next();
+                None
+            }
+            Change::AlignLyrics(align) => {
+                if self.layout.aligns_lyrics {
+                    self.lyrics_align.insert(self.layout, align);
+                }
+                None
+            }
+            Change::FlowLyrics(flow) => {
+                self.lyrics_flow = flow;
+                None
+            }
+            Change::WriteLyrics(writing) => {
+                self.lyrics_writing = writing;
                 None
             }
             Change::WindowTheme(theme) => {
@@ -391,6 +409,37 @@ mod tests {
             } else {
                 assert_eq!((s.lyrics_flow, s.lyrics_writing), (flow.next(), writing));
                 assert_eq!(effect, Effect::default());
+            }
+        }
+    }
+
+    #[test]
+    fn a_way_to_show_the_lyrics_is_chosen_or_stepped_to() {
+        for layout in Layout::all() {
+            let [mut keyed, mut chosen] = [(); 2].map(|()| settings(&["Figtree"]));
+            keyed.layout = layout;
+            chosen.layout = layout;
+            // The keys tell only what is not seen, and a list shows what is chosen.
+            for _ in LyricsAlign::ALL {
+                keyed.apply(Change::LyricsAlign);
+                let to = if layout.aligns_lyrics {
+                    keyed.lyrics_align()
+                } else {
+                    chosen.lyrics_align().next()
+                };
+                let effect = chosen.apply(Change::AlignLyrics(to));
+                assert_eq!(effect, Effect::default());
+                assert_eq!(state(&chosen), state(&keyed), "{}", layout.name);
+            }
+            for _ in LyricsFlow::ALL {
+                keyed.apply(Change::LyricsFlow);
+                let effect = chosen.apply(if layout.writes_lyrics {
+                    Change::WriteLyrics(keyed.lyrics_writing)
+                } else {
+                    Change::FlowLyrics(keyed.lyrics_flow)
+                });
+                assert_eq!(effect, Effect::default());
+                assert_eq!(state(&chosen), state(&keyed), "{}", layout.name);
             }
         }
     }

@@ -4,31 +4,33 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Align2, Event, Id, Key, Label, Layout, Painter, Pos2, Rect, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, Event, Id, Key, Label, Painter, Pos2, Rect, Response, ScrollArea,
+    Sense, Ui, UiBuilder, Vec2,
 };
-use encore::lyrics::sync_edit::{tap_time, Clock};
-use encore::lyrics::{Lyrics, LyricsInfo, LyricsState};
+use encore::lyrics::sync_edit::{tap_time, Clock, SyncSession};
+use encore::lyrics::{LyricLine, Lyrics, LyricsInfo, LyricsState};
 
-use super::super::export::part;
+use super::super::export::{part, scrolled};
 use super::super::Choice;
-use super::draft::Draft;
-use super::{elided, fmt_offset, fmt_position, Live, PlaybackKey, Shown, NO_TIME};
+use super::draft::{Draft, Kind};
+use super::{
+    elided, fmt_offset, fmt_position, head_and_well, name_lyrics, one_line, page_place, row_facts,
+    save_place, say, well_place, Live, Parts, PlaybackKey, Shown, HEAD, LINE_HEIGHT, LOW, NO_TIME,
+    TEXT_PAD, WORDS_X,
+};
 use crate::player::Command;
 
+use crate::ui::clamp_seek;
 use crate::ui::kit::{
-    self, body_font, button, card, card_inset, chip, control_font, heading, hit, hit_at, mono_font,
-    muted, paint_key_cap, settings, small_font, switch_row, title_font, Emphasis, Icon, Setting,
-    TimeText, ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S, GAP_XL, PAGE_PAD,
+    beside_icons, body_font, control_font, hit_at, icon_button, key_cap_width, large_button,
+    line_font, lyrics_well, main_button, muted, paint_key_cap, setting_row, settings, small_button,
+    small_font, switch_row, text_button, text_button_size, Fade, Icon, Setting, TimeText,
+    CONTROL_HEIGHT, CONTROL_RADIUS, EASE, GAP_L, GAP_M, GAP_S, GAP_XL, MAIN_HEIGHT, WELL_REACH,
 };
 use crate::ui::panel_theme::PanelTheme;
-use crate::ui::{clamp_seek, fmt_time};
 
-/// Most width of a view that times lyrics.
-const WIDTH: f32 = 720.0;
-/// Height of a page below which the sync view leaves out its keys, and has less room around it.
+/// Height of a page below which the sync view leaves out its keys.
 const HINTS_FROM: f32 = 420.0;
-const LOW: f32 = 560.0;
 
 /// Offset nudges, in milliseconds, with their labels.
 const OFFSET_STEPS: [(i64, &str); 4] = [
@@ -39,41 +41,29 @@ const OFFSET_STEPS: [(i64, &str); 4] = [
 ];
 /// Largest offset the nudges reach either way.
 const MAX_OFFSET_MS: i64 = 60_000;
-/// Width of the offset between its steps.
-const OFFSET_WIDTH: f32 = 86.0;
-/// The three lyric lines at the playback position: their box, the middle of the first, the step to
-/// the next and the place of their text.
-const LIVE_HEIGHT: f32 = 112.0;
-const LIVE_FIRST: f32 = 22.0;
-const LIVE_STEP: f32 = 34.0;
-const LIVE_TEXT: f32 = 64.0;
+/// Width of the offset at the end of its row.
+const OFFSET_WIDTH: f32 = 72.0;
+/// How long the lyrics take to get to the next line, in seconds.
+const NEXT_LINE: f32 = 0.25;
 
 /// Clicking a line's time plays from this long before the line, to hear the lead-in.
 const LEAD_IN: Duration = Duration::from_secs(1);
 /// Step of a line's ± nudges, in milliseconds.
 const LINE_NUDGE_MS: i64 = 100;
-const SYNC_ROW: f32 = 38.0;
-const SYNC_ROW_GAP: f32 = 2.0;
-/// The list has at least this many rows, whatever else the page has room for.
-const LEAST_ROWS: f32 = 3.0;
-/// Width of a line's time.
-const TIME_COLUMN: f32 = 96.0;
-/// The tint and the outline of the next line to stamp.
-const NEXT_TINT: u8 = 22;
-const NEXT_EDGE: f32 = 1.5;
-const HOVER_TINT: u8 = 10;
-const TIME_TINT: u8 = 18;
-/// The bar at the line that is sung: its size and where it is from the row's edge.
-const SUNG_BAR: Vec2 = Vec2::new(3.0, 22.0);
-const SUNG_AT: f32 = 5.0;
-/// Size of the time above the list, as a share of a time that is set.
-const READOUT: f32 = 1.0;
-/// Height of a row of key caps, the gap after each cap and before what the keys do, and the gap
-/// between two rows.
-const HINT_HEIGHT: f32 = 24.0;
+/// The lyrics have room for at least this many lines, whatever else the page has room for.
+const LEAST_LINES: f32 = 3.0;
+/// Size of the time in the sync view, as a share of a time that is set.
+const READOUT: f32 = 1.6;
+/// Height of the buttons that stamp and step back, also on a low page, and the share of their line
+/// that the first one has.
+const STAMP_HEIGHTS: [f32; 2] = [72.0, 48.0];
+const STAMP_SHARE: f32 = 0.64;
+/// Height of a line of key caps, the gap after each cap and before what the keys do, and the width
+/// of the caps in a list.
+const HINT_HEIGHT: f32 = 28.0;
 const HINT_CAP_GAP: f32 = 4.0;
-const HINT_TEXT_GAP: f32 = 2.0;
-const HINT_GAP: f32 = 4.0;
+const HINT_TEXT_GAP: f32 = 4.0;
+const HINT_CAPS: f32 = 116.0;
 
 /// What a key does in the sync view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,27 +160,6 @@ fn nudged(offset_ms: i64, step: i64) -> i64 {
     (offset_ms + step).clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS)
 }
 
-/// `text` in a label that is cut off where there is no more room.
-fn note(ui: &mut Ui, t: &PanelTheme, text: &str, color: egui::Color32) {
-    let text = RichText::new(text).font(small_font(t)).color(color);
-    ui.add(Label::new(text).truncate());
-}
-
-/// The column of a view on `panel`, and the line at its foot for its buttons.
-fn column(t: &PanelTheme, panel: Rect) -> (Rect, Rect) {
-    let pad = if panel.height() < t.px(LOW) {
-        GAP_XL
-    } else {
-        PAGE_PAD
-    };
-    let page = panel.shrink2(Vec2::new(t.px(PAGE_PAD), t.px(pad)));
-    let width = page.width().min(t.px(WIDTH)).floor();
-    let left = (page.center().x - width / 2.0).round();
-    let page = page.with_min_x(left).with_max_x(left + width);
-    let foot = page.with_min_y(page.bottom() - t.px(ACTION_HEIGHT));
-    (page.with_max_y(foot.top() - t.px(GAP_M)), foot)
-}
-
 impl Draft {
     /// The clock of the sync view's lines for this song.
     fn clock(&self, shown: &Shown) -> Option<Clock> {
@@ -238,7 +207,7 @@ impl Draft {
         sync.scroll = true;
     }
 
-    /// Stamps the lines of the editor's text. The list takes what the rest leaves of the page.
+    /// Stamps the lines of the editor's text, which are where the editor has them.
     pub(super) fn sync_view(
         &mut self,
         ui: &mut Ui,
@@ -247,50 +216,76 @@ impl Draft {
     ) -> Option<Choice> {
         let clock = self.clock(&live.shown)?;
         let panel = live.place.panel;
-        let (page, foot) = column(t, panel);
-        let mut inside = part(ui, "sync", page.expand(t.px(GAP_S)));
-        let mut ui_page = inside.new_child(UiBuilder::new().max_rect(page));
-        ui_page.spacing_mut().item_spacing = Vec2::new(t.px(GAP_S), 0.0);
-        self.sync_controls(&mut ui_page, t, live, clock);
-        ui_page.add_space(t.px(GAP_M));
-
+        let page = page_place(t, panel);
         let hints = panel.height() >= t.px(HINTS_FROM);
-        let below = if hints {
-            t.px(2.0 * HINT_HEIGHT + HINT_GAP + GAP_M)
+        let large = t.px(STAMP_HEIGHTS[usize::from(panel.height() < t.px(LOW))]);
+        let one = live.place.columns == 1;
+        let mut parts = if one {
+            Parts::column(t, page, page, t.px(MAIN_HEIGHT))
         } else {
-            0.0
+            Parts::beside(ui, t, page)
         };
-        let room = page.bottom() - ui_page.cursor().top() - below - 2.0 * card_inset(t);
-        let height = room.max(LEAST_ROWS * t.px(SYNC_ROW + SYNC_ROW_GAP));
-        let choice = self.sync_list(&mut ui_page, t, live, clock, height.floor());
-        if hints {
-            ui_page.add_space(t.px(GAP_M));
-            key_hints(&mut ui_page, t, SYNC_LINE_HINTS);
-            ui_page.add_space(t.px(HINT_GAP));
-            key_hints(&mut ui_page, t, SYNC_OTHER_HINTS);
+
+        // Where the song is, on the same line as the name of the lyrics.
+        let top = parts.side.with_max_y(parts.side.top() + t.px(HEAD));
+        self.progress(ui, t, live, top);
+        let line = parts.side.with_min_y(top.bottom() + t.px(GAP_M));
+        let line = line.with_max_y(line.top() + large);
+        let mut keys = self.sync_buttons(ui, t, live, line, one);
+        let mut below = parts.side.with_min_y(line.bottom() + t.px(GAP_M));
+        if one {
+            if hints {
+                let height = flow_hints(ui, t, below, false);
+                flow_hints(ui, t, below, true);
+                below.min.y += height + t.px(GAP_M);
+            }
+            parts.text.min.y = below.top();
+        } else {
+            let line = below.with_max_y(below.top() + t.px(CONTROL_HEIGHT));
+            keys = keys.or(self.side_buttons(ui, t, live, line.left_center() - gap(t)));
+            below.min.y = line.bottom() + t.px(GAP_XL);
+            if hints {
+                list_hints(ui, t, below);
+            }
         }
 
-        let said = self.sync_note(t);
-        let [mut apply, mut cancel] = [false; 2];
-        let layout = Layout::right_to_left(Align::Center);
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(foot).layout(layout));
-        ui.spacing_mut().item_spacing.x = t.px(GAP_S);
-        let button = |ui: &mut Ui, emphasis, text: &str, tip: &str| {
-            let button = button(ui, t, emphasis, text, true);
-            button.on_hover_text(tip).clicked()
-        };
-        let tip = "Write the times into the editor; Save keeps them";
-        apply |= button(&mut ui, Emphasis::Primary, "Apply", tip);
-        let tip = "Back to the editor without the times (Esc)";
-        cancel |= button(&mut ui, Emphasis::Secondary, "Cancel", tip);
-        if let Some((text, color)) = said {
-            ui.add_space(t.px(GAP_S));
-            note(&mut ui, t, &text, color);
+        // Before the list is drawn, which then shows it.
+        if let Some(key) = keys {
+            self.sync_key(key, live.elapsed, live.place.playing, &live.shown);
         }
-        if apply {
+
+        let least = t.px(LEAST_LINES * LINE_HEIGHT + 2.0 * TEXT_PAD);
+        let (head, mut well) = head_and_well(t, parts.text);
+        if one && well.height() < least {
+            well = well_place(t, parts.text);
+        } else {
+            self.name_selected(ui, t, head);
+        }
+        let choice = lyrics_well(ui, t, live.place.material, well, |ui| {
+            self.sync_list(ui, t, live, clock, well)
+        });
+        if let Some((text, color)) = self.sync_note(t) {
+            say(ui, t, parts.said, &text, color);
+        }
+
+        let foot = parts.foot;
+        let size = text_button_size(ui.painter(), t, "Cancel", false);
+        let left = Pos2::new(foot.left(), foot.top() + t.px(MAIN_HEIGHT) / 2.0) - gap(t);
+        let place = Align2::LEFT_CENTER.anchor_size(left, size);
+        let id = ui.scope_id().with("cancel");
+        let cancel = text_button(ui, t, place, id, "Cancel", false, true);
+        let cancel = cancel.on_hover_text("Back to the editor without the times (Esc)");
+        let place = save_place(ui, t, foot);
+        let mut ui = ui.new_child(UiBuilder::new().id_salt("apply").max_rect(place));
+        let apply = main_button(&mut ui, t, "Apply", None, true);
+        let apply = apply.on_hover_text("Write the times into the editor; Save keeps them");
+        if apply.clicked() {
             self.apply_sync();
-        } else if cancel {
+        } else if cancel.clicked() {
             self.cancel_sync();
+        }
+        if self.sync.is_none() {
+            ui.ctx().request_repaint();
         }
         choice
     }
@@ -304,7 +299,7 @@ impl Draft {
             Some((error.clone(), t.warning))
         } else if early > 0 {
             let s = if early == 1 { " is" } else { "s are" };
-            let text = format!("{early} line{s} earlier than the line before");
+            let text = format!("{early} line{s} earlier than the one before");
             Some((text, t.warning))
         } else if open > 0 && doc.stamped() > 0 {
             let s = if open == 1 { "" } else { "s" };
@@ -315,58 +310,111 @@ impl Draft {
         }
     }
 
-    /// Where the song is, how many lines have times, and what else can be done to them.
-    fn sync_controls(&mut self, ui: &mut Ui, t: &PanelTheme, live: &Live<'_>, clock: Clock) {
-        let Some(sync) = self.sync.as_mut() else {
+    /// Paints where the song is into `line`, and at its end how many lines have times.
+    fn progress(&self, ui: &Ui, t: &PanelTheme, live: &Live<'_>, line: Rect) {
+        let Some(sync) = &self.sync else {
             return;
         };
-        card(ui, t, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_height(t.px(ACTION_HEIGHT));
-                let (text, color) = match live.elapsed {
-                    Some(at) => (fmt_position(at), t.heading),
-                    None => (NO_TIME.to_owned(), t.muted),
-                };
-                let time = TimeText::large(ui.painter(), t, &text, color, READOUT);
-                let size = Vec2::new(time.width(), t.px(ACTION_HEIGHT));
-                let (place, _) = ui.allocate_exact_size(size, Sense::hover());
-                time.paint(ui.painter(), place);
-                ui.add_space(t.px(GAP_S));
-                let doc = &sync.session.doc;
-                let lines = doc.lines.iter().filter(|line| !line.is_gap());
-                let done = lines.clone().filter(|line| line.time.is_some()).count();
-                let count = format!("{done} of {} lines timed", lines.count());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let clear = chip(ui, t, "Clear", false, sync.session.doc.stamped() > 0)
-                        .on_hover_text("Remove every line's time");
-                    if clear.clicked() {
-                        sync.session.doc.clear();
-                        sync.session.next = sync.session.doc.first_open();
-                        sync.scroll = true;
-                    }
-                    let gap = chip(ui, t, "Gap", false, live.elapsed.is_some())
-                        .on_hover_text("Mark an instrumental break before the next line now (G)");
-                    if let (true, Some(at)) = (gap.clicked(), live.elapsed) {
-                        sync.session.gap(clock.file_time(at));
-                        sync.scroll = true;
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        note(ui, t, &count, t.body);
-                    });
-                });
-            });
-        });
+        let painter = ui.painter();
+        let (text, color) = match live.elapsed {
+            Some(at) => (fmt_position(at), t.heading),
+            None => (NO_TIME.to_owned(), t.muted),
+        };
+        let time = TimeText::large(painter, t, &text, color, READOUT);
+        let end = line.left() + time.width();
+        time.paint(painter, line.with_max_x(end));
+        let lines = sync.session.doc.lines.iter().filter(|line| !line.is_gap());
+        let done = lines.clone().filter(|line| line.time.is_some()).count();
+        let count = format!("{done} of {} lines timed", lines.count());
+        let room = line.right() - end - t.px(GAP_L);
+        let count = elided(painter, &count, body_font(t), t.body, room);
+        let place = Align2::RIGHT_CENTER.align_size_within_rect(count.size(), line);
+        painter.galley(place.min, count, t.body);
     }
 
-    /// Every line with its time; the next line to stamp is outlined and the line showing at the
-    /// playback position is in the accent colour.
+    /// The two large buttons in `line`, with the others at its end if there is no line `below` for
+    /// them. Returns the key that does what is clicked.
+    fn sync_buttons(
+        &mut self,
+        ui: &Ui,
+        t: &PanelTheme,
+        live: &Live<'_>,
+        line: Rect,
+        others: bool,
+    ) -> Option<SyncKey> {
+        let session = &self.sync.as_ref()?.session;
+        let stamps = live.elapsed.is_some() && session.next.is_some();
+        let backs = can_step_back(session);
+        let mut asked = None;
+        let mut large = line;
+        if others {
+            let width: f32 = SIDE_BUTTONS
+                .iter()
+                .map(|text| side_size(ui, t, text).x)
+                .sum();
+            // The last word ends where the column does.
+            let left = line.right() + t.px(GAP_S) - width;
+            large.max.x = left - t.px(GAP_S);
+            asked = self.side_buttons(ui, t, live, Pos2::new(left, line.center().y));
+        }
+        let width = ((large.width() - t.px(GAP_S)) * STAMP_SHARE).round();
+        let stamp = large.with_max_x(large.left() + width);
+        let back = large.with_min_x(stamp.right() + t.px(GAP_S));
+        let id = ui.scope_id().with("stamp");
+        let stamp = large_button(ui, t, stamp, id, "Stamp", true, stamps);
+        let tip = "Give the marked line the time of now, and go on to the next (Space)";
+        if tapped(ui, &stamp.on_hover_text(tip)) {
+            asked = Some(SyncKey::Stamp);
+        }
+        let id = ui.scope_id().with("back");
+        let back = large_button(ui, t, back, id, "Back", false, backs);
+        let tip = "Go back a line and take its time away (Backspace)";
+        if back.on_hover_text(tip).clicked() {
+            asked = Some(SyncKey::Back);
+        }
+        asked
+    }
+
+    /// What else can be done to the lines, side by side from `left` on.
+    fn side_buttons(
+        &mut self,
+        ui: &Ui,
+        t: &PanelTheme,
+        live: &Live<'_>,
+        left: Pos2,
+    ) -> Option<SyncKey> {
+        let sync = self.sync.as_mut()?;
+        let button = |text: &str, left: Pos2, enabled: bool| {
+            let place = Align2::LEFT_CENTER.anchor_size(left, side_size(ui, t, text));
+            let id = ui.scope_id().with(text);
+            text_button(ui, t, place, id, text, true, enabled)
+        };
+        let [gap, clear] = SIDE_BUTTONS;
+        let gap = button(gap, left, live.elapsed.is_some())
+            .on_hover_text("Mark an instrumental break before the next line now (G)");
+        let clear = button(
+            clear,
+            gap.rect.right_center(),
+            sync.session.doc.stamped() > 0,
+        )
+        .on_hover_text("Remove every line's time");
+        if clear.clicked() {
+            sync.session.doc.clear();
+            sync.session.next = sync.session.doc.first_open();
+            sync.scroll = true;
+        }
+        tapped(ui, &gap).then_some(SyncKey::Gap)
+    }
+
+    /// Every line with its time, over `well`. The next line to stamp has a tint, and the one that is
+    /// sung is bold and in the accent.
     fn sync_list(
         &mut self,
         ui: &mut Ui,
         t: &PanelTheme,
         live: &Live<'_>,
         clock: Clock,
-        height: f32,
+        well: Rect,
     ) -> Option<Choice> {
         let duration = self.song().duration;
         let sync = self.sync.as_mut()?;
@@ -375,36 +423,38 @@ impl Draft {
             .elapsed
             .and_then(|at| clock.active(&sync.session.doc, at));
         let mut action = None;
-        card(ui, t, |ui| {
-            let area = ScrollArea::vertical()
-                .id_salt("lyrics-sync")
-                .max_height(height)
-                .min_scrolled_height(height)
-                .auto_shrink(false);
-            area.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = t.px(SYNC_ROW_GAP);
-                let width = ui.available_width();
-                let lines = &sync.session.doc.lines;
-                for (i, (line, &early)) in lines.iter().zip(&early).enumerate() {
-                    let row = SyncRow {
-                        index: i,
-                        time: line.time,
-                        text: &line.text,
-                        next: sync.session.next == Some(i),
-                        active: active == Some(i),
-                        early,
-                    };
-                    let (rect, asked) = sync_row(ui, t, &row, width, live.elapsed.is_some());
-                    let last = i + 1 == lines.len() && sync.session.next.is_none();
-                    if sync.scroll && (row.next || last) {
-                        ui.scroll_to_rect(rect, Some(Align::Center));
-                    }
-                    if let Some(asked) = asked {
-                        action = Some((i, asked));
-                    }
+        let area = ScrollArea::vertical()
+            .id_salt("lyrics-sync")
+            .auto_shrink(false);
+        area.show_viewport(ui, |ui, shown| {
+            let lines = &sync.session.doc.lines;
+            let size = Vec2::new(well.width(), lines_height(t, lines.len()));
+            let (whole, _) = ui.allocate_exact_size(size, Sense::hover());
+            let fade = Fade::new(t, well, shown.min.y, size.y);
+            if std::mem::take(&mut sync.scroll) {
+                let next = sync.session.next.or(lines.len().checked_sub(1));
+                if let Some(next) = next {
+                    ui.scroll_to_rect(line_place(t, whole, next), Some(Align::Center));
                 }
-                sync.scroll = false;
-            });
+            }
+            for (i, (line, &early)) in lines.iter().zip(&early).enumerate() {
+                let place = line_place(t, whole, i);
+                if !ui.is_rect_visible(place) {
+                    continue;
+                }
+                let row = SyncRow {
+                    index: i,
+                    time: line.time,
+                    text: &line.text,
+                    next: sync.session.next == Some(i),
+                    active: active == Some(i),
+                    early,
+                };
+                let mut ui = ui.new_child(UiBuilder::new().id_salt(i).max_rect(place));
+                ui.multiply_opacity(fade.at(place.center().y));
+                let asked = sync_row(&ui, t, &row, place, live.elapsed.is_some());
+                action = action.or(asked.map(|asked| (i, asked)));
+            }
         });
         let (i, action) = action?;
         let session = &mut sync.session;
@@ -416,6 +466,7 @@ impl Draft {
                 return Some(Choice::Playback(Command::SeekTo(to)));
             }
             RowAction::Nudge(ms) => session.doc.nudge(i, ms),
+            // Not a tap: the line gets the very time that is shown.
             RowAction::StampNow => {
                 let at = clock.file_time(live.elapsed?);
                 session.doc.set(i, Some(at));
@@ -424,96 +475,140 @@ impl Draft {
         None
     }
 
-    /// Shifts and stretches the lyrics in use. What does not fit scrolls above the way back.
+    /// Shifts and stretches the lyrics in use, which run along beside that or below it.
     pub(super) fn timing_view(&mut self, ui: &mut Ui, t: &PanelTheme, live: &Live<'_>) {
-        let (page, foot) = column(t, live.place.panel);
-        let mut inside = part(ui, "timing", page.expand(t.px(GAP_S)));
-        let mut inside = inside.new_child(UiBuilder::new().max_rect(page));
-        let area = ScrollArea::vertical().id_salt("timing").auto_shrink(false);
-        area.show(&mut inside, |ui| {
-            let name = "Timing";
-            ui.label(RichText::new(name).font(title_font(t)).color(t.heading));
-            ui.add_space(t.px(GAP_L));
-            self.timing_card(ui, t, live);
-        });
-        let layout = Layout::right_to_left(Align::Center);
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(foot).layout(layout));
-        ui.spacing_mut().item_spacing.x = t.px(GAP_S);
-        if button(&mut ui, t, Emphasis::Secondary, "Back", true).clicked() {
+        let panel = live.place.panel;
+        let page = page_place(t, panel);
+        // Its first row is level with the name of the lyrics.
+        let rise = (timing_setting().height(t) - t.px(HEAD)) / 2.0;
+        let foot = if live.place.columns == 1 {
+            let parts = Parts::column(t, page, page, t.px(MAIN_HEIGHT));
+            let view = panel.with_max_y(parts.said.top());
+            scrolled(ui, t, view, page.x_range(), |ui| {
+                let top = ui.cursor().top();
+                ui.add_space(page.top() - panel.top() - rise);
+                self.timing_settings(ui, t, live);
+                ui.add_space(t.px(GAP_XL));
+                let used = ui.cursor().top() - top;
+                let least = LEAST_LINES * LINE_HEIGHT + 2.0 * TEXT_PAD;
+                let least = t.px(HEAD + GAP_M + least);
+                let height = (view.height() - used).max(least).floor();
+                let size = Vec2::new(ui.available_width(), height);
+                let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+                self.lyrics_in_use(ui, t, live, place);
+            });
+            self.timing_error(ui, t, parts.said);
+            parts.foot
+        } else {
+            let parts = Parts::beside(ui, t, page);
+            let side = parts.side.with_min_y(parts.side.top() - rise);
+            let mut inside = part(ui, "timing", side.expand(t.px(GAP_S)));
+            let mut inside = inside.new_child(UiBuilder::new().max_rect(side));
+            self.timing_settings(&mut inside, t, live);
+            self.lyrics_in_use(ui, t, live, parts.text);
+            self.timing_error(ui, t, parts.said);
+            parts.foot
+        };
+        let place = save_place(ui, t, foot);
+        let id = ui.scope_id().with("back");
+        if large_button(ui, t, place, id, "Back", true, true).clicked() {
             self.timing = false;
             self.error = None;
             ui.ctx().request_repaint();
-        } else if let Some(error) = &self.error {
-            note(&mut ui, t, error, t.warning);
         }
     }
 
-    fn timing_card(&mut self, ui: &mut Ui, t: &PanelTheme, live: &Live<'_>) {
+    fn timing_error(&self, ui: &Ui, t: &PanelTheme, place: Rect) {
+        if let Some(error) = &self.error {
+            say(ui, t, place, error, t.warning);
+        }
+    }
+
+    /// The lyrics that the display has, with their name, over `place`.
+    fn lyrics_in_use(&self, ui: &mut Ui, t: &PanelTheme, live: &Live<'_>, place: Rect) {
+        let (head, well) = head_and_well(t, place);
+        let used = self.rows().iter().find(|row| row.kind == Kind::Used);
+        let timing = live.shown.info.as_deref();
+        let timing = timing.map(|info| (info.adjustments, info.can_stretch));
+        let facts = used.map_or("No lyrics".to_owned(), |row| row_facts(row, timing));
+        name_lyrics(ui, t, head, &self.song().title, &facts, t.body);
+        lyrics_well(ui, t, live.place.material, well, |ui| {
+            running_lines(ui, t, &live.shown.state, live.elapsed, well);
+        });
+    }
+
+    fn timing_settings(&mut self, ui: &mut Ui, t: &PanelTheme, live: &Live<'_>) {
         let info = live.shown.info.as_deref();
         let synced = info.is_some_and(|info| info.synced);
         let adj = live.shown.adjustments;
         let mut next = adj;
-        card(ui, t, |ui| {
-            let title = [self.song().title.trim(), self.song().artist.trim()];
-            let title = title.into_iter().filter(|part| !part.is_empty());
-            heading(ui, t, &title.collect::<Vec<_>>().join(", "));
-            live_lines(ui, t, &live.shown.state, live.elapsed);
-            let small = |text: &str| Label::new(muted(t, text, small_font(t)));
-            if !live.place.lyrics_visible {
-                ui.add(small(
-                    "Lyrics are hidden on the display. Close the window and press Y to show them.",
-                ));
-            }
-            kit::wrapping(ui, t, |ui| {
-                let mut steps = |ui: &mut Ui, steps: &[(i64, &str)]| {
-                    for &(step, label) in steps {
-                        if chip(ui, t, label, false, synced).clicked() {
-                            next.offset_ms = nudged(adj.offset_ms, step);
-                        }
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        settings(ui, |ui| {
+            let blocked = (!synced).then_some("Only synced lyrics have times");
+            let setting = timing_setting().blocked(blocked);
+            let reset = text_button_size(ui.painter(), t, "Reset", false);
+            let shifted = adj.offset_ms != 0;
+            let width = t.px(OFFSET_WIDTH) + if shifted { reset.x } else { 0.0 };
+            setting_row(ui, t, &setting, width, |ui| {
+                let place = ui.max_rect();
+                if shifted {
+                    let place = Align2::LEFT_CENTER.align_size_within_rect(reset, place);
+                    let id = ui.scope_id().with("reset");
+                    let reset = text_button(ui, t, place, id, "Reset", false, true);
+                    if reset
+                        .on_hover_text("Back to the file's own timing")
+                        .clicked()
+                    {
+                        next.offset_ms = 0;
                     }
-                };
-                steps(ui, &OFFSET_STEPS[..2]);
-                let size = Vec2::new(t.px(OFFSET_WIDTH), t.px(CONTROL_HEIGHT));
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                }
                 let color = if synced { t.heading } else { t.disabled_text() };
                 let (text, font) = (fmt_offset(adj.offset_ms), control_font(t));
-                let painter = ui.painter();
-                painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
-                steps(ui, &OFFSET_STEPS[2..]);
-                // At the end of the line, or on the next one when it is full.
-                let spare = ui.available_size_before_wrap().x - kit::chip_width(ui, t, "Reset");
-                ui.add_space(spare.max(0.0));
-                let reset = chip(ui, t, "Reset", false, adj.offset_ms != 0)
-                    .on_hover_text("Back to the file's own timing");
-                if reset.clicked() {
-                    next.offset_ms = 0;
+                let at = place.right_center();
+                ui.painter()
+                    .text(at, Align2::RIGHT_CENTER, text, font, color);
+            });
+            beside_icons(ui, t, |ui| {
+                let size = Vec2::new(ui.available_width(), t.px(CONTROL_HEIGHT));
+                let (line, _) = ui.allocate_exact_size(size, Sense::hover());
+                let step = (line.width() + t.px(GAP_S)) / OFFSET_STEPS.len() as f32;
+                for (i, (ms, label)) in OFFSET_STEPS.into_iter().enumerate() {
+                    let left = line.left() + i as f32 * step;
+                    let place = line.with_min_x(left).with_max_x(left + step - t.px(GAP_S));
+                    let id = ui.scope_id().with(label);
+                    if small_button(ui, t, place, id, label, synced).clicked() {
+                        next.offset_ms = nudged(adj.offset_ms, ms);
+                    }
                 }
             });
-            ui.add(small(if synced {
-                "Positive values show every line later, negative earlier."
-            } else {
-                "Timing applies to synced lyrics."
-            }));
+            ui.add_space(t.px(GAP_M));
+
             let blocker = stretch_blocker(info, self.song().duration);
             let setting = Setting::full(
                 Icon::Stretch,
                 "Stretch to song length",
                 "For a sped-up or slowed version of the song",
             );
-            let row = settings(ui, |ui| {
-                switch_row(ui, t, &setting.blocked(blocker), adj.stretch)
-            });
-            let row = if blocker.is_none() {
-                row.on_hover_text(
-                    "Scales line times by the song's length over the lyrics' [length:] tag",
-                )
-            } else {
-                row
-            };
+            let mut row = switch_row(ui, t, &setting.blocked(blocker), adj.stretch);
+            if blocker.is_none() {
+                let tip = "Scales line times by the song's length over the lyrics' [length:] tag";
+                row = row.on_hover_text(tip);
+            }
             if row.clicked() {
                 next.stretch = !adj.stretch;
             }
-            ui.add(small("Changes show at once and are kept for this song."));
+        });
+        beside_icons(ui, t, |ui| {
+            ui.spacing_mut().item_spacing.y = t.px(GAP_S);
+            ui.add_space(t.px(GAP_S));
+            let mut note = |text| {
+                let text = muted(t, text, small_font(t));
+                ui.add(Label::new(text).selectable(false).wrap());
+            };
+            note("Changes show at once and are kept for this song.");
+            if !live.place.lyrics_visible {
+                note("Lyrics are hidden on the display. Turn them on under Display.");
+            }
         });
         if next != adj {
             match live.place.provider.set_adjustments(self.key(), next) {
@@ -524,82 +619,126 @@ impl Draft {
     }
 }
 
-/// The previous, active and next lyric lines at the playback position, with their times.
-fn live_lines(ui: &mut Ui, t: &PanelTheme, state: &LyricsState, elapsed: Option<Duration>) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, t.px(LIVE_HEIGHT)), Sense::hover());
+fn timing_setting() -> Setting<'static> {
+    Setting::full(Icon::Timer, "Timing", "Minus is earlier, plus is later")
+}
+
+/// The buttons beside the two large ones of the sync view.
+const SIDE_BUTTONS: [&str; 2] = ["Gap", "Clear"];
+
+fn side_size(ui: &Ui, t: &PanelTheme, text: &str) -> Vec2 {
+    text_button_size(ui.painter(), t, text, true)
+}
+
+/// From the left edge of a button that is a word to the word.
+fn gap(t: &PanelTheme) -> Vec2 {
+    Vec2::new(t.px(GAP_S), 0.0)
+}
+
+/// Whether the mouse goes down on `button` in this frame. What is timed by it counts from there, as
+/// with a key, and not from when the mouse is let go.
+fn tapped(ui: &Ui, button: &Response) -> bool {
+    button.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())
+}
+
+/// There is a line before the next one to go back to.
+fn can_step_back(session: &SyncSession) -> bool {
+    let from = session.next.unwrap_or(session.doc.lines.len());
+    session.doc.prev_before(from).is_some()
+}
+
+/// Height of a list of `count` lines in the area for lyrics.
+fn lines_height(t: &PanelTheme, count: usize) -> f32 {
+    t.px(count as f32 * LINE_HEIGHT + 2.0 * TEXT_PAD)
+}
+
+/// The place of line `i` in the list over `whole`.
+fn line_place(t: &PanelTheme, whole: Rect, i: usize) -> Rect {
+    let top = whole.top() + t.px(TEXT_PAD + i as f32 * LINE_HEIGHT);
+    whole.with_min_y(top).with_max_y(top + t.px(LINE_HEIGHT))
+}
+
+/// Where the times and the words of the lines over `place` begin.
+fn line_edges(t: &PanelTheme, place: Rect) -> [f32; 2] {
+    let left = place.left() + t.px(WELL_REACH);
+    [left, left + t.px(WORDS_X)]
+}
+
+/// Paints the words of a line from `left` to `right`, or dots for one without any. The line that is
+/// `sung` is bold.
+fn paint_words(
+    painter: &Painter,
+    t: &PanelTheme,
+    text: &str,
+    [left, right]: [f32; 2],
+    middle: f32,
+    sung: bool,
+    color: Color32,
+) {
+    let (text, color) = match text.trim() {
+        "" if sung => ("• • •", color),
+        "" => ("• • •", t.muted),
+        text => (text, color),
+    };
+    let across = egui::Rangef::new(left, right);
+    one_line(painter, text, line_font(t, sung), color, across, middle);
+}
+
+/// The lines of the lyrics that the display has, over `well`, with the one that is sung in the middle
+/// where there are enough around it.
+fn running_lines(
+    ui: &Ui,
+    t: &PanelTheme,
+    state: &LyricsState,
+    elapsed: Option<Duration>,
+    well: Rect,
+) {
     let painter = ui.painter();
-    kit::fill_well(painter, t, rect);
-    let lines = match state {
-        LyricsState::Found(l) => match l.as_ref() {
-            Lyrics::Synced(lines) if !lines.is_empty() => Some((l, lines)),
-            _ => None,
-        },
+    let say = |text: &str| {
+        let (at, font) = (well.center(), body_font(t));
+        painter.text(at, Align2::CENTER_CENTER, text, font, t.muted);
+    };
+    let found = match state {
+        LyricsState::Found(found) => Some(found.as_ref()),
         _ => None,
     };
-    let message = match (lines, elapsed) {
-        (None, _) => Some("No synced lyrics to time"),
-        (Some(_), None) => Some("The song isn't playing"),
+    let Some((lyrics, lines)) = found.and_then(|lyrics| match lyrics {
+        Lyrics::Synced(lines) if !lines.is_empty() => Some((lyrics, lines)),
         _ => None,
+    }) else {
+        return say("No synced lyrics to time");
     };
-    if let Some(message) = message {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            message,
-            body_font(t),
-            t.muted,
-        );
-        return;
-    }
-    let (Some((lyrics, lines)), Some(elapsed)) = (lines, elapsed) else {
-        return;
+    let Some(elapsed) = elapsed else {
+        return say("The song isn't playing");
     };
     let current = lyrics.current_line(elapsed);
-    let pad = t.px(GAP_M);
-    let text_left = rect.left() + t.px(LIVE_TEXT);
-    let text_width = rect.right() - pad - text_left;
-    let rows: [(Option<usize>, bool); 3] = [
-        (current.and_then(|i| i.checked_sub(1)), false),
-        (current, true),
-        (current.map_or(Some(0), |i| Some(i + 1)), false),
-    ];
-    for (row, (index, active)) in rows.into_iter().enumerate() {
-        let y = rect.top() + t.px(LIVE_FIRST + row as f32 * LIVE_STEP);
-        let Some(line) = index.and_then(|i| lines.get(i)) else {
-            if active {
-                painter.text(
-                    Pos2::new(text_left, y),
-                    Align2::LEFT_CENTER,
-                    "• • •",
-                    control_font(t),
-                    t.muted,
-                );
-            }
+    let height = lines_height(t, lines.len());
+    let whole = Rect::from_min_size(well.min, Vec2::new(well.width(), height));
+    let middle = current.map_or(well.top(), |i| line_place(t, whole, i).center().y);
+    let to = (middle - well.center().y).clamp(0.0, (height - well.height()).max(0.0));
+    let id = ui.scope_id().with("offset");
+    let offset = ui.ctx().animate_value_with_time(id, to, NEXT_LINE);
+    let fade = Fade::new(t, well, offset, height);
+    let whole = whole.translate(Vec2::new(0.0, -offset));
+    for (i, LyricLine { time, text }) in lines.iter().enumerate() {
+        let place = line_place(t, whole, i);
+        if !well.intersects(place) {
             continue;
-        };
-        let text = match line.text.trim() {
-            "" => "• • •",
-            text => text,
-        };
-        let (font, color) = if active {
-            (control_font(t), t.heading)
+        }
+        let mut painter = painter.clone();
+        painter.multiply_opacity(fade.at(place.center().y));
+        let sung = current == Some(i);
+        let (ink, color) = if sung {
+            (t.accent, t.heading)
         } else {
-            (body_font(t), t.muted)
+            (t.muted, t.body)
         };
-        painter.text(
-            Pos2::new(rect.left() + pad, y),
-            Align2::LEFT_CENTER,
-            fmt_time(line.time),
-            small_font(t),
-            if active { t.accent } else { t.muted },
-        );
-        let galley = elided(painter, text, font, color, text_width);
-        painter.galley(
-            Pos2::new(text_left, y - galley.size().y / 2.0),
-            galley,
-            color,
-        );
+        let [times, words] = line_edges(t, place);
+        let middle = place.center().y;
+        let (at, font) = (Pos2::new(times, middle), small_font(t));
+        painter.text(at, Align2::LEFT_CENTER, fmt_position(*time), font, ink);
+        let ends = [words, place.right() - t.px(WELL_REACH)];
+        paint_words(&painter, t, text, ends, middle, sung, color);
     }
 }
 
@@ -625,190 +764,175 @@ enum RowAction {
     StampNow,
 }
 
-/// One line of the sync list: its time, which seeks there; its text, which selects it as the
-/// next line to stamp; and, on the hovered and the next line, ± nudges and a stamp button.
-/// `live` is whether the song is the player's, which seeking and stamping need.
+/// One line of the sync list over `place`: its time, which seeks there; its words, which select it as
+/// the next line to stamp; and, on the hovered and the next line, buttons that move its time and set
+/// it. `live` is whether the song is the player's, which seeking and stamping need.
 fn sync_row(
-    ui: &mut Ui,
+    ui: &Ui,
     t: &PanelTheme,
     row: &SyncRow<'_>,
-    width: f32,
+    place: Rect,
     live: bool,
-) -> (Rect, Option<RowAction>) {
-    let (rect, response) = hit(ui, Vec2::new(width, t.px(SYNC_ROW)), true);
-    let response = response.on_hover_text("Stamp this line next");
-    let painter = ui.painter().clone();
+) -> Option<RowAction> {
+    let rect = place.shrink2(Vec2::new(t.px(GAP_S), 0.0));
+    let id = Id::unique(("lyrics-sync-row", row.index));
+    let response = hit_at(ui, rect, id, true);
     let hovered = ui.rect_contains_pointer(rect);
+    let lit = |id: Id, on| ui.ctx().animate_bool_with_time(id.with("lit"), on, EASE);
+    let light = lit(id, hovered);
     let mut action = response.clicked().then_some(RowAction::Select);
-
-    let radius = t.px(CONTROL_RADIUS);
-    if row.next {
-        painter.rect(
-            rect,
-            radius,
-            t.wash(NEXT_TINT),
-            Stroke::new(t.px(NEXT_EDGE), t.accent),
-            StrokeKind::Inside,
-        );
-    } else if hovered {
-        painter.rect_filled(rect, radius, t.layer(HOVER_TINT));
-    }
-    if row.active {
-        let bar = Rect::from_center_size(
-            Pos2::new(rect.left() + t.px(SUNG_AT), rect.center().y),
-            SUNG_BAR * t.scale,
-        );
-        painter.rect_filled(bar, bar.width() / 2.0, t.accent);
+    let painter = ui.painter();
+    let fill = if row.next {
+        t.lit(t.selected, light)
+    } else {
+        t.lit_step(light).gamma_multiply(light)
+    };
+    painter.rect_filled(rect, t.px(CONTROL_RADIUS), fill);
+    if !row.next {
+        response.on_hover_text("Stamp this line next");
     }
 
     // Time: seeks to just before the line.
-    let time_rect = Rect::from_min_size(
-        rect.min + Vec2::new(t.px(GAP_M), (rect.height() - t.px(CONTROL_HEIGHT)) / 2.0),
-        Vec2::new(t.px(TIME_COLUMN - GAP_M), t.px(CONTROL_HEIGHT)),
-    );
-    let seekable = live && row.time.is_some();
-    let time_id = Id::unique(("lyrics-sync-time", row.index));
-    let mut time_resp = hit_at(ui, time_rect, time_id, seekable);
-    if seekable {
-        time_resp = time_resp.on_hover_text("Play from 1 s before this line");
-        if time_resp.hovered() {
-            painter.rect_filled(time_rect, radius, t.layer(TIME_TINT));
-        }
-        if time_resp.clicked() {
-            action = Some(RowAction::Seek);
-        }
-    }
-    if row.early {
-        time_resp.on_hover_text("Earlier than the line before");
-    }
-    let time_color = if row.early {
+    let [times, words] = line_edges(t, place);
+    let middle = place.center().y;
+    let text = row.time.map_or_else(|| NO_TIME.to_owned(), fmt_position);
+    let ink = if row.early {
         t.warning
     } else if row.active {
         t.accent
-    } else if row.time.is_some() {
-        t.text
     } else {
-        t.muted
+        t.quiet(row.next)
     };
-    let time_text = row.time.map_or_else(|| NO_TIME.to_owned(), fmt_position);
-    painter.text(
-        time_rect.center(),
-        Align2::CENTER_CENTER,
-        time_text,
-        mono_font(t),
-        time_color,
-    );
+    let seeks = live && row.time.is_some();
+    let area = rect.with_max_x(words - t.px(GAP_M));
+    let id = Id::unique(("lyrics-sync-time", row.index));
+    let mut time = hit_at(ui, area, id, seeks);
+    if seeks {
+        time = time.on_hover_text("Play from 1 s before this line");
+        if time.clicked() {
+            action = Some(RowAction::Seek);
+        }
+    }
+    let ink = ink.lerp_to_gamma(t.heading, lit(id, seeks && time.hovered()));
+    if row.early {
+        time.on_hover_text("Earlier than the line before");
+    }
+    let at = Pos2::new(times, middle);
+    painter.text(at, Align2::LEFT_CENTER, text, small_font(t), ink);
 
-    // Buttons from the right: stamp now, +, −.
-    let controls = hovered || row.next;
-    let mut right = rect.right() - t.px(GAP_S);
-    if controls {
-        let side = Vec2::splat(t.px(CONTROL_HEIGHT));
-        let mut button = |id: &str, icon: Icon, tip: &str, enabled: bool| {
-            let r = Align2::RIGHT_CENTER.anchor_size(Pos2::new(right, rect.center().y), side);
-            right = r.left() - t.px(GAP_S);
-            kit::nudge(ui, t, r, Id::unique((id, row.index)), icon, enabled)
-                .on_hover_text(tip)
-                .clicked()
-        };
-        if button(
-            "sync-stamp",
-            Icon::Timer,
-            "Set to the playback position",
-            live,
-        ) {
-            action = Some(RowAction::StampNow);
-        }
+    // Buttons from the right: the time of now, later, earlier.
+    let mut right = rect.right();
+    if hovered || row.next {
         let timed = row.time.is_some();
-        if button("sync-later", Icon::Plus, "0.1 s later", timed) {
-            action = Some(RowAction::Nudge(LINE_NUDGE_MS));
-        }
-        if button("sync-earlier", Icon::Minus, "0.1 s earlier", timed) {
-            action = Some(RowAction::Nudge(-LINE_NUDGE_MS));
+        let side = Vec2::splat(t.px(CONTROL_HEIGHT));
+        for (icon, tip, shows, does) in [
+            (
+                Icon::Timer,
+                "Set to the playback position",
+                live,
+                RowAction::StampNow,
+            ),
+            (
+                Icon::Plus,
+                "0.1 s later",
+                timed,
+                RowAction::Nudge(LINE_NUDGE_MS),
+            ),
+            (
+                Icon::Minus,
+                "0.1 s earlier",
+                timed,
+                RowAction::Nudge(-LINE_NUDGE_MS),
+            ),
+        ] {
+            if !shows {
+                continue;
+            }
+            let place = Align2::RIGHT_CENTER.anchor_size(Pos2::new(right, middle), side);
+            right = place.left();
+            let id = Id::unique(("lyrics-sync-button", row.index, icon));
+            let button = icon_button(ui, t, place, id, icon, false, true);
+            if button.on_hover_text(tip).clicked() {
+                action = Some(does);
+            }
         }
     }
 
-    // Text.
-    let gap = row.text.trim().is_empty();
-    let text = if gap { "• • •" } else { row.text };
-    let (font, color) = if row.active {
-        (control_font(t), t.accent)
-    } else if gap {
-        (control_font(t), t.muted)
+    let color = if row.active {
+        t.accent
     } else if row.time.is_some() || row.next {
-        (body_font(t), t.heading)
+        t.heading
     } else {
-        (body_font(t), t.body)
+        t.body
     };
-    let left = rect.left() + t.px(TIME_COLUMN + GAP_M);
-    let galley = elided(&painter, text, font, color, right - left);
-    painter.galley(
-        Pos2::new(left, rect.center().y - galley.size().y / 2.0),
-        galley,
-        color,
-    );
-    (rect, action)
+    let ends = [words, right.min(place.right() - t.px(WELL_REACH))];
+    paint_words(painter, t, row.text, ends, middle, row.active, color);
+    action
 }
 
-/// Key caps and what they do, for [`key_hints`].
-type Hints = [(&'static [&'static str], &'static str)];
+/// Keys of the sync view: their caps, what they do in a word, and in full.
+type Hint = (&'static [&'static str], &'static str, &'static str);
 
-/// The sync view's keys that act on its lines. Its keys are too wide for one row.
-const SYNC_LINE_HINTS: &Hints = &[
-    (&["Space"], "stamp"),
-    (&["Bksp"], "back"),
-    (&["J", "K", "↓", "↑"], "line"),
-    (&["G"], "gap"),
+const HINTS: [Hint; 7] = [
+    (&["Space"], "Stamp", "Stamp the marked line"),
+    (&["Bksp"], "Back", "Go back a line"),
+    (&["J", "K", "↓", "↑"], "Line", "Mark another line"),
+    (&["G"], "Gap", "Add an instrumental break"),
+    (&["←", "→"], "3 s", "Go 3 seconds back or on"),
+    (&["P"], "Pause", "Play or pause"),
+    (&["Esc"], "Cancel", "Back to the editor"),
 ];
 
-/// The sync view's other keys.
-const SYNC_OTHER_HINTS: &Hints = &[
-    (&["←", "→"], "3 s"),
-    (&["P"], "play/pause"),
-    (&["Esc"], "cancel"),
-];
-
-/// A centred row of outlined key caps with what they do.
-fn key_hints(ui: &mut Ui, t: &PanelTheme, hints: &Hints) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, t.px(HINT_HEIGHT)), Sense::hover());
-    let painter = ui.painter();
-    let (group_gap, cap_gap, text_gap) = (t.px(GAP_L), t.px(HINT_CAP_GAP), t.px(HINT_TEXT_GAP));
-    // Laid out once to centre the row.
-    let measure = |painter: &Painter| {
-        let mut x = 0.0;
-        for (i, (caps, label)) in hints.iter().enumerate() {
-            if i > 0 {
-                x += group_gap;
-            }
-            for cap in caps.iter() {
-                let off = Pos2::new(-10_000.0, -10_000.0);
-                x += paint_key_cap(painter, t, cap, off) + cap_gap;
-            }
-            x += text_gap
-                + painter
-                    .layout_no_wrap((*label).to_owned(), small_font(t), t.body)
-                    .size()
-                    .x;
-        }
-        x
-    };
-    let total = measure(painter);
-    let mut x = rect.center().x - total / 2.0;
-    let mid = rect.center().y;
-    for (i, (caps, label)) in hints.iter().enumerate() {
-        if i > 0 {
-            x += group_gap;
-        }
-        for cap in caps.iter() {
-            x += paint_key_cap(painter, t, cap, Pos2::new(x, mid)) + cap_gap;
-        }
-        x += text_gap;
-        let galley = painter.layout_no_wrap((*label).to_owned(), small_font(t), t.body);
-        let w = galley.size().x;
-        painter.galley(Pos2::new(x, mid - galley.size().y / 2.0), galley, t.body);
-        x += w;
+/// Paints the caps of `keys` from `at` on and returns where they end.
+fn paint_caps(painter: &Painter, t: &PanelTheme, keys: &[&str], mut at: Pos2) -> f32 {
+    for key in keys {
+        at.x += paint_key_cap(painter, t, key, at) + t.px(HINT_CAP_GAP);
     }
+    at.x - t.px(HINT_CAP_GAP)
+}
+
+/// The keys one below the other at the foot of `place`, or side by side where it is too low.
+fn list_hints(ui: &Ui, t: &PanelTheme, place: Rect) {
+    let row = t.px(HINT_HEIGHT);
+    let height = row * HINTS.len() as f32;
+    if height > place.height() {
+        let top = place.bottom() - flow_hints(ui, t, place, false);
+        flow_hints(ui, t, place.with_min_y(top), true);
+        return;
+    }
+    let painter = ui.painter();
+    // The last cap ends where the column does.
+    let mut middle = place.bottom() - height + row / 2.0;
+    for (keys, _, does) in HINTS {
+        paint_caps(painter, t, keys, Pos2::new(place.left(), middle));
+        let across = egui::Rangef::new(place.left() + t.px(HINT_CAPS), place.right());
+        one_line(painter, does, small_font(t), t.body, across, middle);
+        middle += row;
+    }
+}
+
+/// The keys side by side from the top of `place` on, in as many lines as they need, drawn if they
+/// are `shown`. Returns the height of the lines.
+fn flow_hints(ui: &Ui, t: &PanelTheme, place: Rect, shown: bool) -> f32 {
+    let row = t.px(HINT_HEIGHT);
+    let mut painter = ui.painter().clone();
+    if !shown {
+        painter.set_invisible();
+    }
+    let mut at = Pos2::new(place.left(), place.top() + row / 2.0);
+    for (keys, does, _) in HINTS {
+        let caps: f32 = keys.iter().map(|key| key_cap_width(&painter, t, key)).sum();
+        let caps = caps + t.px(HINT_CAP_GAP) * (keys.len() - 1) as f32;
+        let text = painter.layout_no_wrap(does.to_owned(), small_font(t), t.body);
+        let width = caps + t.px(HINT_TEXT_GAP) + text.size().x;
+        if at.x > place.left() && at.x + width > place.right() {
+            at = Pos2::new(place.left(), at.y + row);
+        }
+        let end = paint_caps(&painter, t, keys, at) + t.px(HINT_TEXT_GAP);
+        painter.galley(Pos2::new(end, at.y - text.size().y / 2.0), text, t.body);
+        at.x += width + t.px(GAP_L);
+    }
+    at.y + row / 2.0 - place.top()
 }
 
 #[cfg(test)]
@@ -822,7 +946,7 @@ mod tests {
 
     #[test]
     fn sync_view_keys() {
-        for (key, does) in [
+        let keys = [
             (Key::Space, SyncKey::Stamp),
             (Key::Enter, SyncKey::Stamp),
             (Key::Backspace, SyncKey::Back),
@@ -833,11 +957,13 @@ mod tests {
             (Key::ArrowDown, SyncKey::LineDown),
             (Key::K, SyncKey::LineUp),
             (Key::ArrowUp, SyncKey::LineUp),
-        ] {
-            assert_eq!(sync_key(key), Some(does), "{key:?}");
-        }
-        for key in [Key::Y, Key::Tab, Key::F11] {
-            assert_eq!(sync_key(key), None, "{key:?}");
+            (Key::ArrowLeft, SyncKey::SeekBack),
+            (Key::ArrowRight, SyncKey::SeekForward),
+        ];
+        // And no others.
+        for &key in Key::ALL {
+            let does = keys.iter().find(|(own, _)| *own == key);
+            assert_eq!(sync_key(key), does.map(|(_, does)| *does), "{key:?}");
         }
     }
 

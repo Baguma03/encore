@@ -1013,7 +1013,9 @@ mod tests {
     use crate::app::playback::{Around, Played};
     use crate::app::settings::{Change, Settings};
     use crate::art::{self, ArtTextures, Cover};
-    use crate::config::{Config, FontEntry, LyricsFlow, LyricsWriting, Source, WindowTheme};
+    use crate::config::{
+        Config, FontEntry, LyricsAlign, LyricsFlow, LyricsWriting, Source, WindowTheme,
+    };
     use crate::layout::Layout;
     use crate::player::{Command, Neighbours, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
@@ -2487,6 +2489,7 @@ mod tests {
                 "Window theme",
                 "Follow cover",
                 "Mouse cursor",
+                "Show lyrics",
             ] {
                 let text = drawn.find(label).expect(label);
                 assert!(page.contains_rect(text.rect), "{id} {label}");
@@ -2560,7 +2563,14 @@ mod tests {
             for (edge, texts) in [
                 (
                     first,
-                    &["Layout", "Encore Classic", "Display font", "Figtree"][..],
+                    &[
+                        "Layout",
+                        "Encore Classic",
+                        "Show lyrics",
+                        "Left",
+                        "Display font",
+                        "Figtree",
+                    ][..],
                 ),
                 (
                     second,
@@ -3102,6 +3112,98 @@ mod tests {
             assert_eq!(click_on(&mut b, label), None);
         }
         assert_eq!(b.through, 0);
+    }
+
+    #[test]
+    fn the_lyrics_are_set_as_far_as_the_layout_has_a_choice() {
+        let aligns: Vec<_> = LyricsAlign::ALL.map(|a| a.display_name()).into();
+        let flows: Vec<_> = LyricsFlow::ALL.map(|f| f.display_name()).into();
+        let writings: Vec<_> = LyricsWriting::ALL.map(|w| w.display_name()).into();
+        for layout in Layout::all() {
+            let mut b = Bench::new([1920.0, 1080.0], Page::Display);
+            b.settings.layout = layout;
+            settle(&mut b);
+            // Between the heading of the lyrics and that of the next section.
+            let options = |b: &mut Bench| -> Vec<(String, Pos2)> {
+                let drawn = b.frame(vec![]);
+                // Its name is on the sidebar too, further left.
+                let from = text_at(b, &drawn, "Show lyrics");
+                let to = text_at(b, &drawn, "Display font");
+                let there = |t: &&Text| {
+                    let y = t.rect.center().y;
+                    (from.left() - 1.0..from.left() + 420.0).contains(&t.rect.left())
+                        && (from.bottom()..to.top()).contains(&y)
+                };
+                let shown = drawn.texts.iter().filter(there);
+                shown.map(|t| (t.text.clone(), t.rect.center())).collect()
+            };
+            let mut expected: Vec<&str> = vec![];
+            for (has, names) in [
+                (layout.aligns_lyrics, &aligns),
+                (layout.flows_lyrics, &flows),
+                (layout.writes_lyrics, &writings),
+            ] {
+                if has {
+                    expected.extend(names);
+                }
+            }
+            let shown = options(&mut b);
+            let names: Vec<&str> = shown.iter().map(|(name, _)| &name[..]).collect();
+            assert_eq!(names, expected, "{}", layout.name);
+
+            // The switch is the key, both ways.
+            for _ in 0..2 {
+                let choice = click_on(&mut b, "Show lyrics").expect("a choice");
+                assert_eq!(Some(chosen(choice)), key(Key::Y));
+                b.settings.apply(Change::Lyrics);
+            }
+            // Each option is what a key steps to, and the one that is chosen takes no click.
+            for (pressed, names) in [(Key::J, &aligns), (Key::O, &flows), (Key::O, &writings)] {
+                if !names.iter().all(|name| expected.contains(name)) {
+                    continue;
+                }
+                let mut keyed = settings(&["Figtree"]);
+                keyed.layout = layout;
+                for _ in names {
+                    let Some(Action::Set(step)) = key(pressed) else {
+                        panic!("no key");
+                    };
+                    keyed.apply(step);
+                    let name = if pressed == Key::J {
+                        keyed.lyrics_align().display_name()
+                    } else if layout.writes_lyrics {
+                        keyed.lyrics_writing.display_name()
+                    } else {
+                        keyed.lyrics_flow.display_name()
+                    };
+                    let shown = options(&mut b);
+                    let (_, at) = shown.iter().find(|(shown, _)| shown == name).expect(name);
+                    let Some(Choice::Set(change)) = b.click(*at) else {
+                        panic!("{} {name}", layout.name);
+                    };
+                    assert_eq!(b.settings.apply(change).notice, None);
+                    let of = |s: &Settings| (s.lyrics_align(), s.lyrics_flow, s.lyrics_writing);
+                    assert_eq!(of(&b.settings), of(&keyed), "{} {name}", layout.name);
+                    assert_eq!(b.click(*at), None, "{} {name}", layout.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_columns_of_display_end_level_where_the_lyrics_have_choices() {
+        let mut b = Bench::new([1920.0, 1080.0], Page::Display);
+        for (id, level) in [("encore-classic", true), ("blend", true)] {
+            b.settings.layout = layout(id);
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            let end = |text| text_at(&b, &drawn, text).center().y;
+            // The last line on the left is the note below a single font.
+            let note = drawn.texts.iter().find(|t| t.text.starts_with("List more"));
+            let left = note.expect("the note").rect.bottom();
+            let right = end("Mouse cursor") + 21.0;
+            assert_eq!((left - right).abs() < 3.0, level, "{id} {left} {right}");
+        }
     }
 
     #[test]
@@ -3674,6 +3776,12 @@ mod tests {
             press_with(key, Modifiers::NONE)
         }
 
+        /// The pass of the sync view.
+        fn pass(b: &mut Bench) -> encore::lyrics::sync_edit::SyncSession {
+            let sync = b.window.lyrics.draft().sync.as_ref();
+            sync.expect("a pass").session.clone()
+        }
+
         /// Gives the search field (0) or the editor (1) the keyboard.
         fn focus(b: &mut Bench, field: usize) {
             let id = b.window.lyrics.fields()[field];
@@ -4007,7 +4115,9 @@ mod tests {
             click_on(&mut b, "Timing");
             play_song(&mut b, other_song());
             settle(&mut b);
-            assert!(b.frame(vec![]).has("Slow Harbour, Marlow Fern"));
+            let drawn = b.frame(vec![]);
+            text_at(&b, &drawn, "Slow Harbour");
+            text_at(&b, &drawn, "Stretch to song length");
             click_on(&mut b, "Back");
             assert!(b.frame(vec![]).has("Save"));
         }
@@ -4038,6 +4148,15 @@ mod tests {
                 assert!(b.window.is_syncing());
                 assert_eq!(b.window.lyrics_preview(&key), Some(preview.clone()));
             }
+            // It goes on at the line where it was, with the line before as it was.
+            let first = pass(&mut b).doc.lines[0].time;
+            assert_eq!(pass(&mut b).next, Some(1));
+            assert!(first.is_some());
+            b.frame(press(Key::Space));
+            let lines = pass(&mut b).doc.lines;
+            let times: Vec<_> = lines.iter().map(|line| line.time).collect();
+            assert_eq!(times[0], first);
+            assert_eq!([times[1].is_some(), times[2].is_some()], [true, false]);
         }
 
         #[test]
@@ -4549,16 +4668,66 @@ mod tests {
         }
 
         #[test]
-        fn the_timing_steps_and_reset_share_a_line() {
-            // The page is too narrow for that on the smallest screen.
-            for (screen, ..) in &SCREENS[1..] {
-                let mut b = bench(*screen, LRC);
+        fn a_step_of_the_timing_shows_beside_the_way_back() {
+            for (screen, ..) in SCREENS {
+                let mut b = bench(screen, LRC);
                 b.window.lyrics.pose("timing");
                 settle(&mut b);
+                let offset = |b: &Bench| {
+                    let provider = &b.store.as_ref().expect("a store").provider;
+                    provider.adjustments(&song().lyrics_key()).offset_ms
+                };
+                assert!(!b.frame(vec![]).has("Reset"), "{screen:?}");
+                click_on(&mut b, "+0.5 s");
+                click_on(&mut b, "−0.1 s");
+                assert_eq!(offset(&b), 400, "{screen:?}");
                 let drawn = b.frame(vec![]);
-                let line = |text: &str| text_at(&b, &drawn, text).center().y;
-                assert!((line("Reset") - line("+0.5 s")).abs() < 1.0, "{screen:?}");
+                let of = |text| text_at(&b, &drawn, text);
+                let (reset, value) = (of("Reset"), of("+0.4 s"));
+                assert!((reset.center().y - value.center().y).abs() < 1.5);
+                assert!(reset.right() < value.left(), "{screen:?}");
+                // The value ends where the steps do.
+                let mut steps = drawn.solid.iter().map(|(rect, _)| *rect);
+                let last = steps
+                    .find(|rect| rect.contains(of("+0.5 s").center()) && rect.height() < 100.0);
+                let last = last.expect("a step");
+                assert!((last.right() - value.right()).abs() < 1.5, "{screen:?}");
+                click_on(&mut b, "Reset");
+                assert_eq!(offset(&b), 0, "{screen:?}");
             }
+        }
+
+        #[test]
+        fn the_lyrics_run_along_with_the_song() {
+            let mut b = wide(&sung());
+            click_on(&mut b, "Timing");
+            let sung_at = |b: &mut Bench, at: u64| {
+                b.position = Some(Duration::from_millis(at));
+                settle(b);
+                let drawn = b.frame(vec![]);
+                let page = b.parts().page;
+                let times = drawn.texts.iter().filter(|t| {
+                    t.text.len() == 8 && t.text.contains(':') && page.contains_rect(t.clip)
+                });
+                let times: Vec<(String, f32)> =
+                    times.map(|t| (t.text.clone(), t.rect.center().y)).collect();
+                times
+            };
+            let at = |times: &[(String, f32)], time: &str| {
+                times.iter().find(|(text, _)| text == time).map(|(_, y)| *y)
+            };
+            let early = sung_at(&mut b, 6_500);
+            assert_eq!(early[0].0, "00:06.40");
+            // In the middle once there are enough lines before it, wherever the song is.
+            let (one, two) = (sung_at(&mut b, 60_000), sung_at(&mut b, 100_000));
+            let (one, two) = (at(&one, "00:59.96"), at(&two, "01:37.04"));
+            assert!((one.expect("a line") - two.expect("a line")).abs() < 1.0);
+            assert!(at(&sung_at(&mut b, 100_000), "00:06.40").is_none());
+            // Nothing runs without the song.
+            play_song(&mut b, song());
+            b.player.current = None;
+            assert!(sung_at(&mut b, 100_000).is_empty());
+            assert!(b.frame(vec![]).has("The song isn't playing"));
         }
 
         #[test]
@@ -4580,25 +4749,286 @@ mod tests {
         }
 
         #[test]
-        fn the_sync_list_has_three_rows_at_every_size() {
+        fn the_sync_view_fits_with_three_lines_at_every_size() {
             for (screen, ..) in SCREENS {
-                let mut b = bench(screen, "One\nTwo\nThree\nFour\nFive");
-                b.window.lyrics.pose("syncing");
-                settle(&mut b);
-                let drawn = b.frame(vec![]);
-                let page = b.parts().page;
-                let apply = text_at(&b, &drawn, "Apply");
-                assert!(page.contains_rect(apply), "{screen:?}");
-                let rows = drawn
-                    .texts
-                    .iter()
-                    .filter(|t| t.text.contains(":--.--") || t.text.starts_with("00:"));
-                let rows =
-                    rows.filter(|t| t.clip.contains_rect(t.rect) && t.rect.bottom() < apply.top());
-                assert!(rows.count() >= 3, "{screen:?}");
-                let low = page.height() < theme(b.screen).px(420.0);
-                assert_eq!(drawn.has("stamp"), !low, "{screen:?}");
+                for folded in [true, false] {
+                    let mut b = bench(screen, &sung());
+                    b.window.folded = Some(folded);
+                    b.window.lyrics.pose("syncing");
+                    settle(&mut b);
+                    let drawn = b.frame(vec![]);
+                    let (t, page) = (theme(b.screen), b.parts().page);
+                    let of = |text| text_at(&b, &drawn, text);
+                    let column = page.shrink(t.px(GAP_XL)).expand(0.6);
+                    for text in drawn.texts.iter().filter(|t| page.contains_rect(t.clip)) {
+                        let across = text.rect.x_range();
+                        assert!(column.x_range().contains(across.min), "{:?}", text.text);
+                        assert!(column.x_range().contains(across.max), "{:?}", text.text);
+                    }
+                    let [stamp, apply] = ["Stamp", "Apply"].map(of);
+                    for text in ["Back", "Gap", "Clear", "Cancel", "9 of 50 lines timed"] {
+                        assert!(column.contains_rect(of(text)), "{screen:?} {text}");
+                    }
+                    assert!(column.contains_rect(stamp) && column.contains_rect(apply));
+                    let said = of("41 lines without a time stay unsynced");
+                    // A time in each line of the list.
+                    let time = |t: &&Text| {
+                        t.text.len() == 8 && (t.text.contains(":--.--") || t.text.contains(':'))
+                    };
+                    let lines = drawn.texts.iter().filter(time).filter(|t| {
+                        page.contains_rect(t.clip) && t.clip != page && t.clip.contains_rect(t.rect)
+                    });
+                    let lines: Vec<&Text> = lines.collect();
+                    assert!(lines.len() >= 3, "{screen:?} {folded} {}", lines.len());
+                    let one = columns(&t, Page::Lyrics, page) == 1;
+                    for line in lines {
+                        assert!(line.clip.bottom() <= said.top() + 1.0, "{screen:?}");
+                        assert!(said.bottom() <= apply.top(), "{screen:?}");
+                        // Below what stamps them, or beside it.
+                        let apart = if one {
+                            line.clip.top() > stamp.bottom()
+                        } else {
+                            line.clip.left() > of("Back").right()
+                        };
+                        assert!(apart, "{screen:?} {folded}");
+                    }
+                    let low = page.height() < t.px(420.0);
+                    assert_eq!(drawn.on(page, "Bksp").is_some(), !low, "{screen:?}");
+                }
             }
+        }
+
+        #[test]
+        fn the_keys_of_the_sync_view_go_on_a_low_page() {
+            for (height, shown) in [(495.0, false), (497.0, true)] {
+                for width in [900.0, 1280.0] {
+                    let mut b = bench([width, 48.0 + height], &sung());
+                    b.window.lyrics.pose("syncing");
+                    settle(&mut b);
+                    let page = b.parts().page;
+                    assert_eq!(page.height() >= 420.0, shown, "{page:?}");
+                    let drawn = b.frame(vec![]);
+                    for cap in ["Space", "Bksp", "J", "G", "P", "Esc"] {
+                        let there = drawn.on(page, cap);
+                        assert_eq!(there.is_some(), shown, "{width} {height} {cap}");
+                        let lines = |t: &&Text| t.text == "--:--.--";
+                        let list = drawn.texts.iter().find(lines).expect("a line").clip;
+                        if let Some(cap) = there {
+                            assert!(!list.intersects(cap.rect), "{width} {height}");
+                            assert!(page.contains_rect(cap.rect), "{width} {height}");
+                        }
+                        assert!(list.height() >= 102.0, "{width} {height} {list:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_timing_view_fits_at_every_size() {
+            for (screen, ..) in SCREENS {
+                for folded in [true, false] {
+                    let mut b = bench(screen, &sung());
+                    b.window.folded = Some(folded);
+                    b.settings.lyrics_enabled = false;
+                    b.window.lyrics.pose("timing");
+                    let provider = &b.store.as_ref().expect("a store").provider;
+                    let adjustments = encore::lyrics::Adjustments {
+                        offset_ms: -59_900,
+                        stretch: false,
+                    };
+                    let key = song().lyrics_key();
+                    provider.set_adjustments(&key, adjustments).expect("saved");
+                    settle(&mut b);
+                    let page = b.parts().page;
+                    let back = |b: &mut Bench| {
+                        let drawn = b.frame(vec![]);
+                        text_at(b, &drawn, "Back")
+                    };
+                    let before = back(&mut b);
+                    assert!(page.contains_rect(before), "{screen:?}");
+                    assert_page_fits(&mut b, "Back");
+                    assert_eq!(back(&mut b), before, "{screen:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn sync_and_timing_have_the_frame_of_the_editor() {
+            for screen in [[1280.0, 720.0], [1920.0, 1080.0], [3840.0, 2160.0]] {
+                let mut b = bench(screen, &sung());
+                let t = theme(b.screen);
+                let page = b.parts().page;
+                let frame = |b: &mut Bench, view: &str, main: &str| {
+                    b.window.lyrics.draft().timing = view == "timing";
+                    if view == "syncing" {
+                        b.window.lyrics.draft().start_sync();
+                    }
+                    settle(b);
+                    let drawn = b.frame(vec![]);
+                    let right = page.center().x - t.px(60.0);
+                    let mut name = drawn.texts.iter().filter(|t| {
+                        page.contains_rect(t.clip)
+                            && t.rect.left() > right
+                            && t.text == song().title
+                    });
+                    let name = name.next().expect("the name").rect;
+                    // The area for the lyrics, and the main button.
+                    let mut boxes = drawn.solid.iter().map(|(rect, _)| *rect);
+                    let well = boxes.clone().find(|rect| {
+                        page.contains_rect(*rect) && *rect != page && rect.height() > t.px(200.0)
+                    });
+                    let main = text_at(b, &drawn, main);
+                    let button = boxes.find(|rect| {
+                        rect.contains(main.center()) && (rect.height() - t.px(48.0)).abs() < 1.5
+                    });
+                    (name, well.expect("the lyrics"), button.expect("a button"))
+                };
+                // An edit, so that there is something to save.
+                edit(&mut b, &format!("{}One more", sung()));
+                let editor = frame(&mut b, "editor", "Save");
+                assert_eq!(frame(&mut b, "timing", "Back"), editor, "{screen:?}");
+                assert_eq!(frame(&mut b, "syncing", "Apply"), editor, "{screen:?}");
+            }
+        }
+
+        #[test]
+        fn only_the_next_line_is_filled() {
+            let mut b = wide(&sung());
+            b.window.lyrics.pose("syncing");
+            b.position = Some(Duration::from_secs(36));
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            // The line that is sung was stamped at 35.24, and the next one has no time.
+            let list = drawn.texts.iter().find(|t| t.text == "00:35.24");
+            let (list, sung) = {
+                let line = list.expect("the line that is sung");
+                (line.clip, line.rect.center().y)
+            };
+            let t = theme(b.screen);
+            let rows = drawn.solid.iter().map(|(rect, _)| *rect);
+            let rows = rows.filter(|rect| {
+                list.contains_rect(*rect) && *rect != list && rect.width() > t.px(300.0)
+            });
+            let rows: Vec<Rect> = rows.collect();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert!((rows[0].height() - t.px(34.0)).abs() < 0.6);
+            assert!(!rows[0].y_range().contains(sung));
+            let next = pass(&mut b).next.expect("a next line");
+            let words = pass(&mut b).doc.lines[next].text.clone();
+            let inside = drawn.texts.iter().filter(|t| rows[0].contains_rect(t.rect));
+            assert!(inside.into_iter().any(|t| t.text == words));
+            // Nothing stands at its side.
+            let bars = drawn
+                .solid
+                .iter()
+                .filter(|(rect, _)| list.contains_rect(*rect) && rect.width() < t.px(8.0));
+            assert_eq!(bars.count(), 0);
+        }
+
+        #[test]
+        fn the_buttons_of_the_sync_view_do_what_its_keys_do() {
+            for play in [PlayState::Playing, PlayState::Paused] {
+                let [mut clicked, mut pressed] = [(); 2].map(|()| {
+                    let mut b = wide("One\nTwo\n\nThree\nFour");
+                    b.player.state = play;
+                    click_on(&mut b, "Sync");
+                    b
+                });
+                for (i, (button, key)) in [
+                    ("Stamp", Key::Space),
+                    ("Stamp", Key::Space),
+                    ("Gap", Key::G),
+                    ("Back", Key::Backspace),
+                    ("Stamp", Key::Enter),
+                    ("Stamp", Key::Space),
+                    ("Stamp", Key::Space),
+                    // There is no line left to stamp.
+                    ("Stamp", Key::Space),
+                    ("Back", Key::Backspace),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let at = Some(Duration::from_millis(5_000 + 1_370 * i as u64));
+                    (clicked.position, pressed.position) = (at, at);
+                    let before = pass(&mut clicked);
+                    assert_eq!(click_on(&mut clicked, button), None);
+                    pressed.frame(press(key));
+                    let after = pass(&mut clicked);
+                    assert_eq!(after, pass(&mut pressed), "{play:?} {i} {button}");
+                    assert_eq!(after == before, i == 7, "{play:?} {i} {button}");
+                }
+                // A tap counts from when it was meant while the song plays.
+                let first = pass(&mut clicked).doc.lines[0].time;
+                let tap = if play == PlayState::Playing {
+                    4_880
+                } else {
+                    5_000
+                };
+                assert_eq!(first, Some(Duration::from_millis(tap)));
+            }
+        }
+
+        #[test]
+        fn a_tap_with_the_mouse_counts_from_when_it_goes_down() {
+            for button in ["Stamp", "Gap"] {
+                let mut b = wide("One\nTwo\nThree");
+                b.player.state = PlayState::Paused;
+                click_on(&mut b, "Sync");
+                let drawn = b.frame(vec![]);
+                let pos = text_at(&b, &drawn, button).center();
+                b.frame(vec![Event::PointerMoved(pos)]);
+                for (at, pressed) in [(5, true), (6, false), (7, false)] {
+                    b.position = Some(Duration::from_secs(at));
+                    b.frame(vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }]);
+                }
+                let pass = pass(&mut b);
+                let time = pass.doc.lines[0].time;
+                assert_eq!(time, Some(Duration::from_secs(5)), "{button}");
+                assert_eq!(pass.doc.stamped(), 1, "{button}");
+            }
+        }
+
+        #[test]
+        fn the_button_of_a_line_sets_the_time_that_is_shown() {
+            let mut b = wide("One\nTwo\nThree");
+            click_on(&mut b, "Sync");
+            b.position = Some(Duration::from_secs(9));
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            let line = text_at(&b, &drawn, "One");
+            // At the end of the next line, which keeps being the next.
+            let t = theme(b.screen);
+            let end = b.parts().page.right() - t.px(PAGE_PAD) - t.px(3.0);
+            b.click(Pos2::new(end, line.center().y));
+            let pass = pass(&mut b);
+            assert_eq!(pass.doc.lines[0].time, Some(Duration::from_secs(9)));
+            assert_eq!(pass.next, Some(0));
+        }
+
+        #[test]
+        fn cancel_drops_the_pass_and_keeps_the_text() {
+            let mut b = wide("One\nTwo\nThree");
+            edit(&mut b, "One\nTwo\nThree\nFour");
+            click_on(&mut b, "Sync");
+            click_on(&mut b, "Stamp");
+            assert_eq!(pass(&mut b).doc.stamped(), 1);
+            click_on(&mut b, "Cancel");
+            assert!(!b.window.is_syncing());
+            assert_eq!(text(&mut b), "One\nTwo\nThree\nFour");
+            assert!(b.window.lyrics.draft().edited());
+            assert!(b.window.lyrics_preview(&song().lyrics_key()).is_none());
+            // The next pass begins with the first line again.
+            click_on(&mut b, "Sync");
+            assert_eq!(
+                (pass(&mut b).next, pass(&mut b).doc.stamped()),
+                (Some(0), 0)
+            );
         }
     }
 }

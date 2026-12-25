@@ -35,7 +35,6 @@ const PRESS_LIGHT: [f32; 2] = [-0.6, 0.6];
 
 /// Side of an icon, on a button and in front of a text alike.
 pub const ICON: f32 = 18.0;
-const MIN_CHIP: f32 = 64.0;
 /// Height of an entry of a sidebar, and in a low one.
 pub const NAV_HEIGHT: f32 = 40.0;
 pub const NAV_LOW: f32 = 32.0;
@@ -235,46 +234,6 @@ fn ring_focus(ui: &Ui, t: &PanelTheme, response: &Response, rect: Rect, radius: 
 /// The square for an icon in the middle of `rect`.
 fn icon_place(t: &PanelTheme, rect: Rect) -> Rect {
     Rect::from_center_size(rect.center(), Vec2::splat(t.px(ICON)))
-}
-
-/// Width of a [`chip`] reading `text`, on the grid that egui lays out on, so that the
-/// chip takes just this much room.
-pub fn chip_width(ui: &Ui, t: &PanelTheme, text: &str) -> f32 {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), control_font(t), Color32::PLACEHOLDER);
-    (galley.size().x + 2.0 * t.px(GAP_M))
-        .max(t.px(MIN_CHIP))
-        .round_ui()
-}
-
-/// A small button for a choice, filled with the accent when `on`, or for a side action.
-pub fn chip(ui: &mut Ui, t: &PanelTheme, text: &str, on: bool, enabled: bool) -> Response {
-    let size = Vec2::new(chip_width(ui, t, text), t.px(CONTROL_HEIGHT));
-    let (rect, response) = hit(ui, size, enabled);
-    let touch = touch(ui, &response, enabled);
-    let on_t = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("on"), on, EASE);
-    let painter = ui.painter();
-    let radius = t.px(CONTROL_RADIUS);
-    let color = if enabled {
-        let on = t.lit_accent(touch.accent());
-        painter.rect_filled(rect, radius, touch.fill(t).lerp_to_gamma(on, on_t));
-        t.text.lerp_to_gamma(t.on_accent, on_t)
-    } else {
-        painter.rect_filled(rect, radius, t.disabled_fill(on));
-        t.disabled_text()
-    };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        control_font(t),
-        color,
-    );
-    ring_focus(ui, t, &response, rect, radius);
-    response
 }
 
 /// One of the options of a row of [`words`].
@@ -547,52 +506,6 @@ pub(super) fn paint_switch(
     let center = Pos2::new(x, rect.center().y);
     painter.circle_filled(center, radius - t.px(INSET), knob);
     ring_focus(ui, t, response, rect, radius);
-}
-
-/// How much a [`button`] stands out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Emphasis {
-    /// The panel's main action, filled with the accent.
-    Primary,
-    Secondary,
-}
-
-/// One of a panel's main buttons.
-pub fn button(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    emphasis: Emphasis,
-    text: &str,
-    enabled: bool,
-) -> Response {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), control_font(t), Color32::PLACEHOLDER);
-    let pad = t.px(GAP_L);
-    let size = Vec2::new(2.0 * pad + galley.size().x, t.px(ACTION_HEIGHT));
-    let (rect, response) = hit(ui, size, enabled);
-    let touch = touch(ui, &response, enabled);
-    let painter = ui.painter();
-    let radius = t.px(CONTROL_RADIUS);
-    let color = match (emphasis, enabled) {
-        (_, false) => {
-            let fill = t.disabled_fill(emphasis == Emphasis::Primary);
-            painter.rect_filled(rect, radius, fill);
-            t.disabled_text()
-        }
-        (Emphasis::Primary, true) => {
-            fill_accent(painter, t, rect, radius, touch.accent());
-            t.on_accent
-        }
-        (Emphasis::Secondary, true) => {
-            painter.rect_filled(rect, radius, touch.fill(t));
-            t.heading
-        }
-    };
-    let text = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
-    painter.galley(text.min, galley, color);
-    ring_focus(ui, t, &response, rect, radius);
-    response
 }
 
 /// The one main button of a page: as wide as there is room, with round ends, `text` in its middle
@@ -1135,17 +1048,42 @@ pub fn tinted_button(
     text: &str,
     enabled: bool,
 ) -> Response {
+    round_button(ui, t, rect, id, (text, control_font(t)), true, enabled)
+}
+
+/// A button with round ends that is easy to hit, over a `rect` as large as there is room for:
+/// `tinted` with the accent, or as quiet as a side action.
+pub fn large_button(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    id: Id,
+    text: &str,
+    tinted: bool,
+    enabled: bool,
+) -> Response {
+    round_button(ui, t, rect, id, (text, line_font(t, true)), tinted, enabled)
+}
+
+fn round_button(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    id: Id,
+    (text, font): (&str, FontId),
+    tinted: bool,
+    enabled: bool,
+) -> Response {
     let response = hit_at(ui, rect, id, enabled);
     let touch = touch(ui, &response, enabled);
     let painter = ui.painter();
     let radius = rect.height() / 2.0;
-    let (fill, color) = if enabled {
-        (touch.tint(t), pill_ink(t))
-    } else {
-        (t.disabled_fill(false), t.disabled_text())
+    let (fill, color) = match (enabled, tinted) {
+        (false, _) => (t.disabled_fill(false), t.disabled_text()),
+        (true, true) => (touch.tint(t), pill_ink(t)),
+        (true, false) => (touch.fill(t), t.text.lerp_to_gamma(t.heading, touch.hover)),
     };
     painter.rect_filled(rect, radius, fill);
-    let font = control_font(t);
     painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
     ring_focus(ui, t, &response, rect, radius);
     response

@@ -4,7 +4,7 @@
 use egui::{Label, Ui};
 
 use crate::app::settings::{Change, Settings};
-use crate::config::WindowTheme;
+use crate::config::{LyricsAlign, LyricsFlow, LyricsWriting, WindowTheme};
 use crate::layout::Layout as Style;
 use crate::ui::fonts::{Entry, Status};
 use crate::ui::kit::{
@@ -20,6 +20,8 @@ const THEMES: [(WindowTheme, &str); 3] = [
     (WindowTheme::Cover, "Follow cover"),
 ];
 
+/// The room between two parts of a section, as between two lines of options.
+const PART_GAP: f32 = 4.0;
 /// Most characters of a font's name.
 const NAME: usize = 32;
 /// What there is to say below a single font.
@@ -67,17 +69,9 @@ enum Body {
     Toggles(Vec<Toggle>),
 }
 
-/// Settings that belong together.
-struct Section {
-    icon: Icon,
-    title: &'static str,
-    body: Body,
-}
-
-impl Section {
-    /// Height of the section in a column `width` wide.
+impl Body {
     fn height(&self, ui: &Ui, t: &PanelTheme, width: f32) -> f32 {
-        let body = match &self.body {
+        match self {
             Body::Choice(options, _, note) => {
                 let room = text_width(t, width);
                 let note = note.map_or(0.0, |note| {
@@ -88,13 +82,11 @@ impl Section {
                 words_height(ui, t, options, room) + note
             }
             Body::Toggles(toggles) => toggles.iter().map(|row| row.setting.height(t)).sum(),
-        };
-        section_height(t) + body
+        }
     }
 
     fn show(&self, ui: &mut Ui, t: &PanelTheme) -> Option<Change> {
-        section(ui, t, self.icon, self.title);
-        match &self.body {
+        match self {
             Body::Choice(options, change, note) => beside_icons(ui, t, |ui| {
                 let shown = words(ui, t, options, false);
                 if let Some(note) = note {
@@ -114,13 +106,82 @@ impl Section {
     }
 }
 
+/// Settings that belong together.
+struct Section {
+    icon: Icon,
+    title: &'static str,
+    /// What is below the heading, from the top.
+    parts: Vec<Body>,
+}
+
+impl Section {
+    /// Height of the section in a column `width` wide.
+    fn height(&self, ui: &Ui, t: &PanelTheme, width: f32) -> f32 {
+        let parts = self.parts.iter().map(|part| part.height(ui, t, width));
+        section_height(t) + parts.sum::<f32>() + t.px(PART_GAP) * (self.parts.len() - 1) as f32
+    }
+
+    fn show(&self, ui: &mut Ui, t: &PanelTheme) -> Option<Change> {
+        section(ui, t, self.icon, self.title);
+        let mut change = None;
+        for (i, part) in self.parts.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(t.px(PART_GAP));
+            }
+            change = change.or(part.show(ui, t));
+        }
+        change
+    }
+}
+
 fn layouts(settings: &Settings) -> Section {
     let options = Style::all().map(|style| Word::new(style.name, style == settings.layout));
     let change = |i| Change::Layout(Style::all().nth(i).unwrap_or_default());
     Section {
         icon: Icon::Style,
         title: "Layout",
-        body: Body::Choice(options.collect(), change, None),
+        parts: vec![Body::Choice(options.collect(), change, None)],
+    }
+}
+
+/// Whether the display shows lyrics, and how, as far as the layout has a choice.
+fn lyrics(settings: &Settings) -> Section {
+    let layout = settings.layout;
+    let show = Toggle::new(
+        Icon::Singing,
+        "Show lyrics",
+        "Where the song has any",
+        settings.lyrics_enabled,
+        Change::Lyrics,
+    );
+    let mut parts = vec![Body::Toggles(vec![show])];
+    if layout.aligns_lyrics {
+        let chosen = settings.lyrics_align();
+        let option = |align: LyricsAlign| Word::new(align.display_name(), align == chosen);
+        let options = LyricsAlign::ALL.map(option).into();
+        let change = |i| Change::AlignLyrics(LyricsAlign::ALL[i]);
+        parts.push(Body::Choice(options, change, None));
+    }
+    if layout.flows_lyrics {
+        let chosen = settings.lyrics_flow;
+        let option = |flow: LyricsFlow| Word::new(flow.display_name(), flow == chosen);
+        let options = LyricsFlow::ALL.map(option).into();
+        let change = |i| Change::FlowLyrics(LyricsFlow::ALL[i]);
+        parts.push(Body::Choice(options, change, None));
+    }
+    if layout.writes_lyrics {
+        let option = |way: LyricsWriting| Word {
+            tip: Some(way.description().to_owned()),
+            ..Word::new(way.display_name(), way == settings.lyrics_writing)
+        };
+        let options = LyricsWriting::ALL.map(option).into();
+        let change = |i| Change::WriteLyrics(LyricsWriting::ALL[i]);
+        parts.push(Body::Choice(options, change, None));
+    }
+    Section {
+        icon: Icon::Alignment,
+        title: "Lyrics",
+        parts,
     }
 }
 
@@ -156,7 +217,7 @@ fn fonts(settings: &Settings) -> Section {
     Section {
         icon: Icon::Font,
         title: "Display font",
-        body: Body::Choice(options, Change::Font, note),
+        parts: vec![Body::Choice(options, Change::Font, note)],
     }
 }
 
@@ -165,7 +226,11 @@ fn themes(settings: &Settings) -> Section {
     Section {
         icon: Icon::Theme,
         title: "Window theme",
-        body: Body::Choice(options.into(), |i| Change::WindowTheme(THEMES[i].0), None),
+        parts: vec![Body::Choice(
+            options.into(),
+            |i| Change::WindowTheme(THEMES[i].0),
+            None,
+        )],
     }
 }
 
@@ -208,7 +273,7 @@ fn picture(settings: &Settings) -> Section {
     Section {
         icon: Icon::Picture,
         title: "Picture",
-        body: Body::Toggles(toggles),
+        parts: vec![Body::Toggles(toggles)],
     }
 }
 
@@ -242,7 +307,7 @@ fn on_display(settings: &Settings) -> Section {
     Section {
         icon: Icon::Display,
         title: "On the display",
-        body: Body::Toggles(toggles),
+        parts: vec![Body::Toggles(toggles)],
     }
 }
 
@@ -267,7 +332,7 @@ pub fn show(
     height: f32,
     columns: usize,
 ) -> Option<Change> {
-    let left = [layouts(settings), fonts(settings)];
+    let left = [layouts(settings), lyrics(settings), fonts(settings)];
     let right = [themes(settings), picture(settings), on_display(settings)];
     ui.spacing_mut().item_spacing.y = 0.0;
     let heights = |ui: &Ui, sections: &[Section], width: f32| -> Vec<f32> {
@@ -306,15 +371,17 @@ mod tests {
         let config = Config::from_lookup(|_| None);
         let settings = Settings::new(&config, fonts, TextLook::default());
         let mut icons = Page::ALL.map(Page::icon).to_vec();
-        let sections = [layouts, super::fonts, themes, picture, on_display];
+        let sections = [layouts, lyrics, super::fonts, themes, picture, on_display];
         let sections = sections.map(|of| of(&settings));
         for section in sections {
             // The page and this section are both about the display.
             if section.title != "On the display" {
                 icons.push(section.icon);
             }
-            if let Body::Toggles(toggles) = section.body {
-                icons.extend(toggles.iter().map(|toggle| toggle.setting.icon));
+            for part in section.parts {
+                if let Body::Toggles(toggles) = part {
+                    icons.extend(toggles.iter().map(|toggle| toggle.setting.icon));
+                }
             }
         }
         icons.extend([Icon::Fullscreen, Icon::LeaveFullscreen, Icon::Quit]);

@@ -1,4 +1,4 @@
-//! What the panels are built from: sizes, text, sections, cards and rows here, buttons and other
+//! What the panels are built from: sizes, text, sections and rows here, buttons and other
 //! controls in `controls.rs`, the icons in `icons.rs`, the logo in `logo.rs`, and what their
 //! surfaces are made of in `surface.rs`. `sheet.rs` shows all of it in one picture. The sizes are
 //! those of a 1920×1080 window; whatever draws with one passes it through [`PanelTheme::px`] once.
@@ -16,8 +16,8 @@ use std::sync::Arc;
 use egui::emath::GuiRounding;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align, Align2, Color32, FontId, Frame, Galley, Label, Layout, Margin, Mesh, Painter, Pos2,
-    Rangef, Rect, Response, RichText, Sense, Shape, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, FontId, Galley, Label, Layout, Margin, Mesh, Painter, Pos2, Rangef,
+    Rect, Response, RichText, Sense, Shape, Ui, UiBuilder, Vec2,
 };
 
 pub use controls::*;
@@ -36,8 +36,7 @@ use super::{font_bold, font_light};
 
 /// Text sizes: the one thing that a page is about, bold, and the line below it; a panel's title,
 /// bold; the headings of a page's sections, bold; the lines of a song in a [`lyrics_well`]; the
-/// labels of controls and the headings of cards, bold; everything else; and hints and other side
-/// notes.
+/// labels of controls, bold; everything else; and hints and other side notes.
 const LEAD: f32 = 30.0;
 const LEAD_LINE: f32 = 18.0;
 /// Size of a song's title and of its artist on the card of the current song, and on others.
@@ -66,7 +65,7 @@ pub const CARD_RADIUS: f32 = 14.0;
 pub const CONTROL_RADIUS: f32 = 12.0;
 
 /// Gaps: between controls that belong together, between rows and cards, between columns and
-/// inside a card, and between groups and inside a panel.
+/// inside a tile, and between groups and inside a panel.
 pub const GAP_S: f32 = 8.0;
 pub const GAP_M: f32 = 12.0;
 pub const GAP_L: f32 = 16.0;
@@ -152,11 +151,6 @@ pub fn small_bold_font(t: &PanelTheme) -> FontId {
     font_bold(t.px(SMALL))
 }
 
-/// The size of [`body_font`] in monospace, for LRC text and the times beside it.
-pub fn mono_font(t: &PanelTheme) -> FontId {
-    FontId::monospace(t.px(BODY))
-}
-
 /// Quiet text in `font`: hints, notes and other text beside the point.
 pub fn muted(t: &PanelTheme, text: &str, font: FontId) -> RichText {
     RichText::new(text).font(font).color(t.muted)
@@ -238,26 +232,7 @@ pub fn margin(t: &PanelTheme, x: f32, y: f32) -> Margin {
     Margin::from(Vec2::new(t.px(x), t.px(y)))
 }
 
-/// Room between the edge of a card and its contents.
-pub fn card_inset(t: &PanelTheme) -> f32 {
-    margin(t, GAP_L, GAP_L).topf()
-}
-
-/// A raised rounded box for a group of controls.
-pub fn card<R>(ui: &mut Ui, t: &PanelTheme, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let under = ui.painter().add(Shape::Noop);
-    let margin = margin(t, GAP_L, GAP_L);
-    let shown = Frame::new().inner_margin(margin).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = t.px(GAP_M);
-        contents(ui)
-    });
-    let fill = resting(t, shown.response.rect, t.px(CARD_RADIUS));
-    ui.painter().set(under, fill);
-    shown.inner
-}
-
-/// Heading of a card, in sentence case.
+/// Heading of a part of a page, in sentence case.
 pub fn heading(ui: &mut Ui, t: &PanelTheme, text: &str) {
     let text = RichText::new(text).font(control_font(t)).color(t.heading);
     ui.add(Label::new(text).selectable(false));
@@ -320,11 +295,6 @@ pub fn beside_icons<R>(ui: &mut Ui, t: &PanelTheme, contents: impl FnOnce(&mut U
 /// The width that [`beside_icons`] has in a column `width` wide.
 pub fn text_width(t: &PanelTheme, width: f32) -> f32 {
     width - label_inset(t)
-}
-
-/// Paints a small inset area over `rect`, a faint step lighter than what it lies on.
-pub fn fill_well(painter: &Painter, t: &PanelTheme, rect: Rect) {
-    painter.rect_filled(rect, t.px(CONTROL_RADIUS), t.step);
 }
 
 /// The one inset area that a page may have, for a song's lines: `contents` over `rect`, a faint
@@ -409,16 +379,6 @@ impl Fade {
     }
 }
 
-/// Controls side by side that go on in a new line where the next one does not fit.
-pub fn wrapping<R>(ui: &mut Ui, t: &PanelTheme, controls: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.vertical(|ui| {
-        ui.set_max_width(ui.available_width());
-        ui.spacing_mut().item_spacing = Vec2::splat(t.px(GAP_S));
-        ui.horizontal_wrapped(controls).inner
-    })
-    .inner
-}
-
 /// A fact: its label, and its value beside it, which wraps and can be selected.
 pub fn fact(ui: &mut Ui, t: &PanelTheme, label: &str, value: &str) {
     ui.add_space(t.px(FACT_PAD));
@@ -488,10 +448,10 @@ pub fn empty_state(
     let Some(action) = action else {
         return false;
     };
-    let place = Rect::from_x_y_ranges(rect.x_range(), top..=top + t.px(ACTION_HEIGHT));
-    let layout = Layout::top_down(Align::Center);
-    let mut ui = ui.new_child(UiBuilder::new().max_rect(place).layout(layout));
-    button(&mut ui, t, Emphasis::Secondary, action, true).clicked()
+    let size = Vec2::new(pill_width(ui.painter(), t, action), t.px(ACTION_HEIGHT));
+    let place = Align2::CENTER_TOP.anchor_size(Pos2::new(middle, top), size);
+    let id = ui.scope_id().with("empty-action");
+    tinted_button(ui, t, place, id, action, true).clicked()
 }
 
 /// How much room the row of a setting takes.
@@ -788,14 +748,18 @@ mod tests {
         nav_item(ui, t, &item)
     }
 
+    /// A large button, tinted or quiet.
+    fn large(ui: &mut Ui, t: &PanelTheme, tinted: bool, enabled: bool) -> Response {
+        large_button(ui, t, PLACE, Id::unique("large"), "Right", tinted, enabled)
+    }
+
     #[test]
     fn disabled_controls_are_drawn_readable() {
-        let controls: [Draw; 8] = [
-            |ui, t| drop(chip(ui, t, "Right", true, false)),
-            |ui, t| drop(chip(ui, t, "Right", false, false)),
+        let controls: [Draw; 7] = [
             |ui, t| drop(segmented(ui, t, &["Left", "Right"], 1, false)),
-            |ui, t| drop(button(ui, t, Emphasis::Primary, "Save", false)),
-            |ui, t| drop(button(ui, t, Emphasis::Secondary, "Search", false)),
+            |ui, t| drop(main_button(ui, t, "Save", None, false)),
+            |ui, t| drop(large(ui, t, true, false)),
+            |ui, t| drop(large(ui, t, false, false)),
             |ui, t| {
                 drop(tinted_button(
                     ui,
@@ -985,9 +949,9 @@ mod tests {
     #[test]
     fn a_press_darkens_and_stays_readable() {
         let controls: [Draw; 7] = [
-            |ui, t| drop(chip(ui, t, "Right", true, true)),
-            |ui, t| drop(chip(ui, t, "Right", false, true)),
-            |ui, t| drop(button(ui, t, Emphasis::Secondary, "Right", true)),
+            |ui, t| drop(large(ui, t, true, true)),
+            |ui, t| drop(large(ui, t, false, true)),
+            |ui, t| drop(main_button(ui, t, "Right", None, true)),
             |ui, t| {
                 drop(tinted_button(
                     ui,
@@ -1028,9 +992,7 @@ mod tests {
 
     #[test]
     fn the_accent_is_lighter_under_the_pointer_and_darker_pressed() {
-        let controls: [Draw; 5] = [
-            |ui, t| drop(chip(ui, t, "Right", true, true)),
-            |ui, t| drop(button(ui, t, Emphasis::Primary, "Right", true)),
+        let controls: [Draw; 3] = [
             |ui, t| drop(main_button(ui, t, "Right", Some("Note"), true)),
             |ui, t| drop(nav(ui, t, true)),
             |ui, t| {
@@ -1099,13 +1061,12 @@ mod tests {
         for enabled in [true, false] {
             let id = Id::unique("control");
             let taken = [
-                takes_click(|ui| chip(ui, &t, "Right", false, enabled)),
                 takes_click(|ui| {
                     let blocked = (!enabled).then_some("Why");
                     let setting = Setting::on_page(Icon::Motion, "Motion", "Hint").blocked(blocked);
                     switch_row(ui, &t, &setting, true)
                 }),
-                takes_click(|ui| button(ui, &t, Emphasis::Primary, "Save", enabled)),
+                takes_click(|ui| large(ui, &t, true, enabled)),
                 takes_click(|ui| icon_button(ui, &t, place, id, Icon::Cross, false, enabled)),
                 takes_click(|ui| nudge(ui, &t, place, id, Icon::Plus, enabled)),
                 takes_click(|ui| main_button(ui, &t, "Export", None, enabled)),
@@ -1122,7 +1083,7 @@ mod tests {
                     bar_button(ui, &t, place, id, &button)
                 }),
             ];
-            assert_eq!(taken, [enabled; 10]);
+            assert_eq!(taken, [enabled; 9]);
         }
     }
 
@@ -1769,9 +1730,9 @@ mod tests {
         let t = PanelTheme::default();
         let rings = |focus: bool| {
             let drawn = shapes(|ui| {
-                let chip = chip(ui, &t, "Right", false, true);
+                let button = main_button(ui, &t, "Right", None, true);
                 if focus {
-                    chip.request_focus();
+                    button.request_focus();
                 }
             });
             let ring = |s: &&Shape| matches!(s, Shape::Rect(r) if !r.stroke.is_empty());

@@ -659,25 +659,15 @@ impl LyricsPage {
     /// The lyrics that there are, beside the one in the editor.
     fn editor_view(&mut self, ui: &mut Ui, t: &PanelTheme, live: &Live<'_>) -> Option<Choice> {
         let panel = live.place.panel;
-        let pad = if panel.height() < t.px(LOW) {
-            GAP_XL
-        } else {
-            PAGE_PAD
-        };
-        let page = panel.shrink2(Vec2::new(t.px(PAGE_PAD), t.px(pad)));
+        let page = page_place(t, panel);
         let asked = if live.place.columns == 1 {
             self.one_column(ui, t, live, page)
         } else {
-            let width = page.width() - t.px(COLUMN_GAP);
-            let left = (width * FIND_SHARE).round_ui();
-            let find = page.with_max_x(page.left() + left);
-            let edit = page.with_min_x(find.right() + t.px(COLUMN_GAP));
-            let asked = self.finding(ui, t, live, find, panel.bottom());
-            let foot = edit.with_min_y(edit.bottom() - foot_height(ui, t, edit.width()));
-            let above = edit.with_max_y(foot.top());
-            let editing = self.editing(ui, t, live, above.with_max_y(above.bottom() - t.px(ERROR)));
-            self.error(ui, t, above.with_min_y(above.bottom() - t.px(ERROR)));
-            asked.or(editing).or(self.foot(ui, t, live, foot))
+            let parts = Parts::beside(ui, t, page);
+            let asked = self.finding(ui, t, live, parts.side, panel.bottom());
+            let editing = self.editing(ui, t, live, parts.text);
+            self.error(ui, t, parts.said);
+            asked.or(editing).or(self.foot(ui, t, live, parts.foot))
         };
         self.answer(ui.ctx(), live, asked?)
     }
@@ -954,9 +944,7 @@ impl LyricsPage {
         live: &Live<'_>,
         place: Rect,
     ) -> Option<Asked> {
-        let head = place.with_max_y(place.top() + t.px(HEAD));
-        let well = place.with_min_y(head.bottom() + t.px(GAP_M));
-        let well = well.expand2(Vec2::new(t.px(WELL_REACH), 0.0));
+        let (head, well) = head_and_well(t, place);
         let asked = self.head(ui, t, head);
         let draft = self.draft.as_mut()?;
         lyrics_well(ui, t, live.place.material, well, |ui| {
@@ -989,19 +977,7 @@ impl LyricsPage {
             }
             end = place.left() - t.px(GAP_S);
         }
-        let row = draft.selected();
-        let name = row.map_or("New lyrics", |row| &row.title);
-        let (facts, color) = match row {
-            None => ("Paste or type them below".to_owned(), t.muted),
-            Some(row) if row.about().any => (editor_facts(row), t.body),
-            Some(row) if row.text().trim().is_empty() => ("Empty".to_owned(), t.body),
-            Some(_) => ("No lyric lines".to_owned(), t.warning),
-        };
-        let [first, second] = HEAD_AT.map(|at| head.top() + t.px(at));
-        let across = Rangef::new(head.left(), end);
-        let painter = ui.painter();
-        one_line(painter, name, line_font(t, true), t.heading, across, first);
-        one_line(painter, &facts, small_font(t), color, across, second);
+        draft.name_selected(ui, t, head.with_max_x(end));
         asked
     }
 
@@ -1009,13 +985,7 @@ impl LyricsPage {
     fn error(&self, ui: &Ui, t: &PanelTheme, place: Rect) {
         let error = self.draft.as_ref().and_then(|draft| draft.error.as_ref());
         if let Some(error) = error {
-            let painter = ui.painter();
-            let (font, middle) = (small_font(t), place.center().y);
-            let cut = one_line(painter, error, font, t.warning, place.x_range(), middle);
-            if cut {
-                let id = ui.scope_id().with("error");
-                ui.interact(place, id, Sense::hover()).on_hover_text(error);
-            }
+            say(ui, t, place, error, t.warning);
         }
     }
 
@@ -1023,16 +993,8 @@ impl LyricsPage {
     fn foot(&self, ui: &mut Ui, t: &PanelTheme, live: &Live<'_>, foot: Rect) -> Option<Asked> {
         let draft = self.draft.as_ref()?;
         let sizes = foot_sizes(ui, t);
-        let two = foot_height(ui, t, foot.width()) > t.px(MAIN_HEIGHT);
-        let height = t.px(MAIN_HEIGHT);
-        let line = foot.with_max_y(foot.top() + height);
-        let save = if two {
-            foot.with_min_y(foot.bottom() - height)
-        } else {
-            let [most, least] = SAVE_WIDTH.map(|width| t.px(width));
-            let width = (foot.width() - sizes.width(t)).clamp(least, most);
-            foot.with_min_x(foot.right() - width)
-        };
+        let line = foot.with_max_y(foot.top() + t.px(MAIN_HEIGHT));
+        let save = save_place(ui, t, foot);
         let mut asked = None;
 
         let (text, color) = match live.elapsed {
@@ -1068,6 +1030,96 @@ impl LyricsPage {
         }
         asked
     }
+}
+
+/// What a view has over the panel `panel`.
+fn page_place(t: &PanelTheme, panel: Rect) -> Rect {
+    let pad = if panel.height() < t.px(LOW) {
+        GAP_XL
+    } else {
+        PAGE_PAD
+    };
+    panel.shrink2(Vec2::new(t.px(PAGE_PAD), t.px(pad)))
+}
+
+/// The parts of a view. In two columns they are the same in every view, so that nothing moves when
+/// one takes the place of another.
+struct Parts {
+    /// What there is beside the lyrics, or above them in one column.
+    side: Rect,
+    /// The lyrics with the two lines above them.
+    text: Rect,
+    /// The line of what there is to say about them.
+    said: Rect,
+    /// The line with the main button.
+    foot: Rect,
+}
+
+impl Parts {
+    /// Those of a view with two columns over `page`.
+    fn beside(ui: &Ui, t: &PanelTheme, page: Rect) -> Self {
+        let width = page.width() - t.px(COLUMN_GAP);
+        let side = page.with_max_x(page.left() + (width * FIND_SHARE).round_ui());
+        let column = page.with_min_x(side.right() + t.px(COLUMN_GAP));
+        let foot = foot_height(ui, t, column.width());
+        Self::column(t, side, column, foot)
+    }
+
+    /// Those with the lyrics in `column`, over a line that is `foot` high.
+    fn column(t: &PanelTheme, side: Rect, column: Rect, foot: f32) -> Self {
+        let foot = column.with_min_y(column.bottom() - foot);
+        let said = column.with_max_y(foot.top());
+        let said = said.with_min_y(said.bottom() - t.px(ERROR));
+        Self {
+            side,
+            text: column.with_max_y(said.top()),
+            said,
+            foot,
+        }
+    }
+}
+
+/// The two lines above the lyrics in `place`, and the area for these.
+fn head_and_well(t: &PanelTheme, place: Rect) -> (Rect, Rect) {
+    let head = place.with_max_y(place.top() + t.px(HEAD));
+    (
+        head,
+        well_place(t, place.with_min_y(head.bottom() + t.px(GAP_M))),
+    )
+}
+
+/// The area for lyrics whose texts are in the column of `place`.
+fn well_place(t: &PanelTheme, place: Rect) -> Rect {
+    place.expand2(Vec2::new(t.px(WELL_REACH), 0.0))
+}
+
+/// Paints the two lines above the lyrics: their `name`, and what there is to know about them.
+fn name_lyrics(ui: &Ui, t: &PanelTheme, head: Rect, name: &str, facts: &str, color: Color32) {
+    let [first, second] = HEAD_AT.map(|at| head.top() + t.px(at));
+    let (painter, across) = (ui.painter(), head.x_range());
+    one_line(painter, name, line_font(t, true), t.heading, across, first);
+    one_line(painter, facts, small_font(t), color, across, second);
+}
+
+/// Paints `text` in the line `place`, with a tooltip where it is cut off.
+fn say(ui: &Ui, t: &PanelTheme, place: Rect, text: &str, color: Color32) {
+    let (font, middle) = (small_font(t), place.center().y);
+    let cut = one_line(ui.painter(), text, font, color, place.x_range(), middle);
+    if cut {
+        let id = ui.scope_id().with("said");
+        ui.interact(place, id, Sense::hover()).on_hover_text(text);
+    }
+}
+
+/// Where the main button is in the line `foot`, or in the lower one of two.
+fn save_place(ui: &Ui, t: &PanelTheme, foot: Rect) -> Rect {
+    let height = t.px(MAIN_HEIGHT);
+    if foot.height() > height + 1.0 {
+        return foot.with_min_y(foot.bottom() - height);
+    }
+    let [most, least] = SAVE_WIDTH.map(|width| t.px(width));
+    let width = (foot.width() - foot_sizes(ui, t).width(t)).clamp(least, most);
+    foot.with_min_x(foot.right() - width)
 }
 
 /// A quiet line below the list.
@@ -1402,6 +1454,19 @@ fn fade_texts(ui: &Ui, fade: &Fade, shapes: std::ops::Range<usize>) {
 }
 
 impl Draft {
+    /// Paints what the editor shows into the two lines `head` above it.
+    fn name_selected(&self, ui: &Ui, t: &PanelTheme, head: Rect) {
+        let row = self.selected();
+        let name = row.map_or("New lyrics", |row| &row.title);
+        let (facts, color) = match row {
+            None => ("Paste or type them below".to_owned(), t.muted),
+            Some(row) if row.about().any => (editor_facts(row), t.body),
+            Some(row) if row.text().trim().is_empty() => ("Empty".to_owned(), t.body),
+            Some(_) => ("No lyric lines".to_owned(), t.warning),
+        };
+        name_lyrics(ui, t, head, name, &facts, color);
+    }
+
     /// Puts the timestamp of the playback position into the editor at its cursor and gives the
     /// editor the keyboard, with the cursor after the timestamp.
     fn insert_time(&mut self, ctx: &Context, live: &Live<'_>) {
