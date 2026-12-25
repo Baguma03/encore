@@ -26,7 +26,7 @@ Seeks work while paused and stop 1 second short of the end, as reaching the end 
 
 ### Finding lyrics
 - **Search** looks on LRCLIB and KuGou for the text in the field; left empty it searches for the song's own title and artist. `Enter` in the field does the same, and **Fill** puts "Artist - Title" there to change it. Results are ranked by how well their title and artist match (title words weigh more than the artist, and instrumental or karaoke versions rank lower), then synced before plain, then by the closest length, and identical lyrics are listed once. A source that fails is named below the list. Searching needs online lyrics (`lyrics_online`).
-- **Add LRC file**, below the editor, picks a `.lrc` or `.txt` file in the system's file dialog, through the XDG Desktop Portal, with `zenity` or `kdialog` as a fallback when no portal answers. Files can also be dropped on Encore while the page shows.
+- **Add LRC file**, below the editor, picks a `.lrc` or `.txt` file in the system's file dialog, through the XDG Desktop Portal, with `zenity` or `kdialog` as a fallback when no portal answers. Files can also be dropped on Encore while the page shows. A file picked while the page does not show waits in the list.
 
 The list has the lyrics that the display shows first, marked "In use", then your own text, added files and the search results. Each row tells where the lyrics are from, whether they are synced, their length or number of lines, and how they begin. A click selects a row and shows its text in the editor. The selected row has buttons:
 
@@ -48,7 +48,7 @@ Each row keeps its own edits, marked "Edited". They stay when another row is sel
 
 Unsaved lyrics are lost:
 - when another song starts (another file, artist or title), whether the page shows or not. Going back to the first song does not bring them back;
-- when any version is saved: the edits of all other rows go with it. When saving fails, everything stays;
+- when any version is saved: the edits of all other rows go with it. While there are such edits, a line above **Save** and its tooltip say so. When saving fails, everything stays;
 - when Encore closes.
 
 ### Timing view

@@ -68,7 +68,8 @@ const SPINNER: f32 = 14.0;
 /// Height of what is above the editor, and the middles of its two lines.
 const HEAD: f32 = 44.0;
 const HEAD_AT: [f32; 2] = [10.0, 32.0];
-/// Height of the line of what went wrong, between the editor and what is below it.
+/// Height of the line of what went wrong or of what Save discards, between the editor and what is
+/// below it.
 const ERROR: f32 = 28.0;
 /// Width of Save beside the other actions, and the least it is made for them.
 const SAVE_WIDTH: [f32; 2] = [150.0, 96.0];
@@ -100,6 +101,8 @@ const NOTICE_TOAST: Duration = Duration::from_secs(3);
 
 /// Shown in place of a time while there is none.
 const NO_TIME: &str = "--:--.--";
+/// Said about Save while other rows than the selected one have edits.
+const DISCARDS: &str = "Saving discards the edits of other versions";
 const EDITOR_HINT: &str = "Paste or type lyrics here, with times like [00:12.30] or without";
 
 /// What a playback key of the page does.
@@ -417,10 +420,8 @@ impl LyricsPage {
 
     /// Another song has a draft of its own, which begins when the page shows.
     fn follow_song(&mut self, song: Option<&SongInfo>, shows: bool) {
-        if self.saved && shows {
-            self.saved = false;
-            let song = self.draft.take().map(|draft| draft.song().clone());
-            self.replace(song.map(Draft::new));
+        if shows {
+            self.renew_saved();
         }
         let Some(song) = song else {
             return;
@@ -437,6 +438,14 @@ impl LyricsPage {
         });
         self.replace(draft);
         self.saved = false;
+    }
+
+    /// Puts a fresh draft for the same song in place of one that was saved.
+    fn renew_saved(&mut self) {
+        if std::mem::take(&mut self.saved) {
+            let song = self.draft.take().map(|draft| draft.song().clone());
+            self.replace(song.map(Draft::new));
+        }
     }
 
     fn replace(&mut self, draft: Option<Draft>) {
@@ -493,6 +502,8 @@ impl LyricsPage {
     }
 
     fn import(&mut self, path: &Path, show: bool) {
+        // Whatever is added to a saved draft would go with it.
+        self.renew_saved();
         let Some(draft) = &mut self.draft else {
             return;
         };
@@ -668,7 +679,7 @@ impl LyricsPage {
             let parts = Parts::beside(ui, t, page);
             let asked = self.finding(ui, t, live, parts.side, panel.bottom());
             let editing = self.editing(ui, t, live, parts.text);
-            self.error(ui, t, parts.said);
+            self.message(ui, t, parts.said);
             asked.or(editing).or(self.foot(ui, t, live, parts.foot))
         };
         self.answer(ui.ctx(), live, asked?)
@@ -729,7 +740,7 @@ impl LyricsPage {
             let room = Rect::from_x_y_ranges(page.x_range(), view.y_range());
             contents(&mut ui.new_child(UiBuilder::new().id_salt("settings").max_rect(room)));
         }
-        self.error(ui, t, page.with_max_y(foot.top()).with_min_y(view.bottom()));
+        self.message(ui, t, page.with_max_y(foot.top()).with_min_y(view.bottom()));
         asked.or(self.foot(ui, t, live, foot))
     }
 
@@ -983,11 +994,20 @@ impl LyricsPage {
         asked
     }
 
-    /// What went wrong last, in a place of its own so that nothing moves for it.
-    fn error(&self, ui: &Ui, t: &PanelTheme, place: Rect) {
-        let error = self.draft.as_ref().and_then(|draft| draft.error.as_ref());
-        if let Some(error) = error {
+    /// What went wrong last, or else what Save discards, in a place of its own so that nothing
+    /// moves for it.
+    fn message(&self, ui: &Ui, t: &PanelTheme, place: Rect) {
+        let Some(draft) = &self.draft else {
+            return;
+        };
+        if let Some(error) = &draft.error {
             say(ui, t, place, error, t.warning);
+        } else if draft.save_discards_edits() {
+            // Above Save, up to the same edge.
+            let whole = (ui.painter()).layout_no_wrap(DISCARDS.into(), small_font(t), t.body);
+            let left = place.right() - whole.size().x.ceil();
+            let place = place.with_min_x(left.max(place.left()));
+            say(ui, t, place, DISCARDS, t.body);
         }
     }
 
@@ -1026,7 +1046,10 @@ impl LyricsPage {
 
         let mut ui = ui.new_child(UiBuilder::new().id_salt("save").max_rect(save));
         let button = main_button(&mut ui, t, "Save", None, draft.can_save());
-        let tip = "Show these lyrics for the song from now on";
+        let mut tip = "Show these lyrics for the song from now on".to_owned();
+        if draft.save_discards_edits() {
+            tip += &format!(". {DISCARDS}");
+        }
         if button.on_hover_text(tip).clicked() {
             asked = Some(Asked::Save);
         }

@@ -289,8 +289,8 @@ impl AppWindow {
         env: &Env<'_>,
         playing: &Playing<'_>,
     ) -> Option<Choice> {
-        // A click that only closes the volume's slider leaves the window open, and so does one that
-        // misses the sync view.
+        // A click beside the panels that only closes the volume's slider leaves the window open, and
+        // so does one that misses the sync view.
         let stays = strip::slider_open(ctx) || self.is_syncing();
         if !self.open {
             close_slider(ctx);
@@ -329,15 +329,15 @@ impl AppWindow {
                 ];
                 let bases = panels.map(|(rect, radius)| material.base(ctx, t, rect, radius));
                 ui.painter().extend(shadows_first(bases));
-                contents(self, ui, t, material, &place, open, env, playing)
+                contents(self, ui, t, material, &place, open, env, playing, stays)
             });
             if modal.backdrop_response.clicked() {
-                return Some(Click::Choice(Choice::Close));
+                return (!stays).then_some(Click::Choice(Choice::Close));
             }
             modal.inner
         });
         match click.filter(|_| self.open)? {
-            Click::Choice(choice) => Some(choice).filter(|c| !(stays && *c == Choice::Close)),
+            Click::Choice(choice) => Some(choice),
             Click::Fold => {
                 let now = placement(ctx.content_rect(), t.scale, self.folded);
                 self.folded = Some(!now.sidebar_icons);
@@ -386,7 +386,7 @@ fn columns(t: &PanelTheme, page: Page, rect: Rect) -> usize {
 }
 
 /// Draws what is on the panels at `place`, with the sidebar unfolded by the share `open` of the way,
-/// and returns what is clicked.
+/// and returns what is clicked. A click between the panels closes the window unless it `stays`.
 #[allow(clippy::too_many_arguments)]
 fn contents(
     window: &mut AppWindow,
@@ -397,6 +397,7 @@ fn contents(
     open: f32,
     env: &Env<'_>,
     playing: &Playing<'_>,
+    stays: bool,
 ) -> Option<Click> {
     let page = window.page;
     let mut closed = false;
@@ -486,7 +487,7 @@ fn contents(
             Ask::Playback(command) => Choice::Playback(command),
             Ask::Volume(percent) => Choice::Volume(percent),
         }))
-        .or(closed.then_some(Choice::Close));
+        .or((closed && !stays).then_some(Choice::Close));
     click.or(choice.map(Click::Choice))
 }
 
@@ -2329,6 +2330,40 @@ mod tests {
     }
 
     #[test]
+    fn marks_on_a_new_song_are_what_the_page_opens_with() {
+        for changed in [false, true] {
+            let mut b = Bench::new([1920.0, 1080.0], Page::Export);
+            settle(&mut b);
+            if changed {
+                click_on(&mut b, "Lanterns 5");
+            }
+            b.window.close();
+            settle(&mut b);
+            // The next song starts, which clears the marks.
+            let new = queued(7, "Second song");
+            let at = Duration::from_secs(60);
+            b.player = PlayerState::snapshot(new.clone(), at, PlayState::Playing);
+            b.known.marks = Marks::default();
+            settle(&mut b);
+            let (from, to) = (Duration::from_secs(61), Duration::from_secs(73));
+            b.known.marks.start = Some(from);
+            assert!(!b.window.mark(Grab::Start, from, &new, b.known.marks));
+            b.known.marks.end = Some(to);
+            assert!(!b.window.mark(Grab::End, to, &new, b.known.marks));
+            settle(&mut b);
+            steer(&mut b.window, Action::OpenPage(Page::Export));
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            assert!(drawn.has("1:01.0") && drawn.has("1:13.0"), "{changed}");
+            assert!(!drawn.has("Use the playing song"));
+            assert_eq!(click_on(&mut b, "Export 1 clip"), Some(Choice::Export));
+            let request = b.window.take_export().expect("a request");
+            assert_eq!((request.start, request.end), (from, to));
+            assert_eq!(request.song.title, "Second song");
+        }
+    }
+
+    #[test]
     fn a_mark_is_on_the_page_or_in_a_notification() {
         let mut b = Bench::new([1920.0, 1080.0], Page::Export);
         settle(&mut b);
@@ -4146,6 +4181,175 @@ mod tests {
             assert_eq!(draft.text(), "[00:01.00]Mine");
             assert!(!draft.edited() && draft.query.is_empty());
             assert!(b.frame(vec![]).has("Saved lyrics, synced, 1 line"));
+        }
+
+        const DISCARDS: &str = "Saving discards the edits of other versions";
+
+        /// Selects the row `index` of the list.
+        fn select(b: &mut Bench, index: usize) {
+            let id = b.window.lyrics.draft().rows()[index].id;
+            b.window.lyrics.draft().select(id);
+        }
+
+        #[test]
+        fn the_page_says_that_save_discards_other_edits_and_moves_nothing() {
+            for screen in every_screen() {
+                let mut b = bench(screen, LRC);
+                found(b.window.lyrics.draft(), results());
+                // With the second row in the editor after the first had this text.
+                let with = |b: &mut Bench, first: &str| {
+                    select(b, 0);
+                    edit(b, first);
+                    settle(b);
+                    assert!(!b.frame(vec![]).has(DISCARDS), "{screen}");
+                    select(b, 1);
+                    settle(b);
+                    b.frame(vec![])
+                };
+                with(&mut b, LRC);
+                let before = with(&mut b, LRC);
+                assert!(!before.has(DISCARDS), "{screen}");
+                let after = with(&mut b, "[00:01.00]Mine");
+                let place = |drawn: &Drawn, text: &str| drawn.find(text).map(|t| t.rect);
+                for text in [
+                    "Search",
+                    "Sync",
+                    "00:05.00",
+                    "Insert time",
+                    "Add LRC file",
+                    "Save",
+                ] {
+                    assert_eq!(place(&before, text), place(&after, text), "{screen} {text}");
+                }
+                // The list comes to rest within a pixel of where it was.
+                assert_eq!(before.solid.len(), after.solid.len(), "{screen}");
+                for ((old, _), (new, _)) in before.solid.iter().zip(&after.solid) {
+                    let moved = (old.min - new.min).abs().max((old.max - new.max).abs());
+                    assert!(moved.max_elem() < 1.5, "{screen} {old} {new}");
+                }
+                let line = after.texts.iter().find(|t| t.text == DISCARDS);
+                let line = line.unwrap_or_else(|| panic!("no line at {screen}"));
+                let page = b.parts().page;
+                assert!(page.contains_rect(line.rect), "{screen}");
+                // It ends where Save does, or is cut off in a narrow column.
+                let ends = page.x_range().shrink(theme(screen).px(PAGE_PAD));
+                let at = line.rect.x_range();
+                assert!(at.max < ends.max + 1.5, "{screen}");
+                let cut = at.min < ends.min + 1.5;
+                assert!(cut || at.max > ends.max - 1.5, "{screen}");
+                // An error comes first.
+                b.window.lyrics.draft().error = Some("Couldn't save: no room".into());
+                let drawn = b.frame(vec![]);
+                assert!(drawn.has("Couldn't save: no room") && !drawn.has(DISCARDS));
+            }
+        }
+
+        #[test]
+        fn the_tooltip_of_save_says_what_it_discards() {
+            let tip = "Show these lyrics for the song from now on";
+            let both = format!("{tip}. {DISCARDS}");
+            let mut b = wide(LRC);
+            found(b.window.lyrics.draft(), results());
+            let tips = |b: &mut Bench| {
+                let drawn = b.frame(vec![]);
+                let save = text_at(b, &drawn, "Save").center();
+                hover(b, Pos2::new(4.0, 4.0));
+                b.frame(vec![Event::PointerMoved(save)]);
+                let mut said = [false; 2];
+                for _ in 0..30 {
+                    let drawn = b.frame(vec![]);
+                    said = [said[0] || drawn.has(tip), said[1] || drawn.has(&both)];
+                }
+                said
+            };
+            // The button has its plain tooltip also while there is nothing to save.
+            assert_eq!(tips(&mut b), [true, false]);
+            edit(&mut b, "[00:01.00]Mine");
+            assert_eq!(tips(&mut b), [true, false]);
+            select(&mut b, 1);
+            assert_eq!(tips(&mut b), [false, true]);
+            // Both of them have edits.
+            edit(&mut b, "[00:01.00]Another");
+            assert_eq!(tips(&mut b), [false, true]);
+            edit(&mut b, "");
+            assert_eq!(tips(&mut b), [true, false]);
+            assert!(!b.frame(vec![]).has(DISCARDS));
+        }
+
+        #[test]
+        fn save_closes_the_window_also_with_the_slider_open() {
+            let mut b = wide(LRC);
+            edit(&mut b, "[00:01.00]Mine");
+            // A click beside the panels only closes the slider.
+            for pos in [Pos2::new(4.0, 4.0), beside_controls(&b)] {
+                b.open_slider();
+                assert_eq!(b.click(pos), None);
+                assert!(!strip::slider_open(&b.ctx));
+            }
+            b.open_slider();
+            assert_eq!(click_on(&mut b, "Save"), Some(Choice::Close));
+            let provider = &b.store.as_ref().expect("a store").provider;
+            let info = provider.info(&song().lyrics_key()).expect("lyrics");
+            assert_eq!(&*info.text, "[00:01.00]Mine");
+        }
+
+        /// A spot beside the controls, below the sidebar.
+        fn beside_controls(b: &Bench) -> Pos2 {
+            let place = b.parts();
+            Pos2::new(place.sidebar.center().x, place.controls.center().y)
+        }
+
+        #[test]
+        fn a_file_that_comes_after_save_goes_into_the_fresh_draft() {
+            let mut b = wide(LRC);
+            edit(&mut b, "[00:01.00]Mine");
+            let one = file(&b, "one.lrc", "one.lrc");
+            // As in the app, the choice closes the window in the frame that makes it.
+            let drawn = b.frame(vec![]);
+            let pos = text_at(&b, &drawn, "Save").center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            b.frame(vec![Event::PointerMoved(pos)]);
+            b.frame(vec![button(true)]);
+            assert_eq!(b.frame(vec![button(false)]).choice, Some(Choice::Close));
+            b.window.close();
+            settle(&mut b);
+            b.window.lyrics.pick(&one, false);
+            settle(&mut b);
+            b.window.open(Page::Lyrics);
+            settle(&mut b);
+            assert!(b.frame(vec![]).has("one.lrc"));
+            // The one saved is in use and in the editor, without the draft that it came from.
+            let draft = b.window.lyrics.draft();
+            let kinds: Vec<Kind> = draft.rows().iter().map(|row| row.kind).collect();
+            assert_eq!(kinds, [Kind::Used, Kind::File]);
+            assert_eq!(draft.text(), "[00:01.00]Mine");
+            assert!(!draft.edited());
+        }
+
+        #[test]
+        fn a_song_with_the_same_title_is_another_one() {
+            let by_other = SongInfo {
+                artist: "Ada Quill".into(),
+                ..song()
+            };
+            let in_other_file = SongInfo {
+                file: "Other/01.flac".into(),
+                ..song()
+            };
+            for other in [by_other, in_other_file] {
+                let mut b = wide(LRC);
+                edit(&mut b, "Mine");
+                play_song(&mut b, other.clone());
+                b.frame(vec![]);
+                assert_ne!(text(&mut b), "Mine", "{other:?}");
+                assert!(b.window.lyrics.draft().is_for(&other));
+                assert!(b.frame(vec![]).has("00:05.00"));
+            }
         }
 
         #[test]

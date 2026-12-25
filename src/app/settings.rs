@@ -255,11 +255,11 @@ impl Settings {
         // Once in the config file, they are those of every layout that has them.
         if current.aligns_lyrics && start.lyrics_align[&current] != align {
             let all = Layout::all().filter(|layout| layout.aligns_lyrics);
-            start.lyrics_align.extend(all.map(|layout| (layout, align)));
+            start_all_with(all, align, &mut start.lyrics_align, &mut self.lyrics_align);
         }
         if current.artist_image && start.artist_bg[&current] != artist {
             let all = Layout::all().filter(|layout| layout.artist_image);
-            start.artist_bg.extend(all.map(|layout| (layout, artist)));
+            start_all_with(all, artist, &mut start.artist_bg, &mut self.artist_bg);
         }
         start.layout = current;
         start.lyrics_enabled = self.lyrics_enabled;
@@ -380,6 +380,23 @@ impl Settings {
         Effect {
             notice: Some(notice),
             install_fonts,
+        }
+    }
+}
+
+/// Makes `value` what `layouts` start with, as they do once it is in the config file. Those that
+/// still have what they started with take it `now` as well, so that it does not count as a change
+/// there. What was changed stays.
+fn start_all_with<T: Copy + PartialEq>(
+    layouts: impl Iterator<Item = Layout>,
+    value: T,
+    start: &mut HashMap<Layout, T>,
+    now: &mut HashMap<Layout, T>,
+) {
+    for layout in layouts {
+        let before = start.insert(layout, value);
+        if now.get(&layout).copied() == before {
+            now.insert(layout, value);
         }
     }
 }
@@ -729,19 +746,18 @@ mod tests {
         assert_eq!(keys(&s), ["layout"]);
         s.apply(Change::Layout(start));
 
-        // Once saved, it is what every layout starts with that has the setting.
+        // Once saved, it is what every layout starts with that has the setting, and has now.
         let artist = s.artist_bg();
         saved(&mut s);
         for layout in Layout::all().filter(|layout| *layout != start) {
             s.apply(Change::Layout(layout));
-            let mut expected = vec!["layout"];
-            if layout.aligns_lyrics && s.lyrics_align() != LyricsAlign::Left {
-                expected.push("lyrics_align");
+            assert_eq!(keys(&s), ["layout"], "{}", layout.name);
+            if layout.aligns_lyrics {
+                assert_eq!(s.lyrics_align(), LyricsAlign::Left, "{}", layout.name);
             }
-            if layout.artist_image && s.artist_bg() != artist {
-                expected.push("artist_bg");
+            if layout.artist_image {
+                assert_eq!(s.artist_bg(), artist, "{}", layout.name);
             }
-            assert_eq!(keys(&s), expected, "{}", layout.name);
         }
         // One that was not saved is still that of each layout.
         let mut s = settings(&["Figtree"]);
@@ -751,6 +767,73 @@ mod tests {
             s.apply(Change::Layout(layout));
             assert_eq!(keys(&s), ["layout"], "{}", layout.name);
         }
+    }
+
+    #[test]
+    fn what_was_saved_on_one_layout_is_not_saved_again_from_another() {
+        let mut s = settings(&["Figtree"]);
+        for (on, change, then) in [
+            (
+                "encore-classic",
+                Change::AlignLyrics(LyricsAlign::Left),
+                "blend",
+            ),
+            ("vibrant", Change::ArtistBackground, "classic"),
+        ] {
+            s.apply(Change::Layout(layout(on)));
+            s.apply(change);
+            saved(&mut s);
+            s.apply(Change::Layout(layout(then)));
+            s.apply(Change::Clock);
+            assert_eq!(keys(&s), ["layout", "clock"], "{then}");
+            saved(&mut s);
+        }
+    }
+
+    #[test]
+    fn a_layout_changed_by_itself_keeps_its_value_when_another_is_saved() {
+        let [classic, vibrant, blend, own] =
+            ["classic", "vibrant", "blend", "encore-classic"].map(layout);
+        let mut s = settings(&["Figtree"]);
+        // What a layout does not use is left alone.
+        let without = |s: &Settings| {
+            let lacks = Layout::all().filter(|l| !l.aligns_lyrics || !l.artist_image);
+            let lacks = lacks.map(|l| {
+                let align = (!l.aligns_lyrics).then(|| s.lyrics_align[&l]);
+                (align, (!l.artist_image).then(|| s.artist_bg[&l]))
+            });
+            lacks.collect::<Vec<_>>()
+        };
+        let before = without(&s);
+        s.apply(Change::Layout(blend));
+        s.apply(Change::AlignLyrics(LyricsAlign::Center));
+        s.apply(Change::Layout(vibrant));
+        s.apply(Change::ArtistBackground);
+        assert!(s.artist_bg() && !s.artist_bg[&classic] && s.artist_bg[&own]);
+
+        // A save that fails gives nothing to any layout.
+        s.apply(Change::Layout(own));
+        s.apply(Change::AlignLyrics(LyricsAlign::Left));
+        s.apply(Change::ArtistBackground);
+        let now = state(&s);
+        assert!(s.save(|_| Err(SaveError::ReadOnly)).is_err());
+        assert_eq!(state(&s), now);
+
+        saved(&mut s);
+        assert_eq!(s.lyrics_align[&blend], LyricsAlign::Center);
+        assert!(s.artist_bg[&vibrant] && !s.artist_bg[&classic]);
+        s.apply(Change::Layout(blend));
+        assert_eq!(keys(&s), ["layout", "lyrics_align"]);
+        s.apply(Change::Layout(vibrant));
+        assert_eq!(keys(&s), ["layout", "artist_bg"]);
+        s.apply(Change::Layout(classic));
+        assert_eq!(keys(&s), ["layout"]);
+        assert_eq!(without(&s), before);
+
+        // Saved from there, it is taken on where the last one was.
+        s.apply(Change::Layout(vibrant));
+        saved(&mut s);
+        assert!(s.artist_bg[&own] && s.artist_bg[&classic]);
     }
 
     #[test]

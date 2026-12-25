@@ -493,6 +493,12 @@ impl Draft {
             .is_some_and(|row| (row.kind != Kind::Used || row.edited()) && row.about.any)
     }
 
+    /// Whether there are edits that saving the editor's text discards: those of the other rows.
+    pub fn save_discards_edits(&self) -> bool {
+        let mut others = self.rows.iter().filter(|row| Some(row.id) != self.selected);
+        self.can_save() && others.any(Row::edited)
+    }
+
     /// Whether the editor has lyric lines to time.
     pub fn can_sync(&self) -> bool {
         self.selected().is_some_and(|row| row.about.any)
@@ -706,6 +712,34 @@ mod tests {
         assert_eq!((d.text(), d.edited()), ("used", false));
         select(&mut d, "one, mine");
         assert!(d.edited());
+    }
+
+    #[test]
+    fn saving_discards_the_edits_of_the_other_rows_alone() {
+        let mut d = Draft::new(song("A"));
+        used(&mut d, "one");
+        d.searching(1);
+        d.poll_search(&SearchState::Done(1, outcome(&["two", "three"]).into()));
+        assert!(!d.save_discards_edits());
+        d.edit("one, edited".into());
+        assert!(d.can_save() && !d.save_discards_edits());
+        select(&mut d, "two");
+        assert!(d.can_save() && d.save_discards_edits());
+        d.edit("two, edited".into());
+        assert!(d.save_discards_edits());
+        // Nothing can be saved, so nothing goes.
+        d.edit(String::new());
+        assert!(!d.can_save() && !d.save_discards_edits());
+        d.reset();
+        select(&mut d, "one, edited");
+        assert!(d.can_save() && !d.save_discards_edits());
+        d.reset();
+        select(&mut d, "two");
+        assert!(d.can_save() && !d.save_discards_edits());
+        // Those in use have no edits to save.
+        d.edit("two, edited".into());
+        select(&mut d, "one");
+        assert!(!d.can_save() && !d.save_discards_edits());
     }
 
     #[test]

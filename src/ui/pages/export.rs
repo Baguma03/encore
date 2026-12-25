@@ -458,6 +458,16 @@ fn align_of(live: &HashMap<Layout, LyricsAlign>, layout: Layout) -> LyricsAlign 
     live.get(&layout).copied().unwrap_or(layout.lyrics_align)
 }
 
+/// What the page sets of a clip.
+#[derive(PartialEq)]
+struct Choices {
+    range: (Duration, Duration),
+    selection: Option<Selection>,
+    layout: Layout,
+    switches: [bool; 5],
+    lyrics: (LyricsAlign, LyricsFlow, LyricsWriting),
+}
+
 /// Which files there are for a song.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Files {
@@ -505,6 +515,9 @@ pub struct Clip {
     end: Duration,
     /// The range has been chosen, so that it stays when the lyrics arrive.
     chosen: bool,
+    /// Something was set on the page, or marks set the range. What the clip takes over from the
+    /// display by itself does not count.
+    changed: bool,
     /// Length the range slider spans: the song, or a stretch past the range when unknown.
     span: Duration,
     drag: Option<Drag>,
@@ -558,6 +571,7 @@ impl Clip {
             start,
             end,
             chosen: marked.is_some(),
+            changed: marked.is_some(),
             span: span.unwrap_or(end + MAX_CLIP),
             drag: None,
             line_drag: None,
@@ -587,6 +601,22 @@ impl Clip {
     /// Whether `song`, which is playing, is the one that the clip is of.
     fn is_of(&self, song: Option<&SongInfo>) -> bool {
         song.is_some_and(|song| song.file == self.song.file)
+    }
+
+    fn choices(&self) -> Choices {
+        Choices {
+            range: (self.start, self.end),
+            selection: self.selection,
+            layout: self.layout,
+            switches: [
+                self.motion,
+                self.artist_bg,
+                self.tint,
+                self.notes_on,
+                self.with_audio,
+            ],
+            lyrics: (self.lyrics_align, self.lyrics_flow, self.lyrics_writing),
+        }
     }
 
     /// Takes the song's lyrics with their performers when they have arrived or are others than
@@ -844,12 +874,22 @@ impl ExportPage {
     /// Takes in what the app knows `now`, in every frame in which the page shows. Without a clip it
     /// starts one of the song that is playing. One that was kept gets what has changed since the
     /// page showed last; `files` tells which files there are for its song.
+    ///
+    /// When the page comes up while another song than the clip's is playing, that song gets a new
+    /// clip if nobody changed the old one, or if it has marks that the page has not seen.
     pub fn follow(&mut self, now: Now<'_>, files: impl FnOnce(&SongInfo) -> Files) {
         if std::mem::take(&mut self.done) {
             self.clip = None;
         }
         let before = self.seen.replace((now.marks, now.look.clone()));
         let come = !std::mem::replace(&mut self.here, true);
+        let seen = before.as_ref().map(|(marks, _)| *marks);
+        // Marks go with their song, so that there can be none where the page has seen some.
+        let marked = now.marks != Marks::default() && seen != Some(now.marks);
+        self.clip.take_if(|clip| {
+            let other = now.song.is_some() && !clip.is_of(now.song);
+            come && other && (marked || !clip.changed)
+        });
         if let Some(clip) = &mut self.clip {
             if come {
                 clip.files = files(&clip.song);
@@ -860,6 +900,7 @@ impl ExportPage {
                 let marked = marked.filter(|_| *marks != now.marks && clip.is_of(now.song));
                 if let Some(range) = marked {
                     clip.set_range(range);
+                    clip.changed = true;
                     clip.reveal = Some(Reveal::Clip);
                 }
             }
@@ -900,6 +941,7 @@ impl ExportPage {
             return false;
         };
         clip.set_to_now(grab, position);
+        clip.changed = true;
         if let Some((seen, _)) = &mut self.seen {
             *seen = marks;
         }
@@ -972,17 +1014,20 @@ pub fn show(
 ) -> Option<Choice> {
     let asked = match &mut page.clip {
         Some(clip) => {
+            let before = clip.choices();
             let mut draft = Draft {
-                clip,
+                clip: &mut *clip,
                 formats: &mut page.formats,
                 quality: &mut page.quality,
             };
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            if place.columns == 1 {
+            let asked = if place.columns == 1 {
                 draft.one_column(ui, t, place)
             } else {
                 draft.two_columns(ui, t, place)
-            }
+            };
+            clip.changed |= clip.choices() != before;
+            asked
         }
         None => {
             let room = place.panel.shrink(t.px(PAGE_PAD));
@@ -2502,6 +2547,7 @@ mod tests {
         let chosen = (ms(21_000), ms(33_000));
         clip(&mut page).set_range(chosen);
         clip(&mut page).tint = false;
+        clip(&mut page).changed = true;
         page.quality = Quality::High;
         for playing in [Some(song("a")), Some(song("b")), None] {
             for _ in 0..3 {
@@ -2566,6 +2612,7 @@ mod tests {
         let same = |a: &Arc<Singers>, b: &SongLyrics| Arc::ptr_eq(a, b.singers.as_ref().unwrap());
         let mut page = opened("handwritten", &first, Marks::default());
         assert!(same(&asked(&mut page), &first));
+        clip(&mut page).changed = true;
         let before = range(&mut page);
         for lyrics in [&second, &first] {
             page.leave();
@@ -2601,10 +2648,133 @@ mod tests {
         };
         assert_eq!(visit("a", marks(20_000, 30_000)), (ms(50_000), ms(60_000)));
         assert_eq!(visit("a", marks(22_000, 30_000)), (ms(22_000), ms(30_000)));
-        // Marks in another song are not for this clip.
-        assert_eq!(visit("b", marks(70_000, 80_000)), (ms(22_000), ms(30_000)));
+        // They are cleared as another song begins.
+        assert_eq!(visit("b", Marks::default()), (ms(22_000), ms(30_000)));
         assert_eq!(visit("a", Marks::default()), (ms(22_000), ms(30_000)));
         assert_eq!(visit("a", marks(70_000, 80_000)), (ms(70_000), ms(80_000)));
+    }
+
+    #[test]
+    fn another_song_gets_a_new_clip_if_nobody_changed_the_old_one() {
+        let lyrics = found(sung(10));
+        let live = look("blend");
+        let visit = |page: &mut ExportPage, playing: Option<&str>, look: &LiveLook| {
+            page.leave();
+            follow(page, playing.map(song).as_ref(), Marks::default(), look);
+            clip(page).song().file.clone()
+        };
+        let mut page = opened("blend", &lyrics, Marks::default());
+        page.formats = vec![Aspect::Square];
+        page.quality = Quality::High;
+        // What the page takes over by itself is no change.
+        let mut other = look("vibrant");
+        other.tint = false;
+        clip(&mut page).refresh_lyrics(&found(sung(4)), Some(ms(12_000)));
+        clip(&mut page).refresh_notes(SongNotes::Nothing);
+        assert_eq!(visit(&mut page, Some("a"), &other), "a");
+        assert_eq!(visit(&mut page, None, &other), "a");
+        // While the page shows, it keeps the clip.
+        follow(&mut page, Some(&song("b")), Marks::default(), &other);
+        assert_eq!(clip(&mut page).song().file, "a");
+        assert_eq!(visit(&mut page, Some("b"), &other), "b");
+        assert_eq!(clip(&mut page).layout, other.layout);
+        assert_eq!(page.formats, [Aspect::Square]);
+        assert_eq!(page.quality, Quality::High);
+        // The same song goes on with its clip.
+        let before = range(&mut page);
+        assert_eq!(visit(&mut page, Some("b"), &live), "b");
+        assert_eq!(range(&mut page), before);
+
+        // A range that marks have set is a change, on the page or before it came up.
+        let mut page = opened("blend", &lyrics, marks(5_000, 15_000));
+        assert_eq!(visit(&mut page, Some("b"), &live), "a");
+        let mut page = opened("blend", &lyrics, Marks::default());
+        page.mark(Grab::Start, ms(5_000), &song("a"), marks(5_000, 27_000));
+        assert_eq!(visit(&mut page, Some("b"), &live), "a");
+        let mut page = opened("blend", &lyrics, Marks::default());
+        page.leave();
+        follow(&mut page, Some(&song("a")), marks(5_000, 9_000), &live);
+        assert_eq!(visit(&mut page, Some("b"), &live), "a");
+    }
+
+    #[test]
+    fn new_marks_begin_a_clip_of_their_song() {
+        for changed in [false, true] {
+            let mut page = opened("blend", &found(sung(10)), marks(20_000, 30_000));
+            page.quality = Quality::High;
+            clip(&mut page).changed = changed;
+            let mut visit = |playing: Option<&str>, marks: Marks| {
+                page.leave();
+                let playing = playing.map(song);
+                follow(&mut page, playing.as_ref(), marks, &look("blend"));
+                assert_eq!((&page.formats[..], page.quality), (WIDE, Quality::High));
+                let (start, end) = range(&mut page);
+                (clip(&mut page).song().file.clone(), start, end)
+            };
+            let a = ("a".to_owned(), ms(20_000), ms(30_000));
+            assert_eq!(visit(Some("a"), marks(20_000, 30_000)), a);
+            // Without a song nothing can have been marked.
+            assert_eq!(visit(None, Marks::default()), a);
+            if changed {
+                // Marks that went with their song are not new ones.
+                assert_eq!(visit(Some("b"), Marks::default()), a);
+            }
+            let b = ("b".to_owned(), ms(70_000), ms(80_000));
+            assert_eq!(visit(Some("b"), marks(70_000, 80_000)), b);
+            assert_eq!(visit(Some("b"), marks(70_000, 80_000)), b);
+            // One mark is enough.
+            let start = Marks {
+                start: Some(ms(40_000)),
+                end: None,
+            };
+            let c = ("c".to_owned(), ms(40_000), ms(55_000));
+            assert_eq!(visit(Some("c"), start), c);
+        }
+    }
+
+    #[test]
+    fn marks_that_the_page_has_seen_leave_a_changed_clip() {
+        let mut page = opened("blend", &found(sung(10)), Marks::default());
+        clip(&mut page).changed = true;
+        // They are set while the page shows the clip of the other song.
+        let new = marks(70_000, 80_000);
+        follow(&mut page, Some(&song("b")), new, &look("blend"));
+        assert_eq!(clip(&mut page).song().file, "a");
+        page.leave();
+        follow(&mut page, Some(&song("b")), new, &look("blend"));
+        assert_eq!(clip(&mut page).song().file, "a");
+    }
+
+    #[test]
+    fn whatever_is_set_on_the_page_changes_the_clip() {
+        for (style, does) in [
+            ("blend", "Line 3"),
+            ("blend", "Vibrant"),
+            ("blend", "Left"),
+            ("blend", "Scrolling"),
+            ("handwritten", "Live"),
+            ("vibrant", "Motion"),
+            ("vibrant", "Artist"),
+            ("blend", "Album colours"),
+            ("handwritten", "Genius notes"),
+            ("blend", "Sound"),
+            ("blend", "Set to now"),
+        ] {
+            let mut page = opened(style, &found(sung(10)), Marks::default());
+            clip(&mut page).refresh_notes(SongNotes::Page(super::tests::page(true, true)));
+            let mut s = Screen::new();
+            s.shapes(&mut page, vec![]);
+            assert!(!clip(&mut page).changed, "{does}");
+            s.click_on(&mut page, does);
+            assert!(clip(&mut page).changed, "{style}: {does}");
+        }
+        // The sizes and the quality are not the clip's.
+        let mut page = opened("blend", &found(sung(10)), Marks::default());
+        let mut s = Screen::new();
+        s.click_on(&mut page, "1:1");
+        s.click_on(&mut page, "High");
+        assert_eq!((page.formats.len(), page.quality), (3, Quality::High));
+        assert!(!clip(&mut page).changed);
     }
 
     #[test]

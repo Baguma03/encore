@@ -42,7 +42,7 @@ Each setting takes the same values as the environment variable of the same meani
 
 The mouse cursor is not saved. Everything else in the file is set there by hand.
 
-- **For all layouts**: the file has one `lyrics_align` and one `artist_bg`. Saving writes the value of the layout on screen, if that has the setting, and at the next start every layout that has the setting uses it.
+- **For all layouts**: the file has one `lyrics_align` and one `artist_bg`. Saving writes the value of the layout on screen, if that has the setting, and at the next start every layout that has the setting uses it. Until then, the layouts whose own value was not changed since the start or the last save take it over as well; a value changed in another layout stays there and still counts as a change.
 - **Fonts**: when neither the file nor a variable lists `display_fonts` and the font Encore started with is not Figtree, a changed display font also writes a `display_fonts` list, so that `u` still reaches the earlier one.
 - **The rest of the file stays as it is**, comments included. A setting that is commented out gets its line below the comment. The file is read again for each save, so changes made to it in the meantime are kept. A missing file is created first.
 - **Environment variables** still win over the file. When a variable overrides a setting that was saved, the notification names it.

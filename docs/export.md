@@ -13,7 +13,7 @@ Pick one or several under **Size**; each becomes its own file. Portrait and squa
 ## The Export page
 Press `e`, or choose **Export** in the [app window](app-window.md). The part of the song is on the left: its lyric lines, a slider over the whole song, and the start and end. The look and the output are on the right, with the **Export** button below them, which says how many clips it makes and about how large they are. In a narrow window all of it is in one column.
 
-The page keeps its clip while the window is closed or on another page, also when another song starts. It then says which song the clip is of, and **Use the playing song** starts over with the current one. Settings changed on the display since the last visit are taken over; what was chosen for the clip alone stays. **Export** starts the export and closes the window, and the page begins a new clip the next time it opens.
+The page keeps its clip while the window is closed or on another page. If another song is playing when it opens again, a clip that was changed on the page, or whose range was set by [marks](#choosing-the-range), is still kept: the page says which song it is of, and **Use the playing song** starts over with the current one. A clip that nobody changed makes way for one of the playing song, and so does any clip when the playing song was marked while the page did not show. Settings changed on the display since the last visit are taken over; what was chosen for the clip alone stays. **Export** starts the export and closes the window, and the page begins a new clip the next time it opens.
 
 ## Look
 **Style** chooses the look of the clip: the Encore Classic layout (with the next song in the corner when the clip reaches the last 10% of the song), the dark Classic layout over blurred art, the colourful Vibrant layout, the Blend layout with the cover dissolving into its own colours, or the Handwritten layout with the lyrics as a page of handwriting. A new clip starts with the layout on screen and the display's current settings:
@@ -34,7 +34,7 @@ The lines inside the clip are bold in the lyric list, with a line beside them th
 - Drag either handle of the slider to move that end freely, or drag the part between them to move the whole range and keep its length. Pressing the bare track brings the nearer handle there. The handles stay at least 0.5 s apart and within the song.
 - Move the start and the end with − and +: 0.5 s per click, 5 s with `Shift` held.
 - **Set to now** puts the start or the end where the song is. It is disabled while the clip's song is not the one playing.
-- Mark while listening: `[` sets the start and `]` the end, also while the window is closed. Then press `e`. With only one of them set, the clip is 15 seconds long. The marks go when the song changes.
+- Mark while listening: `[` sets the start and `]` the end, also while the window is closed. Then press `e` to open the page with the marked part of that song. With only one of them set, the clip is 15 seconds long. The marks go when the song changes.
 - A clip can be at most 3 minutes long; dragging and − and + keep the range within that.
 - Songs without synced lyrics show a note in place of the list; the slider and the other controls still work.
 
