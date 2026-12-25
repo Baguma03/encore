@@ -301,8 +301,8 @@ fn logos(ui: &mut Ui, t: &PanelTheme) {
     });
 }
 
-/// Settings as a page has them: controls at the right, below the label and wrapped, and one that
-/// cannot be used.
+/// Settings of a section: options in rows, with marks where several can be chosen, controls at the
+/// right and below the label, and some that cannot be used.
 fn sample(ui: &mut Ui, t: &PanelTheme, density: Density) {
     let styles = ["Encore Classic", "Classic", "Vibrant", "Blend"];
     let more = [
@@ -317,7 +317,15 @@ fn sample(ui: &mut Ui, t: &PanelTheme, density: Density) {
         density,
         ..Setting::full(icon, label, hint)
     };
-    heading(ui, t, "Look");
+    section(ui, t, Icon::Style, "Look");
+    beside_icons(ui, t, |ui| {
+        ui.spacing_mut().item_spacing.y = t.px(GAP_S);
+        let mut options = more.map(|text| Word::new(text, text == "Blend"));
+        options[4].enabled = false;
+        words(ui, t, &options, false);
+        let sizes = [("16:9", true), ("9:16", true), ("1:1", false)];
+        words(ui, t, &sizes.map(|(text, on)| Word::new(text, on)), true);
+    });
     settings(ui, |ui| {
         let mut choice = |setting: Setting<'_>, options: &[&str], selected| {
             let width = segmented_width(ui, t, options);
@@ -332,9 +340,6 @@ fn sample(ui: &mut Ui, t: &PanelTheme, density: Density) {
         choice(flow, &OPTIONS, 1);
         let why = "The Vibrant style has no lyrics flow";
         choice(flow.blocked(Some(why)), &OPTIONS, 1);
-        if density == Density::Compact {
-            choice(row(Icon::Alignment, "Wrapped", ""), &more, 3);
-        }
         let motion = row(Icon::Motion, "Motion", "A moving backdrop");
         switch_row(ui, t, &motion, true);
         let notes = row(Icon::GeniusNotes, "Genius notes", "From the song's page");
@@ -437,13 +442,8 @@ fn sheet(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>, cells: &
         for column in 0..3 {
             ui.vertical(|ui| {
                 ui.set_width(width);
-                let rows = if column < 2 {
-                    RowsAt::Bottom
-                } else {
-                    RowsAt::Neither
-                };
-                card_with(ui, t, rows, None, |ui| match column {
-                    0 => sample(ui, t, Density::Compact),
+                card(ui, t, None, |ui| match column {
+                    0 => sample(ui, t, Density::Page),
                     1 => sample(ui, t, Density::Full),
                     _ => surfaces(ui, t, cover),
                 });

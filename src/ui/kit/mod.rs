@@ -1,5 +1,5 @@
-//! What the panels are built from: sizes, text, cards and rows here, buttons and other controls
-//! in `controls.rs`, the icons in `icons.rs`, the logo in `logo.rs`, and what their surfaces are
+//! What the panels are built from: sizes, text, sections, cards and rows here, buttons and other
+//! controls in `controls.rs`, the icons in `icons.rs`, the logo in `logo.rs`, and what their surfaces are
 //! made of in `surface.rs`.
 //! `sheet.rs` shows all of it in one picture. The sizes are those of a
 //! 1920×1080 window; whatever draws with one passes it through [`PanelTheme::px`] once.
@@ -35,14 +35,15 @@ use super::panel_theme::PanelTheme;
 use super::{font_bold, font_light};
 
 /// Text sizes: the one thing that a page is about, bold, and the line below it; a panel's title,
-/// bold; the labels of controls and the headings of cards, bold; everything else; and hints and
-/// other side notes.
+/// bold; the headings of a page's sections, bold; the labels of controls and the headings of cards,
+/// bold; everything else; and hints and other side notes.
 const LEAD: f32 = 30.0;
 const LEAD_LINE: f32 = 18.0;
 /// Size of a song's title and of its artist on the card of the current song, and on others.
 const SONG: [f32; 2] = [19.0, BODY];
 const OTHER_SONG: [f32; 2] = [16.0, SMALL];
 const TITLE: f32 = 22.0;
+const SECTION: f32 = 16.0;
 const CONTROL: f32 = 14.0;
 const BODY: f32 = 14.0;
 const SMALL: f32 = 12.5;
@@ -67,6 +68,16 @@ pub const GAP_M: f32 = 12.0;
 pub const GAP_L: f32 = 16.0;
 pub const GAP_XL: f32 = 24.0;
 
+/// Room between the edge of a page of sections and its contents, and between its columns.
+pub const PAGE_PAD: f32 = 40.0;
+pub const COLUMN_GAP: f32 = 72.0;
+/// The least and the most room between two sections of a page.
+const SECTION_GAPS: [f32; 2] = [28.0, 48.0];
+/// Width of the column of icons, which is the side of a section's icon, and the room between it and
+/// the texts.
+const ICON_COLUMN: f32 = 20.0;
+const ICON_GAP: f32 = 10.0;
+
 /// Heights of a control and of a panel's main buttons.
 pub const CONTROL_HEIGHT: f32 = 30.0;
 pub const ACTION_HEIGHT: f32 = 38.0;
@@ -75,14 +86,15 @@ pub const ACTION_HEIGHT: f32 = 38.0;
 const WELL_PAD: f32 = 4.0;
 /// Width of the labels in front of rows of controls.
 const ROW_LABEL: f32 = 64.0;
-/// Width of the labels of facts.
-const FACT_LABEL: f32 = 112.0;
-/// Heights of a setting's row, and the gap between its label and its quiet line.
+/// Width of the labels of facts, with the room after them, and the room above and below a fact.
+const FACT_LABEL: f32 = 124.0;
+const FACT_PAD: f32 = 6.0;
+/// Heights of a setting's row, and the gap between its label and its quiet line in a full one. On a
+/// page the two are close, so that they stay apart from the rows above and below.
 const COMPACT_ROW: f32 = 40.0;
+const PAGE_ROW: f32 = 42.0;
 const FULL_ROW: f32 = 56.0;
 const LABEL_GAP: f32 = 2.0;
-/// Opacity, of 255, of the line between two settings.
-const HAIRLINE: u8 = 18;
 /// Most width of the text of an empty state, and the sides of its disc and of the icon on it.
 const EMPTY_WIDTH: f32 = 360.0;
 const EMPTY_DISC: f32 = 72.0;
@@ -104,6 +116,10 @@ pub fn song_fonts(t: &PanelTheme, main: bool) -> [FontId; 2] {
 
 pub fn title_font(t: &PanelTheme) -> FontId {
     font_bold(t.px(TITLE))
+}
+
+fn section_font(t: &PanelTheme) -> FontId {
+    font_bold(t.px(SECTION))
 }
 
 pub fn control_font(t: &PanelTheme) -> FontId {
@@ -199,59 +215,21 @@ pub fn window<R>(
     shown.inner
 }
 
-/// Where the contents of a card end in rows of settings. Those bring room of their own, so the card
-/// adds less there, and all cards look equally roomy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowsAt {
-    /// Text or controls are at the top and at the bottom.
-    Neither,
-    Bottom,
-    /// The card has nothing but rows.
-    Both,
-}
-
-impl RowsAt {
-    /// Room between the edge of the card and its contents.
-    fn margin(self, t: &PanelTheme) -> Margin {
-        let [top, bottom] = match self {
-            Self::Neither => [GAP_L, GAP_L],
-            Self::Bottom => [GAP_L, GAP_S],
-            Self::Both => [GAP_S, GAP_S],
-        };
-        Margin {
-            top: margin(t, 0.0, top).top,
-            bottom: margin(t, 0.0, bottom).bottom,
-            ..margin(t, GAP_L, 0.0)
-        }
-    }
-}
-
 /// Room between the edge of a card and its contents.
 pub fn card_inset(t: &PanelTheme) -> f32 {
-    RowsAt::Neither.margin(t).topf()
+    margin(t, GAP_L, GAP_L).topf()
 }
 
-/// A raised rounded box for one group of a panel. With `bottom`, it reaches down at
-/// least that far.
+/// A raised rounded box for one group of a dialog. With `bottom`, it reaches down at least that
+/// far.
 pub fn card<R>(
     ui: &mut Ui,
     t: &PanelTheme,
     bottom: Option<f32>,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    card_with(ui, t, RowsAt::Neither, bottom, contents)
-}
-
-/// A [`card`] that begins or ends with rows of settings.
-pub fn card_with<R>(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    rows: RowsAt,
-    bottom: Option<f32>,
-    contents: impl FnOnce(&mut Ui) -> R,
-) -> R {
     let under = ui.painter().add(Shape::Noop);
-    let margin = rows.margin(t);
+    let margin = margin(t, GAP_L, GAP_L);
     let shown = Frame::new().inner_margin(margin).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if let Some(bottom) = bottom {
@@ -271,6 +249,64 @@ pub fn card_with<R>(
 pub fn heading(ui: &mut Ui, t: &PanelTheme, text: &str) {
     let text = RichText::new(text).font(control_font(t)).color(t.heading);
     ui.add(Label::new(text).selectable(false));
+}
+
+/// Heading of a section of a page: `icon` at the left edge of the page's icons and `title` at that
+/// of its texts, which everything below it has too.
+pub fn section(ui: &mut Ui, t: &PanelTheme, icon: Icon, title: &str) {
+    let side = t.px(ICON_COLUMN);
+    let size = Vec2::new(ui.available_width(), side);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    let place = Align2::LEFT_CENTER.align_size_within_rect(Vec2::splat(side), rect);
+    icon.paint(painter, place, t.heading);
+    let at = rect.left_center() + Vec2::new(label_inset(t), 0.0);
+    painter.text(at, Align2::LEFT_CENTER, title, section_font(t), t.heading);
+    ui.add_space(t.px(GAP_S));
+}
+
+/// Height of the heading of a [`section`], with the room below it.
+pub fn section_height(t: &PanelTheme) -> f32 {
+    t.px(ICON_COLUMN) + t.px(GAP_S)
+}
+
+/// The room between the sections of each column of a page that is `room` high, given how high the
+/// sections are. It grows with the page. All columns end level where they can; otherwise each grows
+/// by itself, and the lower ones end higher.
+pub fn section_gaps<const N: usize>(t: &PanelTheme, room: f32, columns: [&[f32]; N]) -> [f32; N] {
+    let [least, most] = SECTION_GAPS.map(|gap| t.px(gap));
+    let sizes = columns.map(|sections| {
+        let gaps = sections.len().saturating_sub(1) as f32;
+        (sections.iter().sum::<f32>(), gaps)
+    });
+    // The lowest and the highest place at which every column can end.
+    let ends = |gap: f32| sizes.map(|(height, gaps)| height + gaps * gap);
+    let first = ends(least).into_iter().fold(0.0, f32::max);
+    let last = ends(most).into_iter().fold(f32::INFINITY, f32::min);
+    let end = if first <= last {
+        room.clamp(first, last)
+    } else {
+        room
+    };
+    sizes.map(|(height, gaps)| {
+        ((end - height) / gaps.max(1.0))
+            .clamp(least, most)
+            .round_ui()
+    })
+}
+
+/// Draws `contents` in a column of their own that begins at the left edge of the page's texts.
+pub fn beside_icons<R>(ui: &mut Ui, t: &PanelTheme, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut place = ui.available_rect_before_wrap();
+    place.min.x += label_inset(t);
+    let layout = Layout::top_down(Align::Min);
+    let child = UiBuilder::new().max_rect(place).layout(layout);
+    ui.scope_builder(child, contents).inner
+}
+
+/// The width that [`beside_icons`] has in a column `width` wide.
+pub fn text_width(t: &PanelTheme, width: f32) -> f32 {
+    width - label_inset(t)
 }
 
 /// The frame of a list or a text box, a faint step lighter than what it lies on.
@@ -312,8 +348,9 @@ pub fn row_label(ui: &mut Ui, t: &PanelTheme, text: &str) {
 
 /// A fact: its label, and its value beside it, which wraps and can be selected.
 pub fn fact(ui: &mut Ui, t: &PanelTheme, label: &str, value: &str) {
+    ui.add_space(t.px(FACT_PAD));
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = t.px(GAP_M);
+        ui.spacing_mut().item_spacing.x = 0.0;
         let label = muted(t, label, body_font(t));
         ui.scope(|ui| {
             ui.set_width(t.px(FACT_LABEL));
@@ -322,6 +359,16 @@ pub fn fact(ui: &mut Ui, t: &PanelTheme, label: &str, value: &str) {
         let value = RichText::new(value).font(body_font(t)).color(t.text);
         ui.add(Label::new(value).wrap());
     });
+    ui.add_space(t.px(FACT_PAD));
+}
+
+/// Height of a [`fact`] with this `value` in a column `width` wide.
+pub fn fact_height(ui: &Ui, t: &PanelTheme, value: &str, width: f32) -> f32 {
+    let room = width - t.px(FACT_LABEL);
+    let value = ui
+        .painter()
+        .layout(value.to_owned(), body_font(t), t.text, room);
+    value.size().y + 2.0 * t.px(FACT_PAD)
 }
 
 /// What a page shows while it has nothing: what is missing, and in `hint` what to do about it, in
@@ -379,6 +426,9 @@ pub fn empty_state(
 pub enum Density {
     /// One line; the hint is a tooltip.
     Compact,
+    /// As compact, on a page. Why the setting cannot be used is at the end of the line, or below the
+    /// label, where there is room for all of it.
+    Page,
     /// The hint is a quiet line below the label.
     Full,
 }
@@ -413,6 +463,13 @@ impl<'a> Setting<'a> {
         }
     }
 
+    pub fn on_page(icon: Icon, label: &'a str, hint: &'a str) -> Self {
+        Self {
+            density: Density::Page,
+            ..Self::full(icon, label, hint)
+        }
+    }
+
     pub fn blocked(self, blocked: Option<&'a str>) -> Self {
         Self { blocked, ..self }
     }
@@ -420,13 +477,14 @@ impl<'a> Setting<'a> {
     pub fn height(&self, t: &PanelTheme) -> f32 {
         t.px(match self.density {
             Density::Compact => COMPACT_ROW,
+            Density::Page => PAGE_ROW,
             Density::Full => FULL_ROW,
         })
     }
 
     fn label_font(&self, t: &PanelTheme) -> FontId {
         match self.density {
-            Density::Compact => body_font(t),
+            Density::Compact | Density::Page => body_font(t),
             Density::Full => control_font(t),
         }
     }
@@ -454,8 +512,8 @@ impl<'a> Setting<'a> {
             let lift = |color: Color32| color.lerp_to_gamma(t.heading, lit);
             (lift(t.body), lift(t.text))
         };
-        let side = Vec2::splat(t.px(ICON));
-        let place = Align2::LEFT_CENTER.align_size_within_rect(side, rect);
+        let middle = rect.left_center() + Vec2::new(t.px(ICON_COLUMN) / 2.0, 0.0);
+        let place = Rect::from_center_size(middle, Vec2::splat(t.px(ICON)));
         self.icon.paint(painter, place, icon);
 
         let left = rect.left() + label_inset(t);
@@ -464,12 +522,28 @@ impl<'a> Setting<'a> {
             job.wrap = TextWrapping::truncate_at_width((rect.right() - left).max(0.0));
             painter.layout_job(job)
         };
-        let note = self.note().filter(|_| self.density == Density::Full);
-        let mut lines = vec![(line(self.label, self.label_font(t), label), label)];
-        let note = note.map(|note| line(note, small_font(t), t.muted));
+        let note = match self.density {
+            Density::Compact => None,
+            Density::Page => self.blocked,
+            Density::Full => self.note(),
+        };
+        let mut note = note.map(|note| line(note, small_font(t), t.muted));
         let whole = note.as_ref().is_some_and(|note| !note.elided);
+        let mut lines = vec![(line(self.label, self.label_font(t), label), label)];
+        if self.density == Density::Page {
+            // A part of the reason would say too little.
+            note = note.filter(|_| whole);
+            let end = left + lines[0].0.size().x + t.px(GAP_L);
+            if let Some(note) = note.take_if(|note| end + note.size().x <= rect.right()) {
+                let place = Align2::RIGHT_CENTER.align_size_within_rect(note.size(), rect);
+                painter.galley(place.min, note, t.muted);
+            }
+        }
         lines.extend(note.map(|note| (note, t.muted)));
-        let gap = t.px(LABEL_GAP);
+        let gap = match self.density {
+            Density::Full => t.px(LABEL_GAP),
+            Density::Compact | Density::Page => 0.0,
+        };
         let height = lines.iter().map(|(l, _)| l.size().y + gap).sum::<f32>() - gap;
         let mut top = rect.center().y - height / 2.0;
         for (galley, color) in lines {
@@ -481,12 +555,12 @@ impl<'a> Setting<'a> {
     }
 }
 
-/// From the left of a setting's row to its label, right of the icon.
+/// From the left edge of the icons to that of the texts.
 fn label_inset(t: &PanelTheme) -> f32 {
-    t.px(ICON) + t.px(GAP_M)
+    t.px(ICON_COLUMN) + t.px(ICON_GAP)
 }
 
-/// Rows of settings that belong together, one below the other with hairlines between them.
+/// Rows of settings that belong together, one below the other.
 pub fn settings<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -495,20 +569,9 @@ pub fn settings<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
-/// Draws the hairline above a row, unless it is the first of its [`settings`].
-fn hairline(ui: &Ui, t: &PanelTheme) {
-    let top = ui.next_widget_position().y;
-    if top > ui.min_rect().top() {
-        let row = ui.available_rect_before_wrap();
-        let x = row.left() + label_inset(t)..=row.right();
-        let line = Rect::from_x_y_ranges(x, top..=top + t.px(1.0));
-        ui.painter().rect_filled(line, 0.0, t.layer(HAIRLINE));
-    }
-}
-
 /// The row of a setting: its icon and label, and `control`, which is `width` wide, at the right.
-/// A control wider than half the row goes below the label, in a justified layout from the label's
-/// left edge to the end of the row.
+/// A control wider than half the row goes below the label, in a column from the label's left edge to
+/// the end of the row.
 pub fn setting_row<R>(
     ui: &mut Ui,
     t: &PanelTheme,
@@ -516,7 +579,6 @@ pub fn setting_row<R>(
     width: f32,
     control: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    hairline(ui, t);
     let gaps = Vec2::splat(t.px(GAP_S));
     let room = ui.available_width();
     let below = width > room / 2.0;
@@ -524,18 +586,14 @@ pub fn setting_row<R>(
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let mut label = rect;
     let result = if below {
-        let mut place = ui.available_rect_before_wrap();
-        place.min.x += label_inset(t);
-        let layout = Layout::top_down_justified(Align::Min);
-        let shown = ui.scope_builder(UiBuilder::new().max_rect(place).layout(layout), |ui| {
+        let result = beside_icons(ui, t, |ui| {
             ui.spacing_mut().item_spacing = gaps;
             control(ui)
         });
         ui.add_space(t.px(GAP_M));
-        shown.inner
+        result
     } else {
-        let size = Vec2::new(width, t.px(CONTROL_HEIGHT));
-        let place = Align2::RIGHT_CENTER.align_size_within_rect(size, rect);
+        let place = rect.with_min_x(rect.right() - width);
         label.max.x = place.left() - t.px(GAP_M);
         let layout = Layout::left_to_right(Align::Center);
         let place = place.round_ui();
@@ -567,7 +625,6 @@ pub fn switch_width(ui: &Ui, t: &PanelTheme, setting: &Setting<'_>) -> f32 {
 /// The row of a setting that is on or off. The whole row takes the click, and the caller flips the
 /// setting; one that is blocked takes none.
 pub fn switch_row(ui: &mut Ui, t: &PanelTheme, setting: &Setting<'_>, on: bool) -> Response {
-    hairline(ui, t);
     let enabled = setting.blocked.is_none();
     let size = Vec2::new(ui.available_width(), setting.height(t));
     let (rect, response) = hit(ui, size, enabled);
@@ -585,6 +642,7 @@ mod tests {
     use egui::{Event, Id, RawInput};
 
     use super::super::scheme::{contrast, luminance, Scheme};
+    use super::controls::{break_words, WORD_HEIGHT, WORD_PAD};
     use super::*;
 
     /// What `draw` leaves on a screen of its own once its animations are over.
@@ -788,28 +846,77 @@ mod tests {
     }
 
     #[test]
-    fn segments_are_drawn_readable() {
+    fn words_are_drawn_readable_and_only_the_chosen_one_is_filled() {
         for t in looks() {
-            let drawn = shapes(|ui| {
-                segmented(ui, &t, &["Left", "Right"], 1, true);
-            });
-            let inks = inks(&t, &drawn);
-            assert_eq!(inks.len(), 2);
-            assert_eq!(inks[1].1, t.accent);
-            for (text, fill) in inks {
-                assert!(contrast(text, fill) >= 4.5, "{fill:?} {text:?}");
+            for several in [false, true] {
+                let drawn = shapes(|ui| {
+                    let options = ["Left", "Center", "Right"].map(|w| Word::new(w, w == "Right"));
+                    words(ui, &t, &options, several);
+                });
+                let inks = inks(&t, &drawn);
+                assert_eq!(inks.len(), 3);
+                assert_eq!([inks[0].1, inks[1].1], [t.card; 2]);
+                // Softly tinted, and not with the full accent.
+                let step = contrast(inks[2].1, t.card);
+                assert!((1.1..1.9).contains(&step), "{} {step}", t.light);
+                for (text, fill) in inks {
+                    assert!(contrast(text, fill) >= 4.5, "{fill:?} {text:?}");
+                }
+                // A check mark says that more can be chosen.
+                let marks = drawn.iter().filter(|s| matches!(s, Shape::Mesh(_)));
+                assert_eq!(marks.count(), usize::from(several));
             }
         }
     }
 
     #[test]
+    fn a_word_that_cannot_be_chosen_is_readable_and_says_why() {
+        let why = "It was not found";
+        for t in looks() {
+            let options = [("Left", true), ("Right", false)].map(|(text, enabled)| Word {
+                enabled,
+                tip: (!enabled).then(|| why.to_owned()),
+                ..Word::new(text, text == "Left")
+            });
+            let mut rects = vec![];
+            let draw = |ui: &mut Ui, rects: &mut Vec<Rect>| {
+                let shown = words(ui, &t, &options, false);
+                *rects = shown.iter().map(|word| word.rect).collect();
+                shown.iter().position(|word| word.clicked())
+            };
+            let rest = shapes(|ui| {
+                draw(ui, &mut rects);
+            });
+            let (text, fill) = inks(&t, &rest)[1];
+            assert_eq!((text, fill), (t.disabled_text(), t.card));
+            assert!(contrast(text, fill) >= 3.0);
+            let over = Event::PointerMoved(rects[1].center());
+            let hovered = shapes_after(vec![over], |ui| {
+                draw(ui, &mut vec![]);
+            });
+            let said = |shapes: &[Shape]| {
+                shapes
+                    .iter()
+                    .any(|s| matches!(s, Shape::Text(text) if text.galley.text() == why))
+            };
+            assert_eq!([said(&rest), said(&hovered)], [false, true]);
+            let mut clicked = None;
+            click(rects[1].center(), |ui| {
+                clicked = clicked.or(draw(ui, &mut vec![]));
+            });
+            assert_eq!(clicked, None);
+        }
+    }
+
+    #[test]
     fn a_press_darkens_and_stays_readable() {
-        let controls: [Draw; 6] = [
+        let controls: [Draw; 7] = [
             |ui, t| drop(chip(ui, t, "Right", true, true)),
             |ui, t| drop(chip(ui, t, "Right", false, true)),
             |ui, t| drop(button(ui, t, Emphasis::Secondary, None, "Right", true)),
             |ui, t| drop(button(ui, t, Emphasis::Quiet, None, "Right", true)),
             |ui, t| drop(segmented(ui, t, &["Right", "Left"], 1, true)),
+            |ui, t| drop(segmented(ui, t, &["Right", "Left"], 0, true)),
             |ui, t| drop(nav(ui, t, false, true)),
         ];
         let pos = Pos2::new(30.0, 15.0);
@@ -838,10 +945,9 @@ mod tests {
 
     #[test]
     fn the_accent_is_lighter_under_the_pointer_and_darker_pressed() {
-        let controls: [Draw; 5] = [
+        let controls: [Draw; 4] = [
             |ui, t| drop(chip(ui, t, "Right", true, true)),
             |ui, t| drop(button(ui, t, Emphasis::Primary, None, "Right", true)),
-            |ui, t| drop(segmented(ui, t, &["Right", "Left"], 0, true)),
             |ui, t| drop(nav(ui, t, true, true)),
             |ui, t| {
                 switch_row(ui, t, &Setting::compact(Icon::Motion, "Right"), true);
@@ -944,99 +1050,333 @@ mod tests {
         }
     }
 
-    /// Where `selected` of [`STYLES`] and the others are in a column `width` wide, and the least
-    /// width that has them on one line.
-    fn segments_in(width: f32, t: &PanelTheme, selected: usize) -> (Rect, Vec<Rect>, f32) {
-        let (mut place, mut rects, mut least) = (Rect::NOTHING, vec![], 0.0);
-        shapes(|ui| {
-            ui.set_max_width(width);
-            place = ui.max_rect();
-            least = segmented_width(ui, t, &STYLES);
-            let segments = segmented(ui, t, &STYLES, selected, true);
-            rects = segments.iter().map(|s| s.rect).collect();
+    /// The words of a row drawn in a column.
+    struct Row {
+        column: Rect,
+        /// The places that take clicks.
+        rects: Vec<Rect>,
+        /// Those of the texts, and whether they are cut off.
+        texts: Vec<(Rect, bool)>,
+        said: Vec<String>,
+        /// Height that was foretold.
+        height: f32,
+        /// The room that the row takes.
+        taken: Rect,
+    }
+
+    /// The `options` with those `on` chosen, in a column `width` wide.
+    fn row_of(width: f32, t: &PanelTheme, options: &[&str], on: &[usize], several: bool) -> Row {
+        let options: Vec<Word> = (options.iter().enumerate())
+            .map(|(i, text)| Word::new(*text, on.contains(&i)))
+            .collect();
+        let (mut column, mut taken) = (Rect::NOTHING, Rect::NOTHING);
+        let (mut rects, mut height) = (vec![], 0.0);
+        let drawn = shapes(|ui| {
+            // Away from the edge of the screen, which cuts off what is beyond it.
+            let place = Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(width, 3000.0));
+            let mut ui = ui.new_child(UiBuilder::new().max_rect(place));
+            column = ui.max_rect();
+            height = words_height(&ui, t, &options, width);
+            let shown = words(&mut ui, t, &options, several);
+            rects = shown.iter().map(|word| word.rect).collect();
+            taken = ui.min_rect();
         });
-        (place, rects, least)
+        let texts = drawn.iter().filter_map(|shape| match shape {
+            Shape::Text(text) => Some(text),
+            _ => None,
+        });
+        let (texts, said) = texts
+            .map(|text| {
+                let place = text.galley.rect.translate(text.pos.to_vec2());
+                let said = text.galley.text().to_owned();
+                ((place, text.galley.elided), said)
+            })
+            .unzip();
+        Row {
+            column,
+            rects,
+            texts,
+            said,
+            height,
+            taken,
+        }
     }
 
     #[test]
-    fn segments_that_fit_share_a_line() {
+    fn words_keep_their_order_and_stay_whole_inside_the_column() {
         for scale in [1.0, 4.0 / 3.0, 2.0] {
             let t = scaled(scale);
-            let (_, _, least) = segments_in(4000.0, &t, 0);
-            for width in [least, least + 1.0, 2.0 * least] {
-                let (place, rects, _) = segments_in(width, &t, 0);
-                assert_eq!(rects.len(), STYLES.len());
-                assert!(rects.iter().all(|r| r.y_range() == rects[0].y_range()));
-                assert!((rects[0].height() - CONTROL_HEIGHT * scale).abs() < 0.5);
-                assert_eq!(rects[0].left(), place.left());
-                // Every spot of the track belongs to an option.
-                for pair in rects.windows(2) {
-                    assert_eq!(pair[0].right(), pair[1].left(), "{scale} {width}");
-                }
-                let used = rects[4].right() - place.left();
-                assert!((used - least).abs() < 0.1, "{scale} {width} {used}");
-            }
-        }
-    }
-
-    #[test]
-    fn segments_that_do_not_fit_are_chips_that_wrap() {
-        for scale in [1.0, 4.0 / 3.0, 2.0] {
-            let t = scaled(scale);
-            let (_, _, least) = segments_in(4000.0, &t, 0);
-            for width in [least - 0.5, 300.0 * scale, 150.0 * scale] {
-                let (place, rects, _) = segments_in(width, &t, 0);
-                let mut lines = 1;
-                for pair in rects.windows(2) {
-                    let (before, chip) = (pair[0], pair[1]);
-                    let gap = if chip.top() > before.top() {
-                        lines += 1;
-                        assert!((chip.left() - place.left()).abs() < 0.5, "{chip:?}");
-                        chip.top() - before.bottom()
-                    } else {
-                        chip.left() - before.right()
-                    };
-                    assert!((gap - GAP_S * scale).abs() < 1.0, "{scale} {gap}");
-                }
-                assert!(lines > 1, "{scale} {width}");
-                for rect in &rects {
-                    assert!(rect.right() <= place.right() + 0.1, "{scale} {rect:?}");
-                    assert!((rect.height() - CONTROL_HEIGHT * scale).abs() < 1.0);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn segments_stay_where_they_are_when_another_is_selected() {
-        let t = PanelTheme::default();
-        let (_, first, _) = segments_in(1000.0, &t, 0);
-        for selected in 1..STYLES.len() {
-            assert_eq!(segments_in(1000.0, &t, selected).1, first);
-        }
-    }
-
-    #[test]
-    fn a_click_selects_the_segment_under_it() {
-        let t = PanelTheme::default();
-        for width in [1000.0, 300.0] {
-            let (_, rects, _) = segments_in(width, &t, 2);
-            for enabled in [true, false] {
-                for (i, rect) in rects.iter().enumerate() {
-                    // Next to the edge too, above and below the text.
-                    for pos in [rect.center(), rect.left_top() + Vec2::new(1.0, 4.0)] {
-                        let mut clicked = vec![];
-                        click(pos, |ui| {
-                            ui.set_max_width(width);
-                            let segments = segmented(ui, &t, &STYLES, 2, enabled);
-                            let hits = segments.iter().enumerate().filter(|(_, s)| s.clicked());
-                            clicked.extend(hits.map(|(i, _)| i));
-                        });
-                        let expected = if enabled { vec![i] } else { vec![] };
-                        assert_eq!(clicked, expected, "{width} {pos:?}");
+            let near = |a: f32, b: f32| (a - b).abs() < 0.6;
+            for width in (130..700).step_by(9).map(|w| t.px(w as f32)) {
+                for several in [false, true] {
+                    for on in [&[0][..], &[4], &[0, 1, 4]] {
+                        let row = row_of(width, &t, &STYLES, on, several);
+                        let place = format!("{scale} {width} {several} {on:?}");
+                        assert_eq!(row.said, STYLES, "{place}");
+                        for (text, cut) in &row.texts {
+                            assert!(!cut, "{place}");
+                            assert!(text.left() > row.column.left() - 0.6, "{place} {text:?}");
+                            assert!(text.right() < row.column.right() + 0.6, "{place} {text:?}");
+                        }
+                        for (i, (rect, (text, _))) in row.rects.iter().zip(&row.texts).enumerate() {
+                            assert!(near(rect.height(), t.px(WORD_HEIGHT)), "{place}");
+                            let check = if several && on.contains(&i) {
+                                22.0
+                            } else {
+                                0.0
+                            };
+                            let left = t.px(WORD_PAD) + t.px(check);
+                            assert!(near(text.left() - rect.left(), left), "{place}");
+                            let right = rect.right() - text.right();
+                            assert!((t.px(13.4)..t.px(22.0)).contains(&right), "{place} {right}");
+                        }
+                        // To the right of the one before it, or at the start of the next line.
+                        for pair in row.rects.windows(2) {
+                            if pair[1].top() > pair[0].top() {
+                                assert!(near(pair[1].top() - pair[0].bottom(), t.px(4.0)));
+                                let start = row.column.left() - t.px(WORD_PAD);
+                                assert!(near(pair[1].left(), start), "{place}");
+                            } else {
+                                assert_eq!(pair[1].top(), pair[0].top(), "{place}");
+                                assert!(near(pair[1].left() - pair[0].right(), t.px(4.0)));
+                            }
+                        }
+                        if !several {
+                            assert!(near(row.height, row.taken.height()), "{place}");
+                        }
+                        assert!(row.column.expand(0.6).contains_rect(row.taken), "{place}");
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn words_that_fit_are_on_one_line_as_wide_as_foretold() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            let mut least = 0.0;
+            shapes(|ui| least = segmented_width(ui, &t, &STYLES));
+            let lines = |width: f32| {
+                let row = row_of(width, &t, &STYLES, &[0], false);
+                let mut tops: Vec<f32> = row.rects.iter().map(|rect| rect.top()).collect();
+                tops.dedup();
+                (tops.len(), row.taken.width())
+            };
+            for width in [least, least + 1.0, 2.0 * least] {
+                let (lines, taken) = lines(width);
+                assert_eq!(lines, 1, "{scale} {width}");
+                assert!((taken - least).abs() < 0.1, "{scale} {taken} {least}");
+            }
+            assert_eq!(lines(least - 0.5).0, 2, "{scale}");
+        }
+    }
+
+    #[test]
+    fn a_name_wider_than_the_column_is_cut_off() {
+        let t = PanelTheme::default();
+        let long = "A name that goes on and on ".repeat(5);
+        let row = row_of(200.0, &t, &["Figtree", long.trim(), "Caveat"], &[1], false);
+        assert_eq!([0, 1, 2].map(|i| row.texts[i].1), [false, true, false]);
+        assert!(row
+            .texts
+            .iter()
+            .all(|(text, _)| text.right() < row.column.right() + 0.6));
+    }
+
+    #[test]
+    fn lines_of_words_are_even_and_the_last_is_never_the_wider_one() {
+        // The four words that fit leave none alone.
+        assert_eq!(
+            break_words(&[100.0, 50.0, 50.0, 40.0, 80.0], 30.0, 350.0),
+            [0, 3]
+        );
+        // As few lines as there can be.
+        assert_eq!(break_words(&[50.0; 6], 10.0, 110.0), [0, 2, 4]);
+        assert_eq!(break_words(&[50.0; 6], 10.0, 350.0), [0]);
+        // One that is wider than the column has a line of its own.
+        assert_eq!(break_words(&[50.0, 200.0, 50.0], 10.0, 120.0), [0, 1, 2]);
+        assert_eq!(break_words(&[50.0], 10.0, 20.0), [0]);
+        for seed in 0..400_u32 {
+            let widths: Vec<f32> = (0..2 + seed % 9)
+                .map(|i| 30.0 + (seed * 37 + i * i * 53) as f32 % 90.0)
+                .collect();
+            let starts = break_words(&widths, 32.0, 300.0);
+            let line = |i: usize| {
+                let end = starts.get(i + 1).copied().unwrap_or(widths.len());
+                let words = &widths[starts[i]..end];
+                words.iter().sum::<f32>() + 32.0 * (words.len() - 1) as f32
+            };
+            assert!(starts.is_sorted() && starts[0] == 0, "{seed}");
+            assert!((0..starts.len()).all(|i| line(i) <= 300.0), "{seed}");
+        }
+    }
+
+    #[test]
+    fn words_stay_where_they_are_when_another_is_chosen() {
+        let t = PanelTheme::default();
+        for width in [1000.0, 300.0] {
+            let first = row_of(width, &t, &STYLES, &[0], false).rects;
+            for chosen in 1..STYLES.len() {
+                assert_eq!(row_of(width, &t, &STYLES, &[chosen], false).rects, first);
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_chooses_the_word_under_it() {
+        let t = PanelTheme::default();
+        for width in [1000.0, 300.0] {
+            for several in [false, true] {
+                let rects = row_of(width, &t, &STYLES, &[2], several).rects;
+                for (i, rect) in rects.iter().enumerate() {
+                    for enabled in [true, false] {
+                        // Next to the edge too, above and below the text.
+                        for pos in [rect.center(), rect.left_center() + Vec2::X] {
+                            let mut clicked = vec![];
+                            click(pos, |ui| {
+                                let corner = Pos2::new(50.0, 50.0);
+                                let place = Rect::from_min_size(corner, Vec2::new(width, 900.0));
+                                let mut ui = ui.new_child(UiBuilder::new().max_rect(place));
+                                let options = STYLES.map(|text| Word {
+                                    enabled,
+                                    ..Word::new(text, text == STYLES[2])
+                                });
+                                let shown = words(&mut ui, &t, &options, several);
+                                let hits = shown.iter().enumerate().filter(|(_, s)| s.clicked());
+                                clicked.extend(hits.map(|(i, _)| i));
+                            });
+                            let expected = if enabled { vec![i] } else { vec![] };
+                            assert_eq!(clicked, expected, "{width} {pos:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pill_slides_to_the_word_that_is_chosen() {
+        let t = PanelTheme::default();
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let frame = |time: f64, chosen: usize| {
+            let mut rects = vec![];
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(1000.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let shown = segmented(ui, &t, &["Left", "Right"], chosen, true);
+                rects = shown.iter().map(|word| word.rect).collect();
+            });
+            output.textures_delta.clear();
+            let pills = output.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill.a() > 0 => Some(r.rect),
+                _ => None,
+            });
+            let pills: Vec<Rect> = pills.collect();
+            assert_eq!(pills.len(), 1);
+            (pills[0], rects)
+        };
+        for time in [0.0, 0.5] {
+            let (pill, rects) = frame(time, 0);
+            assert_eq!(pill, rects[0]);
+        }
+        frame(1.0, 1);
+        let (pill, rects) = frame(1.06, 1);
+        assert!(pill.left() > rects[0].left() && pill.left() < rects[1].left());
+        let (pill, rects) = frame(1.5, 1);
+        assert_eq!(pill, rects[1]);
+    }
+
+    #[test]
+    fn a_section_has_one_edge_for_icons_and_one_for_texts() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            let mut column = Rect::NOTHING;
+            let drawn = shapes(|ui| {
+                ui.set_max_width(t.px(400.0));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                column = ui.max_rect();
+                section(ui, &t, Icon::Picture, "Picture");
+                assert_eq!(ui.min_rect().height(), section_height(&t));
+                beside_icons(ui, &t, |ui| {
+                    assert_eq!(ui.available_width(), text_width(&t, column.width()));
+                    segmented(ui, &t, &STYLES, 0, true);
+                    fact(ui, &t, "Size", "1920 × 1080");
+                });
+                settings(ui, |ui| {
+                    switch_row(ui, &t, &Setting::compact(Icon::Motion, "Motion"), true);
+                    let blocked = Setting::compact(Icon::Clock, "Clock").blocked(Some("Why"));
+                    switch_row(ui, &t, &blocked, true);
+                });
+            });
+            let (mut lefts, mut icons) = (vec![], vec![]);
+            for shape in &drawn {
+                match shape {
+                    Shape::Text(text) => {
+                        let place = text.galley.rect.translate(text.pos.to_vec2());
+                        lefts.push((text.galley.text().to_owned(), place.left()));
+                    }
+                    Shape::Mesh(mesh) => icons.push(mesh.calc_bounds().center().x),
+                    _ => {}
+                }
+            }
+            let edge = column.left() + label_inset(&t);
+            for name in ["Picture", "Encore Classic", "Size", "Motion", "Clock"] {
+                let left = lefts.iter().find(|(text, _)| text == name).expect(name).1;
+                assert!((left - edge).abs() < 0.6, "{scale} {name} {left} {edge}");
+            }
+            let middle = column.left() + t.px(ICON_COLUMN) / 2.0;
+            assert_eq!(icons.len(), 3);
+            for icon in icons {
+                assert!((icon - middle).abs() < t.px(1.6), "{scale} {icon} {middle}");
+            }
+            // The switches end where the column does, and nothing has a line around or below it.
+            let fills = drawn.iter().filter_map(|shape| match shape {
+                Shape::Rect(r) if r.fill.a() > 0 => Some(r.rect),
+                _ => None,
+            });
+            let right = fills.clone().map(|r| r.right()).fold(0.0, f32::max);
+            assert!((right - column.right()).abs() < 0.1, "{scale} {right}");
+            assert!(fills.into_iter().all(|r| r.width() < t.px(150.0)));
+        }
+    }
+
+    #[test]
+    fn columns_of_sections_end_level_where_their_gaps_allow_it() {
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let t = scaled(scale);
+            let px = |heights: &[f32]| -> Vec<f32> { heights.iter().map(|h| t.px(*h)).collect() };
+            let end = |heights: &[f32], gap: f32| {
+                heights.iter().sum::<f32>() + gap * (heights.len() - 1) as f32
+            };
+            let limits = SECTION_GAPS.map(|gap| t.px(gap));
+            let right = px(&[64.0, 154.0, 154.0]);
+            let three = px(&[104.0, 146.0, 104.0]);
+            for (room, highest) in [(300.0, 428.0), (440.0, 440.0), (900.0, 450.0)] {
+                let gaps = section_gaps(&t, t.px(room), [&three, &right]);
+                let ends = [end(&three, gaps[0]), end(&right, gaps[1])];
+                assert!((ends[0] - ends[1]).abs() < 0.2, "{room} {ends:?}");
+                assert!((ends[0] - t.px(highest)).abs() < 0.5, "{room} {ends:?}");
+                for gap in gaps {
+                    assert!(gap >= limits[0] && gap <= limits[1], "{room} {gap}");
+                }
+            }
+            // Two low sections cannot reach that far: their gap stays at the limit.
+            let two = px(&[104.0, 64.0]);
+            assert_eq!(
+                section_gaps(&t, t.px(900.0), [&two, &right]),
+                [limits[1]; 2]
+            );
+            let [low, least] = section_gaps(&t, t.px(300.0), [&two, &right]);
+            assert_eq!((low, least), (limits[1], limits[0]));
+            // One column alone, and one with a single section.
+            assert_eq!(section_gaps(&t, t.px(900.0), [&right]), [limits[1]]);
+            let one = px(&[200.0]);
+            assert_eq!(section_gaps(&t, t.px(100.0), [&two, &one])[0], t.px(32.0));
         }
     }
 
@@ -1080,6 +1420,27 @@ mod tests {
     }
 
     #[test]
+    fn words_in_a_row_are_level_with_its_label() {
+        let t = PanelTheme::default();
+        let drawn = shapes(|ui| {
+            ui.set_max_width(600.0);
+            let options = ["Share", "High"];
+            let width = segmented_width(ui, &t, &options);
+            let setting = Setting::compact(Icon::Quality, "Quality");
+            setting_row(ui, &t, &setting, width, |ui| {
+                segmented(ui, &t, &options, 0, true);
+            });
+        });
+        let middles = drawn.iter().filter_map(|shape| match shape {
+            Shape::Text(text) => Some(text.pos.y + text.galley.rect.center().y),
+            _ => None,
+        });
+        let middles: Vec<f32> = middles.collect();
+        assert_eq!(middles.len(), 3);
+        assert!(middles.iter().all(|y| (y - middles[0]).abs() < 0.6));
+    }
+
+    #[test]
     fn a_wide_control_goes_below_the_label() {
         for scale in [1.0, 4.0 / 3.0, 2.0] {
             let t = scaled(scale);
@@ -1093,21 +1454,6 @@ mod tests {
                 assert!((control.right() - row.right()).abs() < 0.1, "{scale}");
             }
         }
-        // Segments take the whole width there.
-        let t = PanelTheme::default();
-        let (mut row, mut rects) = (Rect::NOTHING, vec![]);
-        shapes(|ui| {
-            ui.set_max_width(600.0);
-            row = ui.max_rect();
-            let width = segmented_width(ui, &t, &STYLES);
-            let setting = Setting::compact(Icon::Style, "Style");
-            let segments = setting_row(ui, &t, &setting, width, |ui| {
-                segmented(ui, &t, &STYLES, 0, true)
-            });
-            rects = segments.iter().map(|s| s.rect).collect();
-        });
-        assert_eq!(rects[0].left(), row.left() + label_inset(&t));
-        assert!((rects[4].right() - row.right()).abs() < 0.1, "{rects:?}");
     }
 
     /// The texts of a setting's row, at rest and with the pointer resting on its label.
@@ -1149,7 +1495,51 @@ mod tests {
                 assert_eq!(rest, ["Motion"]);
                 assert_eq!(hovered, ["Motion", note]);
             }
+            let page = Setting::on_page(Icon::Motion, "Motion", hint);
+            let [rest, hovered] = texts_of(&page, switch);
+            assert_eq!(rest, ["Motion"]);
+            assert_eq!(hovered, ["Motion", hint]);
+            let mut said = texts_of(&page.blocked(Some(why)), switch);
+            said.iter_mut().for_each(|texts| texts.sort_unstable());
+            assert_eq!(said, [["Motion", why]; 2]);
+            // A reason that there is no room for is a tooltip.
+            let long = format!("{why}, {why}, {why}, {why} and {why}");
+            let [rest, hovered] = texts_of(&page.blocked(Some(&long)), switch);
+            assert_eq!(rest, ["Motion"]);
+            assert_eq!(hovered, ["Motion", &long]);
         }
+    }
+
+    #[test]
+    fn why_a_setting_is_blocked_is_beside_the_label_or_below_it() {
+        let t = PanelTheme::default();
+        let why = "Handwritten always uses it";
+        let places = |width: f32| {
+            let mut row = Rect::NOTHING;
+            let drawn = shapes(|ui| {
+                ui.set_max_width(width);
+                let setting = Setting::on_page(Icon::ArtistBackground, "Artist background", "");
+                row = switch_row(ui, &t, &setting.blocked(Some(why)), true).rect;
+            });
+            let place = |said: &str| {
+                let place = drawn.iter().find_map(|shape| match shape {
+                    Shape::Text(text) if text.galley.text() == said => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    }
+                    _ => None,
+                });
+                place.expect("text")
+            };
+            (row, place("Artist background"), place(why))
+        };
+        let (row, label, note) = places(480.0);
+        assert!(note.left() > label.right() + GAP_M);
+        assert!((note.right() - (row.right() - 40.0 - GAP_M)).abs() < 0.6);
+        assert!((note.center().y - label.center().y).abs() < 1.5);
+        let (row, label, note) = places(320.0);
+        assert!((note.left() - label.left()).abs() < 0.6);
+        assert!(note.top() > label.bottom() - 0.6 && row.contains_rect(note.union(label)));
+        assert_eq!(row.height(), PAGE_ROW);
     }
 
     #[test]
@@ -1204,84 +1594,6 @@ mod tests {
             for (a, b) in short.iter().rev().zip(first.iter().rev()) {
                 assert!(same(*a, *b), "{scale} {a} {b}");
             }
-        }
-    }
-
-    #[test]
-    fn cards_with_rows_look_as_roomy_as_others() {
-        for scale in [1.0, 4.0 / 3.0, 2.0] {
-            let t = scaled(scale);
-            // Height of a card with a row alone and with a heading above it, and how far its first
-            // text is from its top and its last from its bottom.
-            let measure = |rows: RowsAt, headed: bool| {
-                let mut card = Rect::NOTHING;
-                let drawn = shapes(|ui| {
-                    ui.set_max_width(t.px(400.0));
-                    let shown = ui.scope(|ui| {
-                        card_with(ui, &t, rows, None, |ui| {
-                            if headed {
-                                heading(ui, &t, "Player");
-                            }
-                            if rows == RowsAt::Neither {
-                                return;
-                            }
-                            settings(ui, |ui| {
-                                let setting = Setting::compact(Icon::Audio, "Player");
-                                setting_row(ui, &t, &setting, 60.0, |_| ());
-                            });
-                        });
-                    });
-                    card = shown.response.rect;
-                });
-                let texts = drawn.iter().filter_map(|shape| match shape {
-                    Shape::Text(text) => Some(text.galley.rect.translate(text.pos.to_vec2())),
-                    _ => None,
-                });
-                let texts = texts.fold(Rect::NOTHING, Rect::union);
-                let ends = [texts.top() - card.top(), card.bottom() - texts.bottom()];
-                (card.height(), ends)
-            };
-            let (_, plain) = measure(RowsAt::Neither, true);
-            let (height, rows) = measure(RowsAt::Both, false);
-            let (_, headed) = measure(RowsAt::Bottom, true);
-            let expected = RowsAt::Both.margin(&t).sum().y + t.px(COMPACT_ROW);
-            assert!((height - expected).abs() < 0.1, "{height} {expected}");
-            for (rows, plain) in [
-                (rows[0], plain[0]),
-                (rows[1], plain[1]),
-                (headed[0], plain[0]),
-                (headed[1], plain[1]),
-            ] {
-                assert!((rows - plain).abs() < t.px(5.0), "{scale} {rows} {plain}");
-            }
-        }
-    }
-
-    #[test]
-    fn hairlines_are_between_settings_and_start_at_the_label() {
-        let t = PanelTheme::default();
-        let mut place = Rect::NOTHING;
-        let drawn = shapes(|ui| {
-            ui.set_max_width(400.0);
-            heading(ui, &t, "Look");
-            settings(ui, |ui| {
-                place = ui.max_rect();
-                for label in ["Motion", "Audio", "Quality"] {
-                    let setting = Setting::compact(Icon::Motion, label);
-                    setting_row(ui, &t, &setting, 60.0, |_| ());
-                }
-            });
-        });
-        let lines = drawn.iter().filter_map(|shape| match shape {
-            Shape::Rect(line) if line.rect.height() == 1.0 => Some(line.rect),
-            _ => None,
-        });
-        let lines: Vec<Rect> = lines.collect();
-        let tops: Vec<f32> = lines.iter().map(|l| l.top() - place.top()).collect();
-        assert_eq!(tops, [COMPACT_ROW, 2.0 * COMPACT_ROW]);
-        for line in lines {
-            assert_eq!(line.left(), place.left() + label_inset(&t));
-            assert_eq!(line.right(), place.right());
         }
     }
 

@@ -18,7 +18,7 @@ pub use menu_button::MenuButton;
 pub use strip::slider_id;
 pub use strip::{close_slider, Playing};
 
-use super::kit::{Material, BAR_HEIGHT, BAR_RADIUS, GAP_M, GAP_XL, WINDOW_RADIUS};
+use super::kit::{Material, BAR_HEIGHT, BAR_RADIUS, GAP_M, GAP_XL, PAGE_PAD, WINDOW_RADIUS};
 use super::pages::{about, display, home, shortcuts, Env, Page};
 use super::panel_theme::PanelTheme;
 use super::widgets::ease;
@@ -38,7 +38,7 @@ const LEAST_PAGE: f32 = 480.0;
 const EDGE: f32 = 24.0;
 /// Width of a page, its padding included, from which on it has two columns.
 const TWO_COLUMNS: f32 = 860.0;
-/// The same for the Display page, whose cards are narrow.
+/// The same for the Display page, whose sections are narrow.
 const DISPLAY_COLUMNS: f32 = 780.0;
 
 /// Opacity of the scrim over the layout.
@@ -345,16 +345,19 @@ fn contents(
         shortcuts::forget(ui.ctx());
     }
     let columns = columns(t, page, place.page);
-    let height = place.page.height() - 2.0 * t.px(GAP_XL);
+    let padding = t.px(match page {
+        Page::Display | Page::About => PAGE_PAD,
+        _ => GAP_XL,
+    });
+    let height = place.page.height() - 2.0 * padding;
     let mut chosen = None;
     // Each page keeps its place.
     ScrollArea::vertical()
         .id_salt(page.title())
         .auto_shrink(false)
         .show(&mut body, |ui| {
-            let padding = Margin::from(Vec2::splat(t.px(GAP_XL)));
             Frame::new()
-                .inner_margin(padding)
+                .inner_margin(Margin::from(Vec2::splat(padding)))
                 .show(ui, |ui| match page {
                     Page::Home => {
                         let panel = place.page;
@@ -366,7 +369,7 @@ fn contents(
                             display::show(ui, t, env.settings, height, columns).map(Choice::Set);
                     }
                     Page::Shortcuts => shortcuts::show(ui, t, height),
-                    Page::About => about::show(ui, t, env, columns),
+                    Page::About => about::show(ui, t, env, height, columns),
                     // Dialogs of their own, which the window makes room for.
                     Page::Lyrics | Page::Export => {}
                 });
@@ -771,7 +774,7 @@ mod tests {
     use crate::layout::Layout;
     use crate::player::{Command, Neighbours, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
-    use crate::ui::kit::{Pane, GAP_L, NAV_HEIGHT, NAV_MIDDLE};
+    use crate::ui::kit::{Pane, COLUMN_GAP, GAP_L, NAV_HEIGHT, NAV_MIDDLE};
     use crate::ui::pages::shortcuts::Group;
     use crate::ui::panel_theme::is_light;
     use crate::ui::toasts::{Clicked, Progress, Toast, Toasts};
@@ -1702,7 +1705,8 @@ mod tests {
                 assert!(!named, "{screen:?} {page:?}");
                 // What it has begins at its padding.
                 let t = theme(b.screen);
-                let top = area.top() + t.px(GAP_XL);
+                let sections = matches!(page, Page::Display | Page::About);
+                let top = area.top() + t.px(if sections { PAGE_PAD } else { GAP_XL });
                 let boxes = drawn.solid.iter().filter(|(_, clip)| *clip == area);
                 let boxes = boxes.map(|(rect, _)| rect.top());
                 let tops = texts.iter().map(|t| t.rect.top()).chain(boxes);
@@ -1923,10 +1927,9 @@ mod tests {
                 let text = drawn.find(label).expect(label);
                 assert!(page.contains_rect(text.rect), "{id} {label}");
             }
-            // Down to the edges of its cards.
-            let cards = drawn.solid.iter().filter(|(_, clip)| *clip == page);
-            for (card, _) in cards {
-                assert!(card.bottom() <= page.bottom(), "{id} {card:?}");
+            // Down to the last of its switches.
+            for (switch, _) in drawn.solid.iter().filter(|(_, clip)| *clip == page) {
+                assert!(switch.bottom() <= page.bottom(), "{id} {switch:?}");
             }
         }
     }
@@ -1944,7 +1947,7 @@ mod tests {
             let mut b = Bench::new([width, 998.0], page);
             let drawn = b.frame(vec![]);
             let [first, second] = match page {
-                Page::Display => ["Layout", "Display font"],
+                Page::Display => ["Layout", "Window theme"],
                 _ => ["Window", "Now playing"],
             };
             let left = |text| drawn.find(text).expect(text).rect.left();
@@ -1959,6 +1962,105 @@ mod tests {
                 let mut b = Bench::folded(screen, Page::Display, folded);
                 b.settings.fonts = fonts(&["Figtree", "/nonexistent/A Font With a Name So Long That No Chip Can Take It All In-Regular.ttf", "/nonexistent/B.ttf"]);
                 assert_page_fits(&mut b, "Mouse cursor");
+            }
+        }
+    }
+
+    /// The place of `text` on the page.
+    fn text_at(b: &Bench, drawn: &Drawn, text: &str) -> Rect {
+        let page = b.parts().page;
+        let shown = drawn.on(page, text);
+        shown
+            .unwrap_or_else(|| panic!("{} no {text}", b.screen))
+            .rect
+    }
+
+    #[test]
+    fn display_has_two_edges_and_no_boxes() {
+        for (screen, ..) in SCREENS {
+            let mut b = Bench::new(screen, Page::Display);
+            b.settings.fonts = fonts(&["Figtree", "/nonexistent/One.ttf", "/nonexistent/Two.ttf"]);
+            for _ in 0..4 {
+                b.frame(vec![]);
+            }
+            let drawn = b.frame(vec![]);
+            let (t, page) = (theme(b.screen), b.parts().page);
+            let left = |text| text_at(&b, &drawn, text).left();
+            let two = columns(&t, Page::Display, page) == 2;
+            let first = page.left() + t.px(PAGE_PAD) + t.px(30.0);
+            let second = if two {
+                first + (page.width() - 2.0 * t.px(PAGE_PAD) + t.px(COLUMN_GAP)) / 2.0
+            } else {
+                first
+            };
+            for (edge, texts) in [
+                (
+                    first,
+                    &["Layout", "Encore Classic", "Display font", "Figtree"][..],
+                ),
+                (
+                    second,
+                    &[
+                        "Window theme",
+                        "Dark",
+                        "Picture",
+                        "Album colours",
+                        "Moving backdrop",
+                        "Artist background",
+                        "On the display",
+                        "Date and clock",
+                        "Skip buttons",
+                        "Mouse cursor",
+                    ],
+                ),
+            ] {
+                for text in texts {
+                    let off = left(text) - edge;
+                    assert!(off.abs() < 1.0, "{screen:?} {text} {off}");
+                }
+            }
+            if two {
+                let top = |text| text_at(&b, &drawn, text).top();
+                assert_eq!(top("Layout"), top("Window theme"), "{screen:?}");
+            }
+            // Only switches and what is chosen are filled.
+            for (rect, clip) in drawn.solid.iter().filter(|(_, clip)| *clip == page) {
+                assert!(
+                    rect.height() <= t.px(36.0) + 0.1,
+                    "{screen:?} {rect:?} {clip:?}"
+                );
+                assert!(rect.width() < t.px(170.0), "{screen:?} {rect:?}");
+                let right = second + (page.right() - t.px(PAGE_PAD) - second);
+                assert!(rect.right() <= right + 0.6, "{screen:?} {rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn about_has_an_edge_for_names_and_one_for_values() {
+        for (screen, ..) in SCREENS {
+            let mut b = Bench::new(screen, Page::About);
+            b.frame(vec![]);
+            let drawn = b.frame(vec![]);
+            let page = b.parts().page;
+            let left = |text| drawn.on(page, text).map(|text| text.rect.left());
+            for (title, names, value) in [
+                ("Window", ["Size", "Layout"], "On"),
+                ("Now playing", ["Following", "Lyrics"], "Playing"),
+                ("Setup", ["Source", "Online lyrics"], "Automatic"),
+            ] {
+                // What is below the page's edge is not drawn.
+                let Some(edge) = left(title) else { continue };
+                for name in names.into_iter().filter_map(left) {
+                    assert!((name - edge).abs() < 1.0, "{screen:?} {title}");
+                }
+                if let Some(value) = left(value) {
+                    let t = theme(b.screen);
+                    assert!(
+                        (value - edge - t.px(124.0)).abs() < 1.0,
+                        "{screen:?} {title}"
+                    );
+                }
             }
         }
     }
@@ -2454,7 +2556,7 @@ mod tests {
                 "blend",
                 [
                     Some("Blend always stands still"),
-                    Some("Blend always uses the album cover"),
+                    Some("Blend shows the album cover"),
                     Some("Only Encore Classic has them"),
                 ],
             ),
@@ -2462,13 +2564,13 @@ mod tests {
                 "handwritten",
                 [
                     None,
-                    Some("Handwritten always uses the album cover"),
+                    Some("Handwritten shows the album cover"),
                     Some("Only Encore Classic has them"),
                 ],
             ),
         ] {
-            // With the reason below the label, and in a tooltip where the page is low.
-            for screen in [[1920.0, 1080.0], [1280.0, 720.0]] {
+            // With the reason on the row, whether the page is low or high.
+            for screen in [[1920.0, 1080.0], [1280.0, 720.0], [909.0, 998.0]] {
                 for (label, why) in switches.into_iter().zip(whys) {
                     let mut b = Bench::new(screen, Page::Display);
                     b.settings.layout = layout(id);
@@ -2489,12 +2591,7 @@ mod tests {
                         .chain(["Blend always stands still", "Only Encore Classic has them"])
                     {
                         let told = said.iter().any(|text| text == reason);
-                        let full = screen[1] > 1000.0;
-                        let expected = if full {
-                            whys.contains(&Some(reason))
-                        } else {
-                            why == Some(reason)
-                        };
+                        let expected = whys.contains(&Some(reason));
                         assert_eq!(told, expected, "{id} {label} {reason}");
                     }
                     assert_eq!(b.click(at).is_none(), why.is_some(), "{id} {label}");

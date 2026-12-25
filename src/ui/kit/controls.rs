@@ -1,4 +1,4 @@
-//! The panels' controls: chips, segments, switches, buttons and the search field, and the caps of
+//! The panels' controls: chips, rows of words, switches, buttons and the search field, and the caps of
 //! the keys that do the same. A control that cannot be used takes no clicks and has a neutral fill
 //! with muted text, selected or not.
 
@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use egui::emath::GuiRounding;
 use egui::epaint::RectShape;
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, CursorIcon, FontId, Frame, Galley, Id, Painter, Pos2, Rect, Response,
     RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
@@ -17,8 +18,8 @@ use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
 use super::super::{font_bold, font_light, with_alpha};
 use super::surface::crop;
 use super::{
-    body_font, control_font, fill_accent, margin, paint_logo, raised, shadow, wrapping, Icon,
-    ACTION_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
+    body_font, control_font, fill_accent, margin, paint_logo, raised, shadow, Icon, ACTION_HEIGHT,
+    CONTROL_HEIGHT, CONTROL_RADIUS, GAP_L, GAP_M, GAP_S,
 };
 use crate::art::{ArtTextures, NO_COVER};
 
@@ -45,7 +46,7 @@ pub const NAV_MIDDLE: f32 = 20.0;
 /// Side of the logo's box.
 const LOGO: f32 = 26.0;
 const SWITCH: Vec2 = Vec2::new(40.0, 24.0);
-/// Room between the edge of a track and the segment or knob in it.
+/// Room between the edge of a track and the knob in it.
 const INSET: f32 = 3.0;
 /// Room between a control and the ring around it while it has the keyboard, and the ring's
 /// thickness.
@@ -60,11 +61,19 @@ const CAP_RADIUS: f32 = 4.0;
 const CAP_GAP: f32 = 4.0;
 /// Opacity of a key cap's outline.
 const CAP_OUTLINE: f32 = 0.45;
-/// Height of a [`pill`], and opacity of 255 of the accent on one that is on, at rest and hovered.
+/// Height of a [`pill`], and opacity of 255 of the accent on a pill that is on, at rest and hovered.
 pub const PILL_HEIGHT: f32 = 32.0;
 const PILL_ON: [u8; 2] = [32, 46];
 /// How far the text of such a pill goes from the accent to the colour of headings in light panels.
 const PILL_DEEPER: f32 = 0.45;
+/// Height of a row of [`words`], the room at both sides of each word and between two pills, the side
+/// of a check mark and the room after it, and opacity of 255 of the accent under the pointer.
+pub(super) const WORD_HEIGHT: f32 = 36.0;
+pub(super) const WORD_PAD: f32 = 14.0;
+const WORD_GAP: f32 = 4.0;
+const WORD_CHECK: f32 = 16.0;
+const WORD_CHECK_GAP: f32 = 6.0;
+const WORD_LIT: u8 = 15;
 /// Corner radius of a drawn key, and the most that is of its shorter side.
 const KEY_RADIUS: f32 = 12.0;
 const KEY_ROUND: f32 = 0.22;
@@ -259,25 +268,141 @@ pub fn chip(ui: &mut Ui, t: &PanelTheme, text: &str, on: bool, enabled: bool) ->
     response
 }
 
-/// Width of each segment of a [`segmented`] control, without the room at its ends.
-fn segment_widths(ui: &Ui, t: &PanelTheme, options: &[&str]) -> Vec<f32> {
-    let width = |text: &&str| {
-        let galley =
-            ui.painter()
-                .layout_no_wrap((*text).to_owned(), control_font(t), Color32::PLACEHOLDER);
-        (galley.size().x + 2.0 * t.px(GAP_M)).round_ui()
+/// One of the options of a row of [`words`].
+#[derive(Clone, Debug)]
+pub struct Word {
+    pub text: String,
+    /// It is chosen.
+    pub on: bool,
+    pub enabled: bool,
+    /// What its tooltip says, such as why it cannot be chosen.
+    pub tip: Option<String>,
+}
+
+impl Word {
+    pub fn new(text: impl Into<String>, on: bool) -> Self {
+        Self {
+            text: text.into(),
+            on,
+            enabled: true,
+            tip: None,
+        }
+    }
+
+    /// The words of `options`, of which only `selected` is chosen.
+    fn one_of(options: &[&str], selected: usize, enabled: bool) -> Vec<Self> {
+        let word = |(i, text): (usize, &&str)| Self {
+            enabled,
+            ..Self::new(*text, i == selected)
+        };
+        options.iter().enumerate().map(word).collect()
+    }
+
+    /// The text, `bold` or not, which ends in `…` where it is wider than `room`.
+    fn galley(&self, painter: &Painter, t: &PanelTheme, bold: bool, room: f32) -> Arc<Galley> {
+        let font = if bold { control_font(t) } else { body_font(t) };
+        let mut job = LayoutJob::simple_singleline(self.text.clone(), font, Color32::PLACEHOLDER);
+        job.wrap = TextWrapping::truncate_at_width(room);
+        painter.layout_job(job)
+    }
+}
+
+/// The first word of each line, for words as wide as `widths` with `gap` between two and lines as
+/// wide as `room` at most. There are as few lines as there can be. Among these the widest is as
+/// narrow as it can be, so that no word is left alone, but the last is never wider than the one
+/// before it.
+pub(super) fn break_words(widths: &[f32], gap: f32, room: f32) -> Vec<usize> {
+    let wide = |from: usize, to: usize| {
+        widths[from..to].iter().sum::<f32>() + gap * (to - from - 1) as f32
     };
-    options.iter().map(width).collect()
+    let lines = |room: f32| {
+        let mut starts = vec![0];
+        for i in 1..widths.len() {
+            if wide(starts[starts.len() - 1], i + 1) > room {
+                starts.push(i);
+            }
+        }
+        starts
+    };
+    let full = lines(room);
+    if full.len() == 1 {
+        return full;
+    }
+    // The widest line is as wide as some words side by side.
+    let ends = |from| (from + 1..=widths.len()).map(move |to| (from, to));
+    let runs = (0..widths.len()).flat_map(ends);
+    let mut rooms: Vec<f32> = runs.map(|(from, to)| wide(from, to)).collect();
+    rooms.retain(|narrower| *narrower < room);
+    rooms.sort_unstable_by(f32::total_cmp);
+    let even = rooms.into_iter().map(lines).find(|starts| {
+        let [.., before, last] = starts[..] else {
+            return false;
+        };
+        starts.len() == full.len() && wide(last, widths.len()) <= wide(before, last)
+    });
+    even.unwrap_or(full)
 }
 
-/// The least width of a [`segmented`] control, which has all options on one line.
+/// Room that the check mark of a word takes in front of its text.
+fn mark_room(t: &PanelTheme) -> f32 {
+    t.px(WORD_CHECK) + t.px(WORD_CHECK_GAP)
+}
+
+/// The places of `words` relative to the start of the first text, in lines whose texts are at most
+/// `room` wide. `marks` tells how far the check mark of each word has made room for itself; it is
+/// empty for words without marks.
+fn place_words(
+    painter: &Painter,
+    t: &PanelTheme,
+    words: &[Word],
+    marks: &[f32],
+    room: f32,
+) -> Vec<Rect> {
+    let most = if marks.is_empty() { 0.0 } else { mark_room(t) };
+    let pad = t.px(WORD_PAD);
+    // Each word has the room of its bold text, so that all stay where they are as one is chosen.
+    let texts = words.iter().map(|word| {
+        let galley = word.galley(painter, t, true, (room - most).max(0.0));
+        galley.size().x.round_ui()
+    });
+    let texts: Vec<f32> = texts.collect();
+    let gap = t.px(WORD_GAP) + 2.0 * pad;
+    // Lines break where they would with every mark, whatever is chosen.
+    let widths: Vec<f32> = texts.iter().map(|width| width + most).collect();
+    let starts = break_words(&widths, gap, room);
+    let (mut line, mut left) = (0.0, 0.0);
+    let places = texts.iter().enumerate().map(|(i, text)| {
+        if i > 0 && starts.contains(&i) {
+            line += t.px(WORD_HEIGHT) + t.px(WORD_GAP);
+            left = 0.0;
+        }
+        let width = text + marks.get(i).map_or(0.0, |mark| (most * mark).round_ui());
+        let size = Vec2::new(width + 2.0 * pad, t.px(WORD_HEIGHT));
+        let place = Rect::from_min_size(Pos2::new(left - pad, line), size);
+        left += width + gap;
+        place
+    });
+    places.collect()
+}
+
+/// Height of a row of [`words`] without marks, in a column `room` wide.
+pub fn words_height(ui: &Ui, t: &PanelTheme, words: &[Word], room: f32) -> f32 {
+    let places = place_words(ui.painter(), t, words, &[], room);
+    places.last().map_or(0.0, |last| last.bottom())
+}
+
+/// The width that has all `options` of a [`segmented`] control on one line, from the start of the
+/// first text to the end of the last.
 pub fn segmented_width(ui: &Ui, t: &PanelTheme, options: &[&str]) -> f32 {
-    segment_widths(ui, t, options).iter().sum::<f32>() + 2.0 * t.px(INSET)
+    let words = Word::one_of(options, 0, true);
+    let places = place_words(ui.painter(), t, &words, &[], f32::INFINITY);
+    places
+        .last()
+        .map_or(0.0, |last| last.right() - t.px(WORD_PAD))
 }
 
-/// Options that exclude each other, side by side in one track, with `selected` filled; it takes
-/// the whole width of a justified layout. Without room for all on one line they are chips that
-/// wrap. Returns the response of each option.
+/// Options that exclude each other, as a row of [`words`] with `selected` chosen. Returns the
+/// response of each.
 pub fn segmented(
     ui: &mut Ui,
     t: &PanelTheme,
@@ -285,102 +410,97 @@ pub fn segmented(
     selected: usize,
     enabled: bool,
 ) -> Vec<Response> {
+    words(ui, t, &Word::one_of(options, selected, enabled), false)
+}
+
+/// Options as words in a row, which go on in a new line where they do not fit. Only what is chosen
+/// is filled, with a pill that slides to its new place. With `several`, more than one can be chosen,
+/// and each that is has a check mark. The texts keep to the column that `ui` has; pills reach beyond
+/// it by the room beside a text. Returns the response of each option.
+pub fn words(ui: &mut Ui, t: &PanelTheme, words: &[Word], several: bool) -> Vec<Response> {
+    if words.is_empty() {
+        return vec![];
+    }
     let room = ui.available_width();
-    let least = segmented_width(ui, t, options);
-    if least > room {
-        return wrapping(ui, t, |ui| {
-            let chips = options.iter().enumerate();
-            chips
-                .map(|(i, text)| chip(ui, t, text, i == selected, enabled))
-                .collect()
-        });
-    }
-    let width = if ui.layout().horizontal_justify() {
-        room
-    } else {
-        least
+    let base = ui.next_auto_id();
+    let on = |(i, word): (usize, &Word)| {
+        let id = base.with(("on", i));
+        ui.ctx().animate_bool_with_time(id, word.on, EASE)
     };
-    let size = Vec2::new(width, t.px(CONTROL_HEIGHT));
-    let (track, track_response) = ui.allocate_exact_size(size, Sense::hover());
-    let id = track_response.id;
-    let inset = t.px(INSET);
-    let radius = t.px(CONTROL_RADIUS);
-    let depth = if enabled { 1.0 } else { 0.5 };
-    let fill = t.step.gamma_multiply(depth);
-    ui.painter().rect_filled(track, radius, fill);
-
-    // Room to spare goes to all alike.
-    let extra = (width - least) / options.len().max(1) as f32;
-    let mut left = track.left() + inset;
-    let segments: Vec<Rect> = segment_widths(ui, t, options)
-        .into_iter()
-        .map(|w| {
-            let from = left;
-            left += w + extra;
-            Rect::from_x_y_ranges(from.round_ui()..=left.round_ui(), track.y_range())
-                .shrink2(Vec2::new(0.0, inset))
-        })
-        .collect();
-    let responses: Vec<Response> = segments
-        .iter()
-        .enumerate()
-        // Clicks reach a segment from the edge of the track on.
-        .map(|(i, segment)| {
-            let mut place = segment.expand2(Vec2::new(0.0, inset));
-            if i == 0 {
-                place.min.x = track.left();
-            }
-            if i + 1 == segments.len() {
-                place.max.x = track.right();
-            }
-            hit_at(ui, place, id.with(i), enabled)
-        })
-        .collect();
-    let touches: Vec<Touch> = responses.iter().map(|r| touch(ui, r, enabled)).collect();
-
-    // The filled segment slides from one option to the next.
-    let at = ui
-        .ctx()
-        .animate_value_with_time(id.with("at"), selected as f32, EASE);
-    let radius = radius - inset;
-    let painter = ui.painter();
-    for (i, (segment, touch)) in segments.iter().zip(&touches).enumerate() {
-        if i != selected {
-            let lit = t.layer(glow(0, 16, touch.light(t)));
-            painter.rect_filled(*segment, radius, lit);
-        }
+    let ons: Vec<f32> = words.iter().enumerate().map(on).collect();
+    let marks = if several { &ons[..] } else { &[] };
+    let mut places = place_words(ui.painter(), t, words, marks, room);
+    let pad = t.px(WORD_PAD);
+    let whole = places.iter().copied().fold(Rect::NOTHING, Rect::union);
+    let size = whole.shrink2(Vec2::new(pad, 0.0)).size();
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    for place in &mut places {
+        *place = place.translate(rect.min.to_vec2());
     }
-    let before = segments.get(at.floor() as usize);
-    let after = segments.get(at.ceil() as usize);
-    if let Some((before, after)) = before.zip(after) {
-        let place = before.lerp_towards(after, at.fract());
-        let fill = if enabled {
-            t.lit_accent(touches.get(selected).map_or(0.0, |touch| touch.accent()))
+    let hits = places.iter().zip(words).enumerate();
+    let responses: Vec<Response> = hits
+        .map(|(i, (place, word))| hit_at(ui, *place, base.with(i), word.enabled))
+        .collect();
+    let lights = responses.iter().zip(words);
+    let lights: Vec<f32> = lights
+        .map(|(response, word)| touch(ui, response, word.enabled).light(t).max(0.0))
+        .collect();
+
+    let painter = ui.painter();
+    let radius = t.px(WORD_HEIGHT) / 2.0;
+    let fill = |i: usize| {
+        if words[i].enabled {
+            pill_tint(t, lights[i])
         } else {
             t.disabled_fill(true)
-        };
-        painter.rect_filled(place, radius, fill);
+        }
+    };
+    for (i, (word, place)) in words.iter().zip(&places).enumerate() {
+        if !word.on {
+            painter.rect_filled(*place, radius, t.wash(glow(0, WORD_LIT, lights[i])));
+        }
+        if several && ons[i] > 0.0 {
+            painter.rect_filled(*place, radius, fill(i).gamma_multiply(ons[i]));
+        }
     }
-    for (i, (text, segment)) in options.iter().zip(&segments).enumerate() {
-        let color = if enabled {
-            let covered = (1.0 - (at - i as f32).abs()).max(0.0);
-            let rest = t
-                .body
-                .lerp_to_gamma(t.heading, touches[i].light(t).min(1.0));
-            rest.lerp_to_gamma(t.on_accent, covered)
+    // How far a pill covers each word.
+    let mut covered = ons.clone();
+    if let Some(chosen) = words.iter().position(|word| word.on).filter(|_| !several) {
+        let id = base.with("at");
+        let at = ui.ctx().animate_value_with_time(id, chosen as f32, EASE);
+        let place = |at: f32| places[(at as usize).min(places.len() - 1)];
+        let place = place(at.floor()).lerp_towards(&place(at.ceil()), at.fract());
+        painter.rect_filled(place, radius, fill(chosen));
+        for (i, covered) in covered.iter_mut().enumerate() {
+            *covered = (1.0 - (at - i as f32).abs()).max(0.0);
+        }
+    }
+    let text_room = if several { room - mark_room(t) } else { room };
+    for (i, (word, place)) in words.iter().zip(&places).enumerate() {
+        let color = if word.enabled {
+            let rest = t.body.lerp_to_gamma(t.heading, lights[i].min(1.0));
+            rest.lerp_to_gamma(pill_ink(t), covered[i])
         } else {
             t.disabled_text()
         };
-        painter.text(
-            segment.center(),
-            Align2::CENTER_CENTER,
-            text,
-            control_font(t),
-            color,
-        );
-        ring_focus(ui, t, &responses[i], *segment, radius);
+        let mut left = place.left_center() + Vec2::new(pad, 0.0);
+        if several && ons[i] > 0.0 {
+            let side = Vec2::splat(t.px(WORD_CHECK));
+            let mark = Align2::LEFT_CENTER.anchor_size(left, side);
+            Icon::Check.paint(painter, mark, color.gamma_multiply(ons[i]));
+            left.x += mark_room(t) * ons[i];
+        }
+        let text = word.galley(painter, t, word.on, text_room.max(0.0));
+        let at = Align2::LEFT_CENTER.anchor_size(left, text.size());
+        painter.galley(at.min, text, color);
+        ring_focus(ui, t, &responses[i], *place, radius);
     }
-    responses
+    let tips = responses.into_iter().zip(words);
+    tips.map(|(response, word)| match &word.tip {
+        Some(tip) => response.on_hover_text(tip),
+        None => response,
+    })
+    .collect()
 }
 
 pub(super) fn switch_size(t: &PanelTheme) -> Vec2 {
@@ -957,6 +1077,17 @@ pub fn pill_width(painter: &Painter, t: &PanelTheme, text: &str) -> f32 {
     (galley.size().x + 2.0 * t.px(GAP_L)).round_ui()
 }
 
+/// The fill of a pill that is on, `lit` up by a pointer.
+fn pill_tint(t: &PanelTheme, lit: f32) -> Color32 {
+    let [rest, hot] = PILL_ON;
+    t.wash(glow(rest, hot, lit))
+}
+
+/// The text on such a pill: the accent, and in light panels a darker one, as it is on its own tint.
+fn pill_ink(t: &PanelTheme) -> Color32 {
+    t.accent.lerp_to_gamma(t.heading, PILL_DEEPER * t.light)
+}
+
 /// A choice with round ends over `rect`, softly tinted with the accent while it is `on`.
 pub fn pill(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, text: &str, on: bool) -> Response {
     let response = hit_at(ui, rect, id, true);
@@ -964,14 +1095,11 @@ pub fn pill(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, text: &str, on: bool) -
     let on_t = ui.ctx().animate_bool_with_time(id.with("on"), on, EASE);
     let painter = ui.painter();
     let radius = rect.height() / 2.0;
-    let [rest, hot] = PILL_ON;
-    let tint = t.wash(glow(rest, hot, touch.light(t).clamp(0.0, 1.0)));
+    let tint = pill_tint(t, touch.light(t).clamp(0.0, 1.0));
     painter.rect_filled(rect, radius, touch.fill(t).lerp_to_gamma(tint, on_t));
     let font = if on { control_font(t) } else { body_font(t) };
     let color = t.text.lerp_to_gamma(t.heading, touch.hover);
-    // On its own tint a dark accent has to be darker still.
-    let chosen = t.accent.lerp_to_gamma(t.heading, PILL_DEEPER * t.light);
-    let color = color.lerp_to_gamma(chosen, on_t);
+    let color = color.lerp_to_gamma(pill_ink(t), on_t);
     painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
     ring_focus(ui, t, &response, rect, radius);
     response

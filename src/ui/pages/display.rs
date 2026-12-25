@@ -1,16 +1,15 @@
 //! The Display page: how the now playing display looks. It returns what is chosen, which the app
 //! applies like the key for the same setting.
 
-use egui::{Layout, Ui};
+use egui::{Label, Ui};
 
-use crate::app::settings::{always_cover, Change, Settings};
+use crate::app::settings::{Change, Settings};
 use crate::config::WindowTheme;
 use crate::layout::Layout as Style;
 use crate::ui::fonts::{Entry, Status};
 use crate::ui::kit::{
-    card, card_with, chip, heading, muted, segmented, segmented_width, setting_row,
-    settings as rows, small_font, switch_row, wrapping, Density, Icon, RowsAt, Setting, GAP_L,
-    GAP_M,
+    beside_icons, muted, section, section_gaps, section_height, settings as rows, small_font,
+    switch_row, text_width, words, words_height, Icon, Setting, Word, COLUMN_GAP, GAP_S,
 };
 use crate::ui::panel_theme::PanelTheme;
 use crate::ui::{blend, encore_classic};
@@ -21,10 +20,10 @@ const THEMES: [(WindowTheme, &str); 3] = [
     (WindowTheme::Cover, "Follow cover"),
 ];
 
-/// Height of the page from which on every setting has a line that says more about it.
-const FULL: f32 = 640.0;
-/// Most characters of a font's name on its chip.
+/// Most characters of a font's name.
 const NAME: usize = 32;
+/// What there is to say below a single font.
+const MORE_FONTS: &str = "List more under display_fonts in the config file";
 
 /// A setting that is on or off.
 struct Toggle {
@@ -38,7 +37,7 @@ struct Toggle {
 impl Toggle {
     fn new(icon: Icon, label: &'static str, hint: &'static str, on: bool, change: Change) -> Self {
         Self {
-            setting: Setting::full(icon, label, hint),
+            setting: Setting::on_page(icon, label, hint),
             on,
             blocked: None,
             change,
@@ -53,26 +52,138 @@ impl Toggle {
         }
     }
 
-    fn show(&self, ui: &mut Ui, t: &PanelTheme, density: Density) -> Option<Change> {
-        let setting = Setting {
-            density,
-            ..self.setting.blocked(self.blocked.as_deref())
-        };
+    fn show(&self, ui: &mut Ui, t: &PanelTheme) -> Option<Change> {
+        let setting = self.setting.blocked(self.blocked.as_deref());
         let on = self.on && self.blocked.is_none();
         let clicked = switch_row(ui, t, &setting, on).clicked();
         clicked.then_some(self.change)
     }
 }
 
-/// The settings that are on or off, those that only some layouts follow first.
-fn toggles(settings: &Settings) -> [Toggle; 5] {
+/// What is below the heading of a section.
+enum Body {
+    /// Options of which one is chosen, the change that each one makes, and a line below them.
+    Choice(Vec<Word>, fn(usize) -> Change, Option<&'static str>),
+    Toggles(Vec<Toggle>),
+}
+
+/// Settings that belong together.
+struct Section {
+    icon: Icon,
+    title: &'static str,
+    body: Body,
+}
+
+impl Section {
+    /// Height of the section in a column `width` wide.
+    fn height(&self, ui: &Ui, t: &PanelTheme, width: f32) -> f32 {
+        let body = match &self.body {
+            Body::Choice(options, _, note) => {
+                let room = text_width(t, width);
+                let note = note.map_or(0.0, |note| {
+                    let painter = ui.painter();
+                    let note = painter.layout(note.to_owned(), small_font(t), t.muted, room);
+                    t.px(GAP_S) + note.size().y
+                });
+                words_height(ui, t, options, room) + note
+            }
+            Body::Toggles(toggles) => toggles.iter().map(|row| row.setting.height(t)).sum(),
+        };
+        section_height(t) + body
+    }
+
+    fn show(&self, ui: &mut Ui, t: &PanelTheme) -> Option<Change> {
+        section(ui, t, self.icon, self.title);
+        match &self.body {
+            Body::Choice(options, change, note) => beside_icons(ui, t, |ui| {
+                let shown = words(ui, t, options, false);
+                if let Some(note) = note {
+                    ui.add_space(t.px(GAP_S));
+                    let note = muted(t, note, small_font(t));
+                    ui.add(Label::new(note).selectable(false).wrap());
+                }
+                let clicked = shown.iter().position(|option| option.clicked());
+                clicked.filter(|i| !options[*i].on).map(change)
+            }),
+            Body::Toggles(toggles) => rows(ui, |ui| {
+                let changes = toggles.iter().map(|toggle| toggle.show(ui, t));
+                // Every row is drawn, whichever is clicked.
+                changes.fold(None, Option::or)
+            }),
+        }
+    }
+}
+
+fn layouts(settings: &Settings) -> Section {
+    let options = Style::all().map(|style| Word::new(style.name, style == settings.layout));
+    let change = |i| Change::Layout(Style::all().nth(i).unwrap_or_default());
+    Section {
+        icon: Icon::Style,
+        title: "Layout",
+        body: Body::Choice(options.collect(), change, None),
+    }
+}
+
+/// The name of a font, cut off when it is long.
+fn font_name(font: &Entry<'_>) -> String {
+    let mut name: String = font.name.chars().take(NAME).collect();
+    if name.len() < font.name.len() {
+        name.push('…');
+    }
+    match font.status {
+        Status::Loading => format!("{name}, loading…"),
+        Status::Ready | Status::Failed => name,
+    }
+}
+
+fn fonts(settings: &Settings) -> Section {
+    let option = |font: Entry<'_>| {
+        let enabled = font.status != Status::Failed;
+        let text = font_name(&font);
+        let tip = if !enabled {
+            Some(format!("{} was not found on this computer", font.name))
+        } else {
+            (!text.starts_with(font.name)).then(|| font.name.to_owned())
+        };
+        Word {
+            enabled,
+            tip,
+            ..Word::new(text, font.selected)
+        }
+    };
+    let options: Vec<Word> = settings.fonts.entries().map(option).collect();
+    let note = (options.len() == 1).then_some(MORE_FONTS);
+    Section {
+        icon: Icon::Font,
+        title: "Display font",
+        body: Body::Choice(options, Change::Font, note),
+    }
+}
+
+fn themes(settings: &Settings) -> Section {
+    let options = THEMES.map(|(theme, name)| Word::new(name, theme == settings.window_theme));
+    Section {
+        icon: Icon::Theme,
+        title: "Window theme",
+        body: Body::Choice(options.into(), |i| Change::WindowTheme(THEMES[i].0), None),
+    }
+}
+
+fn picture(settings: &Settings) -> Section {
     let layout = settings.layout;
     let motion = if layout.writes_lyrics {
         ("Moving handwriting", "Lines are written out, drawings move")
     } else {
         ("Moving backdrop", "Moves the artist's picture too")
     };
-    [
+    let toggles = vec![
+        Toggle::new(
+            Icon::AlbumColours,
+            "Album colours",
+            "From the cover, for this window too",
+            settings.tint,
+            Change::Tint,
+        ),
         Toggle::new(
             Icon::Motion,
             motion.0,
@@ -90,24 +201,19 @@ fn toggles(settings: &Settings) -> [Toggle; 5] {
             settings.artist_bg(),
             Change::ArtistBackground,
         )
-        .blocked(!layout.artist_image, || always_cover(layout)),
-        Toggle::new(
-            Icon::SkipButtons,
-            "Skip buttons",
-            "Beside the progress bar",
-            settings.skip_buttons,
-            Change::SkipButtons,
-        )
-        .blocked(layout.id != encore_classic::LAYOUT.id, || {
-            format!("Only {} has them", encore_classic::LAYOUT.name)
+        .blocked(!layout.artist_image, || {
+            format!("{} shows the album cover", layout.name)
         }),
-        Toggle::new(
-            Icon::AlbumColours,
-            "Album colours",
-            "From the cover, for this window too",
-            settings.tint,
-            Change::Tint,
-        ),
+    ];
+    Section {
+        icon: Icon::Picture,
+        title: "Picture",
+        body: Body::Toggles(toggles),
+    }
+}
+
+fn on_display(settings: &Settings) -> Section {
+    let toggles = vec![
         Toggle::new(
             Icon::Clock,
             "Date and clock",
@@ -115,103 +221,41 @@ fn toggles(settings: &Settings) -> [Toggle; 5] {
             settings.clock,
             Change::Clock,
         ),
-    ]
-}
-
-/// The layout, and what is on and off in it.
-fn look(ui: &mut Ui, t: &PanelTheme, settings: &Settings, density: Density) -> Option<Change> {
-    card_with(ui, t, RowsAt::Bottom, None, |ui| {
-        heading(ui, t, "Layout");
-        let styles: Vec<Style> = Style::all().collect();
-        let names: Vec<&str> = styles.iter().map(|style| style.name).collect();
-        let shown = styles.iter().position(|style| *style == settings.layout);
-        let across = Layout::top_down_justified(egui::Align::Min);
-        let segments = ui.with_layout(across, |ui| {
-            segmented(ui, t, &names, shown.unwrap_or(0), true)
-        });
-        let clicked = segments.inner.iter().position(|s| s.clicked());
-        let layout = clicked.filter(|i| Some(*i) != shown);
-        let mut change = layout.map(|i| Change::Layout(styles[i]));
-        rows(ui, |ui| {
-            for toggle in toggles(settings) {
-                change = change.or(toggle.show(ui, t, density));
-            }
-        });
-        change
-    })
-}
-
-/// The text on the chip of a font.
-fn font_name(font: &Entry<'_>) -> String {
-    let mut name: String = font.name.chars().take(NAME).collect();
-    if name.len() < font.name.len() {
-        name.push('…');
-    }
-    match font.status {
-        Status::Loading => format!("{name}, loading…"),
-        Status::Ready | Status::Failed => name,
+        Toggle::new(
+            Icon::SkipButtons,
+            "Skip buttons",
+            "Beside the progress bar",
+            settings.skip_buttons,
+            Change::SkipButtons,
+        )
+        .blocked(settings.layout.id != encore_classic::LAYOUT.id, || {
+            format!("Only {} has them", encore_classic::LAYOUT.name)
+        }),
+        Toggle::new(
+            Icon::Cursor,
+            "Mouse cursor",
+            "Off hides it once this window closes",
+            settings.cursor,
+            Change::Cursor,
+        ),
+    ];
+    Section {
+        icon: Icon::Display,
+        title: "On the display",
+        body: Body::Toggles(toggles),
     }
 }
 
-fn fonts(ui: &mut Ui, t: &PanelTheme, settings: &Settings, _: Density) -> Option<Change> {
-    card(ui, t, None, |ui| {
-        heading(ui, t, "Display font");
-        let fonts: Vec<Entry<'_>> = settings.fonts.entries().collect();
-        let mut change = None;
-        wrapping(ui, t, |ui| {
-            for (i, font) in fonts.iter().enumerate() {
-                let usable = font.status != Status::Failed;
-                let name = font_name(font);
-                let mut chip = chip(ui, t, &name, font.selected, usable);
-                if !usable {
-                    let why = format!("{} was not found on this computer", font.name);
-                    chip = chip.on_hover_text(why);
-                } else if !name.starts_with(font.name) {
-                    chip = chip.on_hover_text(font.name);
-                }
-                if chip.clicked() && !font.selected {
-                    change = Some(Change::Font(i));
-                }
-            }
-        });
-        if fonts.len() == 1 {
-            let more = "List more under display_fonts in the config file";
-            ui.label(muted(t, more, small_font(t)));
+/// Draws `sections` one below the other with `gap` between them.
+fn column(ui: &mut Ui, t: &PanelTheme, sections: &[Section], gap: f32) -> Option<Change> {
+    let mut change = None;
+    for (i, section) in sections.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(gap);
         }
-        change
-    })
-}
-
-/// What concerns Encore's window as a whole.
-fn window(ui: &mut Ui, t: &PanelTheme, settings: &Settings, density: Density) -> Option<Change> {
-    card_with(ui, t, RowsAt::Both, None, |ui| {
-        rows(ui, |ui| {
-            let names = THEMES.map(|(_, name)| name);
-            let shown = THEMES
-                .iter()
-                .position(|(of, _)| *of == settings.window_theme);
-            let hint = "For notifications too";
-            let setting = Setting {
-                density,
-                ..Setting::full(Icon::Theme, "Window theme", hint)
-            };
-            let width = segmented_width(ui, t, &names);
-            let segments = setting_row(ui, t, &setting, width, |ui| {
-                segmented(ui, t, &names, shown.unwrap_or(0), true)
-            });
-            let clicked = segments.iter().position(|s| s.clicked());
-            let theme = clicked.filter(|i| Some(*i) != shown);
-            let cursor = Toggle::new(
-                Icon::Cursor,
-                "Mouse cursor",
-                "Off hides it once this window closes",
-                settings.cursor,
-                Change::Cursor,
-            );
-            let cursor = cursor.show(ui, t, density);
-            theme.map(|i| Change::WindowTheme(THEMES[i].0)).or(cursor)
-        })
-    })
+        change = change.or(section.show(ui, t));
+    }
+    change
 }
 
 /// Draws the page in the width that `ui` has and a room `height` high, in `columns` one or two,
@@ -223,21 +267,28 @@ pub fn show(
     height: f32,
     columns: usize,
 ) -> Option<Change> {
-    let density = if height < t.px(FULL) {
-        Density::Compact
-    } else {
-        Density::Full
+    let left = [layouts(settings), fonts(settings)];
+    let right = [themes(settings), picture(settings), on_display(settings)];
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let heights = |ui: &Ui, sections: &[Section], width: f32| -> Vec<f32> {
+        let heights = sections.iter().map(|section| section.height(ui, t, width));
+        heights.collect()
     };
-    ui.spacing_mut().item_spacing.y = t.px(GAP_M);
     if columns == 1 {
-        let parts = [look, fonts, window].map(|part| part(ui, t, settings, density));
-        return parts.into_iter().flatten().next();
+        let width = ui.available_width();
+        let all = [heights(ui, &left, width), heights(ui, &right, width)].concat();
+        let [gap] = section_gaps(t, height, [&all]);
+        let first = column(ui, t, &left, gap);
+        ui.add_space(gap);
+        return first.or(column(ui, t, &right, gap));
     }
-    ui.spacing_mut().item_spacing.x = t.px(GAP_L);
-    ui.columns_const(|[left, right]| {
-        let look = look(left, t, settings, density);
-        let others = [fonts, window].map(|part| part(right, t, settings, density));
-        look.or(others.into_iter().flatten().next())
+    ui.spacing_mut().item_spacing.x = t.px(COLUMN_GAP);
+    ui.columns_const(|[ui_left, ui_right]| {
+        let width = ui_left.available_width();
+        let sizes = [&left[..], &right[..]].map(|part| heights(ui_left, part, width));
+        let gaps = section_gaps(t, height, [&sizes[0], &sizes[1]]);
+        let change = column(ui_left, t, &left, gaps[0]);
+        change.or(column(ui_right, t, &right, gaps[1]))
     })
 }
 
@@ -255,8 +306,17 @@ mod tests {
         let config = Config::from_lookup(|_| None);
         let settings = Settings::new(&config, fonts, TextLook::default());
         let mut icons = Page::ALL.map(Page::icon).to_vec();
-        icons.extend(toggles(&settings).map(|toggle| toggle.setting.icon));
-        icons.extend([Icon::Theme, Icon::Cursor]);
+        let sections = [layouts, super::fonts, themes, picture, on_display];
+        let sections = sections.map(|of| of(&settings));
+        for section in sections {
+            // The page and this section are both about the display.
+            if section.title != "On the display" {
+                icons.push(section.icon);
+            }
+            if let Body::Toggles(toggles) = section.body {
+                icons.extend(toggles.iter().map(|toggle| toggle.setting.icon));
+            }
+        }
         icons.extend([Icon::Fullscreen, Icon::LeaveFullscreen, Icon::Quit]);
         icons.extend([Icon::Play, Icon::Pause, Icon::Previous, Icon::Next]);
         icons.extend([Icon::Shuffle, Icon::Repeat, Icon::Volume, Icon::Muted]);

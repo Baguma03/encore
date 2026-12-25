@@ -956,11 +956,12 @@ impl ExportPanel {
         });
         let mut width = segmented_width(ui, &t, &names);
         if let Some(size) = &size {
-            width += (size.size().x + t.px(GAP_M)).round_ui();
+            width += (size.size().x + t.px(GAP_XL)).round_ui();
         }
         let setting = Setting::compact(Icon::Quality, "Quality");
         setting_row(ui, &t, &setting, width, |ui| {
-            ui.spacing_mut().item_spacing.x = t.px(GAP_M);
+            // The pill of the first word reaches into the gap.
+            ui.spacing_mut().item_spacing.x = t.px(GAP_XL);
             if let Some(size) = size {
                 ui.add(egui::Label::new(size).selectable(false));
             }

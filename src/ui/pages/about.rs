@@ -8,8 +8,9 @@ use super::Env;
 use crate::config::{Config, Source};
 use crate::player::PlayState;
 use crate::ui::kit::{
-    card, colour_logo_size, fact, heading, lead_font, lead_line_font, paint_colour_logo, GAP_L,
-    GAP_M, GAP_S, GAP_XL,
+    beside_icons, colour_logo_size, fact, fact_height, lead_font, lead_line_font,
+    paint_colour_logo, section, section_gaps, section_height, text_width, Icon, COLUMN_GAP, GAP_L,
+    GAP_S, PAGE_PAD,
 };
 use crate::ui::panel_theme::PanelTheme;
 
@@ -18,8 +19,30 @@ const LOGO: f32 = 64.0;
 
 /// A heading and the facts below it, each a label and its value.
 struct Group {
+    icon: Icon,
     title: &'static str,
     facts: Vec<(&'static str, String)>,
+}
+
+impl Group {
+    /// Height of the group in a column `width` wide.
+    fn height(&self, ui: &Ui, t: &PanelTheme, width: f32) -> f32 {
+        let width = text_width(t, width);
+        let facts = self
+            .facts
+            .iter()
+            .map(|(_, value)| fact_height(ui, t, value, width));
+        section_height(t) + facts.sum::<f32>()
+    }
+
+    fn show(&self, ui: &mut Ui, t: &PanelTheme) {
+        section(ui, t, self.icon, self.title);
+        beside_icons(ui, t, |ui| {
+            for (label, value) in &self.facts {
+                fact(ui, t, label, value);
+            }
+        });
+    }
 }
 
 /// The host of `host`, which can have a password in front of it, as in `password@host`.
@@ -110,11 +133,11 @@ fn groups(env: &Env<'_>, window: Vec2, fps: f32) -> [Group; 3] {
     setup.push(("Online lyrics", on_off(config.lyrics_online)));
 
     [
-        ("Window", shown),
-        ("Now playing", playing),
-        ("Setup", setup),
+        (Icon::Window, "Window", shown),
+        (Icon::Song, "Now playing", playing),
+        (Icon::Setup, "Setup", setup),
     ]
-    .map(|(title, facts)| Group { title, facts })
+    .map(|(icon, title, facts)| Group { icon, title, facts })
 }
 
 /// The logo, with the name and the version beside it.
@@ -133,11 +156,11 @@ fn name(ui: &mut Ui, t: &PanelTheme) {
             ui.label(version.color(t.body));
         });
     });
-    ui.add_space(t.px(GAP_XL));
+    ui.add_space(t.px(PAGE_PAD));
 }
 
-/// Draws the page in the width that `ui` has, in `columns` one or two.
-pub fn show(ui: &mut Ui, t: &PanelTheme, env: &Env<'_>, columns: usize) {
+/// Draws the page in the width that `ui` has and a room `height` high, in `columns` one or two.
+pub fn show(ui: &mut Ui, t: &PanelTheme, env: &Env<'_>, height: f32, columns: usize) {
     let window = ui.ctx().content_rect().size();
     // Counts the frames that something else asks for; the page asks for none.
     let fps = ui.input(|i| {
@@ -149,26 +172,31 @@ pub fn show(ui: &mut Ui, t: &PanelTheme, env: &Env<'_>, columns: usize) {
     });
     let [shown, playing, setup] = groups(env, window, fps);
     ui.spacing_mut().item_spacing.y = 0.0;
+    let top = ui.cursor().top();
     name(ui, t);
-    ui.spacing_mut().item_spacing.y = t.px(GAP_M);
-    let draw = |ui: &mut Ui, group: &Group, bottom| {
-        card(ui, t, bottom, |ui| {
-            heading(ui, t, group.title);
-            for (label, value) in &group.facts {
-                fact(ui, t, label, value);
-            }
-        });
-    };
+    let room = height - (ui.cursor().top() - top);
     if columns == 1 {
-        for group in [&shown, &playing, &setup] {
-            draw(ui, group, None);
+        let groups = [shown, playing, setup];
+        let width = ui.available_width();
+        let heights = groups.each_ref().map(|group| group.height(ui, t, width));
+        let [gap] = section_gaps(t, room, [&heights]);
+        for (i, group) in groups.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(gap);
+            }
+            group.show(ui, t);
         }
         return;
     }
-    ui.spacing_mut().item_spacing.x = t.px(GAP_L);
+    ui.spacing_mut().item_spacing.x = t.px(COLUMN_GAP);
     ui.columns_const(|[left, right]| {
-        draw(left, &shown, None);
-        draw(left, &setup, None);
-        draw(right, &playing, Some(left.min_rect().bottom()));
+        let width = left.available_width();
+        let [first, second, other] =
+            [&shown, &setup, &playing].map(|group| group.height(left, t, width));
+        let [gap, _] = section_gaps(t, room, [&[first, second], &[other]]);
+        shown.show(left, t);
+        left.add_space(gap);
+        setup.show(left, t);
+        playing.show(right, t);
     });
 }
