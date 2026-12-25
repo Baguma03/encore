@@ -13,8 +13,7 @@ use egui::{
 };
 
 use super::super::panel_theme::PanelTheme;
-use super::super::scheme::Ink;
-use super::super::widgets::{lerp, paint_seek_bar, seek_input, SeekBarOutput};
+use super::super::widgets::lerp;
 use super::super::{font_bold, font_light, with_alpha};
 use super::surface::crop;
 use super::{
@@ -114,14 +113,6 @@ const KEY_WIDE: f32 = 4.0;
 const KEY_WORD_RISE: f32 = 14.0;
 /// Side of the icon that is beside the name of a low key.
 const KEY_SIDE_ICON: f32 = 17.0;
-/// Side of the icon on a play button, relative to the button's, and the size of the button while
-/// it is pressed.
-const PLAY_ICON: f32 = 0.42;
-const PLAY_PRESSED: f32 = 0.92;
-/// Thickness of a seek bar, which thickens under the pointer, and the room around it that takes
-/// clicks.
-const SEEK_TRACK: f32 = 4.0;
-const SEEK_REACH: Vec2 = Vec2::new(6.0, 16.0);
 /// Size of the icon of a [`BarButton`] under the pointer and while it is pressed, and the radius of
 /// the dot below one that is on and how far below the middle that is.
 const BAR_BUTTON_LIT: f32 = 1.12;
@@ -146,6 +137,8 @@ pub const SMALL_HEIGHT: f32 = 26.0;
 const MAIN_NOTE: f32 = 0.8;
 /// Corner radius of a small cover.
 const COVER_RADIUS: f32 = 8.0;
+/// Side of the magnifier in a field.
+const FIELD_ICON: f32 = 16.0;
 
 fn sense(enabled: bool) -> Sense {
     if enabled {
@@ -190,6 +183,14 @@ impl Touch {
         let light = lerp(self.hover, self.light(t), t.light);
         let pressed = with_alpha(Color32::BLACK, PRESS_DEPTH);
         t.lit_step(light).lerp_to_gamma(pressed, sunk)
+    }
+
+    /// The fill of a control that is softly tinted with the accent, pressed as [`Self::fill`].
+    fn tint(self, t: &PanelTheme) -> Color32 {
+        let sunk = self.press * (1.0 - t.light);
+        let light = lerp(self.hover, self.light(t), t.light);
+        let pressed = with_alpha(Color32::BLACK, PRESS_DEPTH);
+        pill_tint(t, light).lerp_to_gamma(pressed, sunk)
     }
 
     /// How far the accent is lit up: less than 0 when it is pressed.
@@ -554,16 +555,13 @@ pub enum Emphasis {
     /// The panel's main action, filled with the accent.
     Primary,
     Secondary,
-    /// No fill until it is hovered.
-    Quiet,
 }
 
-/// One of a panel's main buttons, with `icon` in front of its text.
+/// One of a panel's main buttons.
 pub fn button(
     ui: &mut Ui,
     t: &PanelTheme,
     emphasis: Emphasis,
-    icon: Option<Icon>,
     text: &str,
     enabled: bool,
 ) -> Response {
@@ -571,18 +569,12 @@ pub fn button(
         ui.painter()
             .layout_no_wrap(text.to_owned(), control_font(t), Color32::PLACEHOLDER);
     let pad = t.px(GAP_L);
-    let lead = icon.map_or(0.0, |_| t.px(ICON) + t.px(GAP_S));
-    let size = Vec2::new(2.0 * pad + lead + galley.size().x, t.px(ACTION_HEIGHT));
+    let size = Vec2::new(2.0 * pad + galley.size().x, t.px(ACTION_HEIGHT));
     let (rect, response) = hit(ui, size, enabled);
     let touch = touch(ui, &response, enabled);
     let painter = ui.painter();
     let radius = t.px(CONTROL_RADIUS);
     let color = match (emphasis, enabled) {
-        (Emphasis::Quiet, true) => {
-            painter.rect_filled(rect, radius, t.layer(glow(0, 14, touch.light(t))));
-            t.heading
-        }
-        (Emphasis::Quiet, false) => t.disabled_text(),
         (_, false) => {
             let fill = t.disabled_fill(emphasis == Emphasis::Primary);
             painter.rect_filled(rect, radius, fill);
@@ -597,12 +589,7 @@ pub fn button(
             t.heading
         }
     };
-    let left = rect.left_center() + Vec2::new(pad, 0.0);
-    if let Some(icon) = icon {
-        let side = Vec2::splat(t.px(ICON));
-        icon.paint(painter, Align2::LEFT_CENTER.anchor_size(left, side), color);
-    }
-    let text = Align2::LEFT_CENTER.anchor_size(left + Vec2::new(lead, 0.0), galley.size());
+    let text = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
     painter.galley(text.min, galley, color);
     ring_focus(ui, t, &response, rect, radius);
     response
@@ -701,8 +688,6 @@ pub struct NavItem<'a> {
     pub label: &'a str,
     /// It is the page that is showing.
     pub on: bool,
-    /// Why the entry cannot be used, or `None` when it can.
-    pub blocked: Option<&'a str>,
     /// Opacity of the label. At 0, with the icon alone, it is a tooltip instead.
     pub names: f32,
     /// [`NAV_HEIGHT`] or [`NAV_LOW`], scaled.
@@ -712,27 +697,22 @@ pub struct NavItem<'a> {
 /// Draws `item` as a row as wide as the sidebar has room for, which is filled only while it is on or
 /// under the pointer.
 pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
-    let enabled = item.blocked.is_none();
     let size = Vec2::new(ui.available_width(), item.height);
-    let (rect, response) = hit(ui, size, enabled);
-    let touch = touch(ui, &response, enabled);
+    let (rect, response) = hit(ui, size, true);
+    let touch = touch(ui, &response, true);
     let on_t = ui
         .ctx()
         .animate_bool_with_time(response.id.with("on"), item.on, EASE);
     let painter = ui.painter();
     let radius = t.px(CONTROL_RADIUS);
-    let color = if enabled {
-        painter.rect_filled(rect, radius, t.layer(glow(0, 14, touch.light(t))));
-        if on_t > 0.0 {
-            let mut painter = painter.clone();
-            painter.multiply_opacity(on_t);
-            fill_accent(&painter, t, rect, radius, touch.accent());
-        }
-        let rest = t.text.lerp_to_gamma(t.heading, touch.hover);
-        rest.lerp_to_gamma(t.on_accent, on_t)
-    } else {
-        t.disabled_text()
-    };
+    painter.rect_filled(rect, radius, t.layer(glow(0, 14, touch.light(t))));
+    if on_t > 0.0 {
+        let mut painter = painter.clone();
+        painter.multiply_opacity(on_t);
+        fill_accent(&painter, t, rect, radius, touch.accent());
+    }
+    let rest = t.text.lerp_to_gamma(t.heading, touch.hover);
+    let color = rest.lerp_to_gamma(t.on_accent, on_t);
     let middle = rect.left_center() + Vec2::new(t.px(NAV_MIDDLE), 0.0);
     let icon = Rect::from_center_size(middle, Vec2::splat(t.px(NAV_ICON)));
     item.icon.paint(painter, icon, color);
@@ -747,11 +727,10 @@ pub fn nav_item(ui: &mut Ui, t: &PanelTheme, item: &NavItem<'_>) -> Response {
         painter.text(at, Align2::LEFT_CENTER, item.label, font, color);
     }
     ring_focus(ui, t, &response, rect, radius);
-    match (item.names <= 0.0, item.blocked) {
-        (false, None) => response,
-        (false, Some(why)) => response.on_hover_text(why),
-        (true, None) => response.on_hover_text(item.label),
-        (true, Some(why)) => response.on_hover_text(format!("{}\n{why}", item.label)),
+    if item.names > 0.0 {
+        response
+    } else {
+        response.on_hover_text(item.label)
     }
 }
 
@@ -890,58 +869,6 @@ pub fn level_slider(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, level: f32) -> 
     let handle = t.px(HANDLE) * lerp(1.0, BAR_BUTTON_LIT, touch.hover);
     painter.circle_filled(Pos2::new(track.center().x, y), handle, t.accent);
     set
-}
-
-/// The round button that plays or, while `playing`, pauses, laid over `rect` and filled with the
-/// accent.
-pub fn play_button(
-    ui: &Ui,
-    t: &PanelTheme,
-    rect: Rect,
-    id: Id,
-    playing: bool,
-    enabled: bool,
-) -> Response {
-    let response = hit_at(ui, rect, id, enabled);
-    let touch = touch(ui, &response, enabled);
-    let side = rect.height() * lerp(1.0, PLAY_PRESSED, touch.press);
-    let disc = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    let painter = ui.painter();
-    let color = if enabled {
-        fill_accent(painter, t, disc, side / 2.0, touch.accent());
-        t.on_accent
-    } else {
-        painter.circle_filled(disc.center(), side / 2.0, t.disabled_fill(true));
-        t.disabled_text()
-    };
-    let icon = if playing { Icon::Pause } else { Icon::Play };
-    let place = Rect::from_center_size(disc.center(), Vec2::splat(side * PLAY_ICON));
-    icon.paint(painter, place, color);
-    ring_focus(ui, t, &response, rect, rect.height() / 2.0);
-    response
-}
-
-/// A seek bar along the middle of `rect`, filled up to `progress`, or to the pointer that drags it.
-pub fn seek_bar(
-    ui: &Ui,
-    t: &PanelTheme,
-    rect: Rect,
-    id: Id,
-    progress: f32,
-    enabled: bool,
-) -> SeekBarOutput {
-    let size = Vec2::new(rect.width(), t.px(SEEK_TRACK));
-    let track = Rect::from_center_size(rect.center(), size);
-    let mut bar = seek_input(ui, id, track, SEEK_REACH * t.scale, progress, enabled);
-    // It stays where it is let go: the progress follows only once the seek is sent.
-    bar.shown = bar.seek.unwrap_or(bar.shown);
-    let ink = Ink {
-        text: if enabled { t.accent } else { t.disabled_text() },
-        soft: t.body,
-        track: t.layer(30),
-    };
-    paint_seek_bar(ui.painter(), track, bar.shown, bar.hover, &ink);
-    bar
 }
 
 /// Paints a small copy of a song's `cover` over the square `rect`, or a note on a quiet square for
@@ -1199,37 +1126,116 @@ pub fn pill(ui: &Ui, t: &PanelTheme, rect: Rect, id: Id, text: &str, on: bool) -
     response
 }
 
-/// A one-line text field of `width`, with `hint` in it while it is empty.
-pub fn field(
+/// A button with round ends over `rect`, softly tinted with the accent.
+pub fn tinted_button(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    id: Id,
+    text: &str,
+    enabled: bool,
+) -> Response {
+    let response = hit_at(ui, rect, id, enabled);
+    let touch = touch(ui, &response, enabled);
+    let painter = ui.painter();
+    let radius = rect.height() / 2.0;
+    let (fill, color) = if enabled {
+        (touch.tint(t), pill_ink(t))
+    } else {
+        (t.disabled_fill(false), t.disabled_text())
+    };
+    painter.rect_filled(rect, radius, fill);
+    let font = control_font(t);
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    ring_focus(ui, t, &response, rect, radius);
+    response
+}
+
+/// The font of a [`text_button`].
+fn text_button_font(t: &PanelTheme, strong: bool) -> FontId {
+    if strong {
+        control_font(t)
+    } else {
+        body_font(t)
+    }
+}
+
+/// Size of a [`text_button`] reading `text`, with [`GAP_S`] on both sides of it.
+pub fn text_button_size(painter: &Painter, t: &PanelTheme, text: &str, strong: bool) -> Vec2 {
+    let font = text_button_font(t, strong);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let width = galley.size().x + 2.0 * t.px(GAP_S);
+    Vec2::new(width, t.px(CONTROL_HEIGHT)).round_ui()
+}
+
+/// A side action over `rect` that is a word alone: bold and in the accent if it is `strong`, or as
+/// quiet as other text.
+pub fn text_button(
+    ui: &Ui,
+    t: &PanelTheme,
+    rect: Rect,
+    id: Id,
+    text: &str,
+    strong: bool,
+    enabled: bool,
+) -> Response {
+    let response = hit_at(ui, rect, id, enabled);
+    let touch = touch(ui, &response, enabled);
+    let color = if enabled {
+        let rest = if strong { t.accent } else { t.text };
+        let lit = rest.lerp_to_gamma(t.heading, touch.hover);
+        lit.lerp_to_gamma(t.body, touch.press)
+    } else {
+        t.disabled_text()
+    };
+    let (painter, font) = (ui.painter(), text_button_font(t, strong));
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    ring_focus(ui, t, &response, rect, t.px(CONTROL_RADIUS));
+    response
+}
+
+/// A one-line text field of `width` for what to search, with round ends, a magnifier, and `hint` in
+/// it while it is empty.
+pub fn search_field(
     ui: &mut Ui,
     t: &PanelTheme,
     id: Id,
     text: &mut String,
     hint: &str,
     width: f32,
+    enabled: bool,
 ) -> Response {
+    let height = t.px(ACTION_HEIGHT);
     let stroke = if ui.memory(|m| m.has_focus(id)) {
-        Stroke::new(t.px(1.5), t.accent)
+        Stroke::new(t.px(FOCUS_STROKE), t.accent)
     } else {
         Stroke::NONE
     };
     let font = body_font(t);
-    TextEdit::singleline(text)
+    let mut inner = margin(t, GAP_L, 0.0);
+    let icon = Vec2::splat(t.px(FIELD_ICON));
+    inner.left += (icon.x + t.px(GAP_S)) as i8;
+    let response = TextEdit::singleline(text)
         .id(id)
+        .interactive(enabled)
         .hint_text(RichText::new(hint).font(font.clone()).color(t.muted))
         .font(font)
         .text_color(t.heading)
         .desired_width(width)
-        .min_size(Vec2::new(width, t.px(ACTION_HEIGHT)))
+        .min_size(Vec2::new(width, height))
         .align(Align2::LEFT_CENTER)
         .frame(
             Frame::new()
                 .fill(t.step)
                 .stroke(stroke)
-                .corner_radius(t.px(CONTROL_RADIUS))
-                .inner_margin(margin(t, GAP_L, 0.0)),
+                .corner_radius(height / 2.0)
+                .inner_margin(inner),
         )
         .show(ui)
         .response
-        .response
+        .response;
+    let at = response.rect.left_center() + Vec2::new(t.px(GAP_L), 0.0);
+    let place = Align2::LEFT_CENTER.anchor_size(at, icon);
+    Icon::Search.paint(ui.painter(), place, t.muted);
+    response
 }

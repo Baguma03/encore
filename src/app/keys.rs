@@ -32,8 +32,6 @@ pub enum Action {
     CancelExport,
     MarkIn,
     MarkOut,
-    OpenLyricsPanel,
-    CloseLyricsPanel,
     /// Opens the app window on its last page, or closes it.
     ToggleWindow,
     /// Opens the app window on this page, or switches to it.
@@ -62,40 +60,34 @@ impl Press {
 /// What is open over the layout when a key is pressed, and what else its action depends on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Open {
-    pub lyrics: bool,
     /// The page that the app window shows, while it is open.
     pub page: Option<Page>,
-    /// The lyrics manager's sync view is open; it takes its own keys, Escape included.
+    /// The Lyrics page shows its sync view, which has keys of its own, Escape included.
     pub syncing: bool,
     /// A text field had the keyboard when the frame began; see [`Keys::typing`].
     pub typing: bool,
-    /// The player has a song, which some pages need.
-    pub song: bool,
 }
 
 impl Open {
-    /// The app window or a dialog lies over the layout, which then gets no clicks.
+    /// The app window lies over the layout, which then gets no clicks.
     pub fn covers(&self) -> bool {
-        self.page.is_some() || self.lyrics
+        self.page.is_some()
     }
 }
 
 /// Maps a key press to its action.
 ///
-/// - Shift matters only for `y`, `u`, `,` and `.`: Shift+Y opens the lyrics manager, `y` alone
-///   toggles the lyrics, Shift+U steps back through the display fonts that `u` cycles forwards, and
-///   Shift+, and Shift+. (`<` and `>`) go to the previous and next track while `,` and `.` alone do
-///   nothing.
+/// - Shift matters only for `y`, `u`, `,` and `.`: Shift+Y opens the Lyrics page, `y` alone toggles
+///   the lyrics, Shift+U steps back through the display fonts that `u` cycles forwards, and Shift+,
+///   and Shift+. (`<` and `>`) go to the previous and next track while `,` and `.` alone do nothing.
 /// - While a text field has the keyboard only F11 acts, so typing never triggers a shortcut; Escape
 ///   then only leaves the field.
-/// - While the lyrics manager is open only closing it and fullscreen work, so keys meant for it
-///   never reach playback. It takes ←, → and P (and Alt with them) for its own seeking and
-///   play/pause, and in its sync view Escape is left to the view, which goes back to the editor.
 /// - While the app window is open Escape closes it, and so does the key of the page it shows. The
 ///   number keys switch to its pages. Every other key acts as it does without the window, but on
-///   the Export page only those of the song and of its marks do: the look of the display is not
-///   that of the clip.
-/// - The keys of a page that is [blocked](Page::blocked) do nothing.
+///   the Export and the Lyrics page only those of the song and of its marks do: they have nothing
+///   to do with the look of the display.
+/// - The Lyrics page takes ←, → and P (and Alt with them) itself, so ← and → do nothing here. In its
+///   sync view only Tab, Shift+Y and F11 are left to the app; Escape goes back to the editor.
 pub fn key_action(press: Press, open: Open) -> Option<Action> {
     let Press { key, shift } = press;
     if key == Key::F11 {
@@ -104,12 +96,8 @@ pub fn key_action(press: Press, open: Open) -> Option<Action> {
     if open.typing {
         return None;
     }
-    if open.lyrics {
-        return match key {
-            Key::Escape if !open.syncing => Some(Action::CloseLyricsPanel),
-            Key::Y if shift => Some(Action::CloseLyricsPanel),
-            _ => None,
-        };
+    if open.syncing && !(key == Key::Tab || (key == Key::Y && shift)) {
+        return None;
     }
     let page = match key {
         Key::Y if shift => Some(Page::Lyrics),
@@ -123,12 +111,9 @@ pub fn key_action(press: Press, open: Open) -> Option<Action> {
     }
     let numbered = open.page.and_then(|_| Page::numbered(key));
     if let Some(page) = page.or(numbered) {
-        return page
-            .blocked(open.song)
-            .is_none()
-            .then_some(page_action(page));
+        return Some(Action::OpenPage(page));
     }
-    if open.page == Some(Page::Export) && !acts_beside_a_clip(key) {
+    if !open.page.is_none_or(|page| acts_on(page, key)) {
         return None;
     }
     Some(match key {
@@ -160,34 +145,31 @@ pub fn key_action(press: Press, open: Open) -> Option<Action> {
     })
 }
 
-/// Whether `key` does on the Export page what it does without the window.
-fn acts_beside_a_clip(key: Key) -> bool {
-    matches!(
-        key,
-        Key::Tab
-            | Key::Escape
-            | Key::Space
-            | Key::ArrowLeft
-            | Key::ArrowRight
-            | Key::Comma
-            | Key::Period
-            | Key::OpenBracket
-            | Key::CloseBracket
-    )
-}
-
-/// What shows `page`: the app window, or the dialog that is there for it.
-fn page_action(page: Page) -> Action {
-    match page {
-        Page::Lyrics => Action::OpenLyricsPanel,
-        page => Action::OpenPage(page),
+/// Whether `key` does on `page` what it does without the window, beside opening pages.
+fn acts_on(page: Page, key: Key) -> bool {
+    match (page, key) {
+        // The Lyrics page seeks itself.
+        (Page::Lyrics, Key::ArrowLeft | Key::ArrowRight) => false,
+        (Page::Export | Page::Lyrics, key) => matches!(
+            key,
+            Key::Tab
+                | Key::Escape
+                | Key::Space
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Comma
+                | Key::Period
+                | Key::OpenBracket
+                | Key::CloseBracket
+        ),
+        _ => true,
     }
 }
 
 /// The action of a choice made in the app window.
 pub fn chosen(choice: Choice) -> Action {
     match choice {
-        Choice::Page(page) => page_action(page),
+        Choice::Page(page) => Action::OpenPage(page),
         Choice::Fullscreen => Action::Fullscreen,
         Choice::Quit => Action::Quit,
         Choice::Playback(command) => Action::Playback(command),
@@ -200,13 +182,13 @@ pub fn chosen(choice: Choice) -> Action {
     }
 }
 
-/// Opens or closes the app window as `action` says. A dialog that opens takes its place, and it
-/// makes room for the display once an export starts.
+/// Opens or closes the app window as `action` says. It makes room for the display once an export
+/// starts.
 pub fn steer(window: &mut AppWindow, action: Action) {
     match action {
         Action::ToggleWindow => window.toggle(),
         Action::OpenPage(page) => window.open(page),
-        Action::CloseWindow | Action::OpenLyricsPanel | Action::Export => window.close(),
+        Action::CloseWindow | Action::Export => window.close(),
         _ => {}
     }
 }
@@ -329,16 +311,14 @@ fn presses(events: &[Event]) -> Vec<Press> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::lyrics_panel;
+    use crate::ui::pages::lyrics::{playback_key, sync_key, PlaybackKey};
     use crate::ui::pages::shortcuts::{Input, SHORTCUTS as LISTED};
 
-    /// Nothing is open, and a song is playing.
+    /// Nothing is open.
     const NONE: Open = Open {
-        lyrics: false,
         page: None,
         syncing: false,
         typing: false,
-        song: true,
     };
     const ABOUT: Open = Open {
         page: Some(Page::About),
@@ -361,55 +341,16 @@ mod tests {
         ..NONE
     };
     const LYRICS: Open = Open {
-        lyrics: true,
+        page: Some(Page::Lyrics),
         ..NONE
     };
-
-    /// The pages that are not dialogs.
-    const OWN_PAGES: [Page; 5] = [
-        Page::Home,
-        Page::Display,
-        Page::Export,
-        Page::Shortcuts,
-        Page::About,
-    ];
+    const SYNCING: Open = Open {
+        syncing: true,
+        ..LYRICS
+    };
 
     fn act(key: Key, open: Open) -> Option<Action> {
         key_action(Press::key(key), open)
-    }
-
-    #[test]
-    fn the_lyrics_manager_blocks_app_keys() {
-        for key in [
-            Key::Space,
-            Key::ArrowLeft,
-            Key::ArrowRight,
-            Key::Q,
-            Key::L,
-            Key::H,
-            Key::Y,
-            Key::T,
-            Key::B,
-            Key::A,
-            Key::K,
-            Key::S,
-            Key::J,
-            Key::O,
-            Key::U,
-            Key::D,
-            Key::C,
-            Key::F,
-            Key::OpenBracket,
-            Key::CloseBracket,
-        ] {
-            assert_eq!(act(key, LYRICS), None, "{key:?}");
-            assert!(act(key, NONE).is_some(), "{key:?}");
-        }
-        for key in [Key::Comma, Key::Period] {
-            let press = Press::shift(key);
-            assert_eq!(key_action(press, LYRICS), None, "{key:?}");
-            assert!(key_action(press, NONE).is_some(), "{key:?}");
-        }
     }
 
     #[test]
@@ -495,33 +436,29 @@ mod tests {
             key_action(shift_u, SHORTCUTS),
             Some(Action::Set(Change::PreviousFont))
         );
-        // The dialog and the Export page keep it from the layout, and typing never triggers it.
+        // The Export and the Lyrics page keep it from the layout, and typing never triggers it.
         let typing = Open {
             typing: true,
-            ..LYRICS
+            ..DISPLAY
         };
-        let syncing = Open {
-            syncing: true,
-            ..LYRICS
-        };
-        for open in [EXPORT, LYRICS, typing, syncing] {
+        for open in [EXPORT, LYRICS, typing, SYNCING] {
             assert_eq!(act(Key::U, open), None, "{open:?}");
             assert_eq!(key_action(shift_u, open), None, "{open:?}");
         }
     }
 
     #[test]
-    fn shift_y_opens_the_lyrics_manager_and_y_toggles_lyrics() {
+    fn shift_y_opens_the_lyrics_page_and_y_toggles_lyrics() {
         let shift_y = Press::shift(Key::Y);
         assert_eq!(act(Key::Y, NONE), Some(Action::Set(Change::Lyrics)));
-        assert_eq!(key_action(shift_y, NONE), Some(Action::OpenLyricsPanel));
-        assert_eq!(
-            key_action(shift_y, SHORTCUTS),
-            Some(Action::OpenLyricsPanel)
-        );
-        assert_eq!(key_action(shift_y, EXPORT), Some(Action::OpenLyricsPanel));
-        assert_eq!(key_action(shift_y, LYRICS), Some(Action::CloseLyricsPanel));
-        assert_eq!(act(Key::Y, LYRICS), None);
+        for open in [NONE, SHORTCUTS, EXPORT] {
+            let action = key_action(shift_y, open);
+            assert_eq!(action, Some(Action::OpenPage(Page::Lyrics)), "{open:?}");
+        }
+        for open in [LYRICS, SYNCING] {
+            assert_eq!(key_action(shift_y, open), Some(Action::CloseWindow));
+            assert_eq!(act(Key::Y, open), None);
+        }
         // Shift does not matter for the other letters.
         assert_eq!(
             key_action(Press::shift(Key::L), NONE),
@@ -534,84 +471,35 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_manager_keys() {
-        assert_eq!(act(Key::Escape, LYRICS), Some(Action::CloseLyricsPanel));
-        assert_eq!(act(Key::F11, LYRICS), Some(Action::Fullscreen));
-        assert_eq!(act(Key::E, LYRICS), None);
-        assert_eq!(act(Key::Questionmark, LYRICS), None);
-        // Typing in a text field triggers nothing but fullscreen, not even Escape or Shift+Y.
-        let typing = Open {
-            typing: true,
-            ..LYRICS
-        };
-        for key in [Key::Escape, Key::Space, Key::Q, Key::E, Key::Y] {
-            assert_eq!(act(key, typing), None, "{key:?}");
-        }
-        assert_eq!(act(Key::F11, typing), Some(Action::Fullscreen));
-        assert_eq!(key_action(Press::shift(Key::Y), typing), None);
-    }
-
-    #[test]
-    fn lyrics_manager_takes_its_playback_keys() {
-        use lyrics_panel::{playback_key, PlaybackKey};
-        let typing = Open {
-            typing: true,
-            ..LYRICS
-        };
-        // Neither the app's seeking nor its play / pause act while the panel is open; the
-        // panel seeks and plays or pauses instead.
+    fn the_lyrics_page_takes_its_playback_keys() {
+        // Neither the app's seeking nor its play / pause act on the page, which seeks and plays or
+        // pauses instead.
         for key in [Key::ArrowLeft, Key::ArrowRight, Key::P] {
-            assert_eq!(act(key, LYRICS), None, "{key:?}");
-            assert_eq!(act(key, typing), None, "{key:?}");
-            assert!(
-                playback_key(key, Modifiers::NONE, false).is_some(),
-                "{key:?}"
-            );
-            assert!(playback_key(key, Modifiers::ALT, true).is_some(), "{key:?}");
+            for typing in [false, true] {
+                assert_eq!(act(key, Open { typing, ..LYRICS }), None, "{key:?}");
+                assert!(playback_key(key, Modifiers::ALT, typing).is_some());
+            }
+            assert!(playback_key(key, Modifiers::NONE, false).is_some());
             assert_eq!(playback_key(key, Modifiers::NONE, true), None, "{key:?}");
         }
-        assert_eq!(
-            playback_key(Key::P, Modifiers::NONE, false),
-            Some(PlaybackKey::TogglePause)
-        );
-        assert_eq!(act(Key::Escape, LYRICS), Some(Action::CloseLyricsPanel));
-        assert_eq!(act(Key::F11, LYRICS), Some(Action::Fullscreen));
-        assert_eq!(
-            key_action(Press::shift(Key::Y), LYRICS),
-            Some(Action::CloseLyricsPanel)
-        );
+        let pause = playback_key(Key::P, Modifiers::NONE, false);
+        assert_eq!(pause, Some(PlaybackKey::TogglePause));
     }
 
     #[test]
-    fn sync_view_keeps_its_keys() {
-        let syncing = Open {
-            syncing: true,
-            ..LYRICS
-        };
-        // The view's own keys, Escape included, reach no app action.
-        for key in [
-            Key::Space,
-            Key::Enter,
-            Key::Backspace,
-            Key::ArrowLeft,
-            Key::ArrowRight,
-            Key::ArrowUp,
-            Key::ArrowDown,
-            Key::J,
-            Key::K,
-            Key::P,
-            Key::G,
-            Key::Escape,
-        ] {
-            assert_eq!(act(key, syncing), None, "{key:?}");
-            assert!(lyrics_panel::sync_key(key).is_some(), "{key:?}");
+    fn the_sync_view_keeps_its_keys() {
+        let ours = [
+            (Press::key(Key::F11), Action::Fullscreen),
+            (Press::shift(Key::F11), Action::Fullscreen),
+            (Press::key(Key::Tab), Action::ToggleWindow),
+            (Press::shift(Key::Y), Action::CloseWindow),
+        ];
+        assert_only(SYNCING, &ours);
+        // None acts twice.
+        for (press, _) in ours {
+            assert_eq!(sync_key(press.key), None, "{press:?}");
         }
-        assert_eq!(act(Key::F11, syncing), Some(Action::Fullscreen));
-        assert_eq!(
-            key_action(Press::shift(Key::Y), syncing),
-            Some(Action::CloseLyricsPanel)
-        );
-        assert_eq!(lyrics_panel::sync_key(Key::Q), None);
+        assert!(sync_key(Key::Escape).is_some());
     }
 
     #[test]
@@ -634,8 +522,6 @@ mod tests {
         assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
         assert_eq!(press(Key::Num5), Some(Page::Shortcuts));
         assert_eq!(press(Key::Escape), None);
-        // The dialog keeps it to itself.
-        assert_eq!(act(Key::Questionmark, LYRICS), None);
     }
 
     #[test]
@@ -680,7 +566,9 @@ mod tests {
         let inputs: Vec<Input> = LISTED.iter().flat_map(|sc| sc.inputs).copied().collect();
         let states = [NONE, SHORTCUTS, EXPORT, LYRICS, ABOUT];
         for &key in Key::ALL {
-            let mapped = states.iter().any(|&open| act(key, open).is_some());
+            // The Lyrics page takes some itself.
+            let own = playback_key(key, Modifiers::NONE, false).is_some();
+            let mapped = own || states.iter().any(|&open| act(key, open).is_some());
             assert_eq!(mapped, inputs.contains(&Input::Key(key)), "{key:?}");
             // A Shift combination is listed when it does something other than the key alone.
             let shifted = states
@@ -693,19 +581,6 @@ mod tests {
             );
         }
     }
-
-    const DIGITS: [Key; 10] = [
-        Key::Num0,
-        Key::Num1,
-        Key::Num2,
-        Key::Num3,
-        Key::Num4,
-        Key::Num5,
-        Key::Num6,
-        Key::Num7,
-        Key::Num8,
-        Key::Num9,
-    ];
 
     /// Every key that acts without a window, with and without Shift, but `d`, Escape and those of
     /// the pages.
@@ -752,6 +627,13 @@ mod tests {
             .collect()
     }
 
+    /// Those of them that the Lyrics page leaves to the app.
+    fn beside_lyrics() -> Vec<(Press, Action)> {
+        let seeks = |action: &Action| matches!(action, Action::SeekBack | Action::SeekForward);
+        let keys = beside_a_clip().into_iter();
+        keys.filter(|(_, action)| !seeks(action)).collect()
+    }
+
     /// Checks what every key does while `open`: what [`ANYWHERE`] and `own` say, and nothing else.
     fn assert_keys(open: Open, own: &[(Press, Action)]) {
         assert_only(open, &[&ANYWHERE[..], own].concat());
@@ -779,7 +661,7 @@ mod tests {
     fn keys_with_the_window_closed() {
         let own = [
             (Press::key(Key::Escape), Action::Quit),
-            (Press::shift(Key::Y), Action::OpenLyricsPanel),
+            (Press::shift(Key::Y), Action::OpenPage(Page::Lyrics)),
             (Press::key(Key::E), Action::OpenPage(Page::Export)),
             (
                 Press::key(Key::Questionmark),
@@ -791,47 +673,51 @@ mod tests {
     }
 
     #[test]
-    fn keys_with_the_window_on_a_page_of_its_own() {
+    fn keys_with_the_window_on_each_page() {
         for (open, page) in [
             (HOME, Page::Home),
             (DISPLAY, Page::Display),
+            (LYRICS, Page::Lyrics),
             (EXPORT, Page::Export),
             (SHORTCUTS, Page::Shortcuts),
             (ABOUT, Page::About),
         ] {
-            let key = |key, of| {
+            let press = |press, of| {
                 let action = if of == page {
                     Action::CloseWindow
                 } else {
                     Action::OpenPage(of)
                 };
-                (Press::key(key), action)
+                (press, action)
             };
+            let key = |key, of| press(Press::key(key), of);
             let own = [
                 (Press::key(Key::Escape), Action::CloseWindow),
-                (Press::shift(Key::Y), Action::OpenLyricsPanel),
+                press(Press::shift(Key::Y), Page::Lyrics),
                 key(Key::E, Page::Export),
                 key(Key::Questionmark, Page::Shortcuts),
                 key(Key::D, Page::About),
                 (Press::key(Key::Num1), Action::OpenPage(Page::Home)),
                 (Press::key(Key::Num2), Action::OpenPage(Page::Display)),
-                (Press::key(Key::Num3), Action::OpenLyricsPanel),
+                (Press::key(Key::Num3), Action::OpenPage(Page::Lyrics)),
                 (Press::key(Key::Num4), Action::OpenPage(Page::Export)),
                 (Press::key(Key::Num5), Action::OpenPage(Page::Shortcuts)),
                 (Press::key(Key::Num6), Action::OpenPage(Page::About)),
             ];
             // This also covers `p` and the numbers without a page.
-            if page == Page::Export {
-                assert_only(open, &[&beside_a_clip()[..], &own].concat());
-            } else {
-                assert_keys(open, &own);
+            match page {
+                Page::Export => assert_only(open, &[&beside_a_clip()[..], &own].concat()),
+                Page::Lyrics => assert_only(open, &[&beside_lyrics()[..], &own].concat()),
+                _ => assert_keys(open, &own),
             }
         }
     }
 
     #[test]
     fn only_fullscreen_acts_while_typing() {
-        for open in [NONE, HOME, DISPLAY, SHORTCUTS, EXPORT, LYRICS, ABOUT] {
+        for open in [
+            NONE, HOME, DISPLAY, SHORTCUTS, EXPORT, LYRICS, ABOUT, SYNCING,
+        ] {
             let typing = Open {
                 typing: true,
                 ..open
@@ -846,38 +732,6 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_the_numbers_do_nothing_while_a_dialog_is_open() {
-        let syncing = Open {
-            syncing: true,
-            ..LYRICS
-        };
-        for open in [LYRICS, syncing] {
-            for key in DIGITS.into_iter().chain([Key::Tab]) {
-                assert_eq!(act(key, open), None, "{key:?} {open:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn pages_that_need_a_song_do_nothing_without_one() {
-        for open in [NONE, HOME, DISPLAY, EXPORT, ABOUT, SHORTCUTS] {
-            let open = Open {
-                song: false,
-                ..open
-            };
-            assert_eq!(key_action(Press::shift(Key::Y), open), None);
-            assert_eq!(act(Key::Num3, open), None);
-            // A clip that is kept can be exported without one.
-            assert!(act(Key::E, open).is_some());
-            assert!(act(Key::Questionmark, open).is_some());
-            assert!(act(Key::D, open).is_some());
-            for key in [Key::Num1, Key::Num2, Key::Num4] {
-                assert_eq!(act(key, open).is_some(), open.page.is_some(), "{key:?}");
-            }
-        }
-    }
-
-    #[test]
     fn every_listed_key_acts() {
         let states = [NONE, SHORTCUTS, EXPORT, LYRICS, ABOUT];
         for input in LISTED.iter().flat_map(|sc| sc.inputs) {
@@ -886,23 +740,9 @@ mod tests {
                 Input::Shift(key) => Press::shift(key),
                 Input::Click => continue,
             };
-            let acts = states.iter().any(|&open| key_action(press, open).is_some());
+            let own = playback_key(press.key, Modifiers::NONE, false).is_some();
+            let acts = own || states.iter().any(|&open| key_action(press, open).is_some());
             assert!(acts, "{press:?}");
-        }
-    }
-
-    #[test]
-    fn a_dialog_takes_the_place_of_the_window() {
-        let action = Action::OpenLyricsPanel;
-        assert_eq!(chosen(Choice::Page(Page::Lyrics)), action);
-        for before in OWN_PAGES {
-            let mut window = AppWindow::default();
-            window.open(before);
-            steer(&mut window, action);
-            assert_eq!(window.page(), None);
-            // Tab goes back to the page before, not to the dialog.
-            steer(&mut window, Action::ToggleWindow);
-            assert_eq!(window.page(), Some(before));
         }
     }
 
@@ -917,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_and_the_dialogs_cover_the_layout() {
+    fn the_window_covers_the_layout() {
         for open in [HOME, DISPLAY, ABOUT, SHORTCUTS, EXPORT, LYRICS] {
             assert!(open.covers(), "{open:?}");
         }
@@ -927,7 +767,7 @@ mod tests {
     #[test]
     fn choices_open_pages_and_steer_encores_window() {
         let mut window = AppWindow::default();
-        for page in OWN_PAGES {
+        for page in Page::ALL {
             for _ in 0..2 {
                 // Choosing the page that is showing leaves it open.
                 steer(&mut window, chosen(Choice::Page(page)));

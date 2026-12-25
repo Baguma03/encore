@@ -11,7 +11,6 @@ pub mod handwritten;
 pub mod icons;
 pub mod kit;
 pub mod lyrics_column;
-pub mod lyrics_panel;
 pub mod notes;
 pub mod pages;
 pub mod panel_theme;

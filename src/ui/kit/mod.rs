@@ -93,8 +93,6 @@ pub const WELL_REACH: f32 = 20.0;
 const WELL_RADIUS: f32 = 18.0;
 const WELL_FADE: f32 = 56.0;
 
-/// Room between the edge of a list or text box and its contents.
-const WELL_PAD: f32 = 4.0;
 /// Width of the labels of facts, with the room after them, and the room above and below a fact.
 const FACT_LABEL: f32 = 124.0;
 const FACT_PAD: f32 = 6.0;
@@ -240,48 +238,17 @@ pub fn margin(t: &PanelTheme, x: f32, y: f32) -> Margin {
     Margin::from(Vec2::new(t.px(x), t.px(y)))
 }
 
-/// Room between the edge of a dialog and its contents.
-pub fn window_margin(t: &PanelTheme) -> Margin {
-    margin(t, GAP_XL, GAP_XL)
-}
-
-/// A dialog's `contents` on its base, made of `material`.
-pub fn window<R>(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    material: &Material<'_>,
-    contents: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let under = ui.painter().add(Shape::Noop);
-    let frame = Frame::new().inner_margin(window_margin(t));
-    let shown = frame.show(ui, contents);
-    let base = material.base(ui.ctx(), t, shown.response.rect, WINDOW_RADIUS);
-    ui.painter().set(under, base);
-    shown.inner
-}
-
 /// Room between the edge of a card and its contents.
 pub fn card_inset(t: &PanelTheme) -> f32 {
     margin(t, GAP_L, GAP_L).topf()
 }
 
-/// A raised rounded box for one group of a dialog. With `bottom`, it reaches down at least that
-/// far.
-pub fn card<R>(
-    ui: &mut Ui,
-    t: &PanelTheme,
-    bottom: Option<f32>,
-    contents: impl FnOnce(&mut Ui) -> R,
-) -> R {
+/// A raised rounded box for a group of controls.
+pub fn card<R>(ui: &mut Ui, t: &PanelTheme, contents: impl FnOnce(&mut Ui) -> R) -> R {
     let under = ui.painter().add(Shape::Noop);
     let margin = margin(t, GAP_L, GAP_L);
     let shown = Frame::new().inner_margin(margin).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        if let Some(bottom) = bottom {
-            // Nothing to fill when the card starts below that.
-            let room = bottom - margin.bottomf() - ui.max_rect().top();
-            ui.set_min_height(room.max(0.0));
-        }
         ui.spacing_mut().item_spacing.y = t.px(GAP_M);
         contents(ui)
     });
@@ -355,18 +322,9 @@ pub fn text_width(t: &PanelTheme, width: f32) -> f32 {
     width - label_inset(t)
 }
 
-/// The frame of a list or a text box, a faint step lighter than what it lies on.
-pub fn well(t: &PanelTheme) -> Frame {
-    Frame::new()
-        .fill(t.step)
-        .corner_radius(t.px(CONTROL_RADIUS))
-        .inner_margin(margin(t, WELL_PAD, WELL_PAD))
-}
-
-/// Paints a [`well`] over `rect`, for what is drawn by hand.
+/// Paints a small inset area over `rect`, a faint step lighter than what it lies on.
 pub fn fill_well(painter: &Painter, t: &PanelTheme, rect: Rect) {
-    let well = well(t);
-    painter.add(well.paint(rect - well.inner_margin));
+    painter.rect_filled(rect, t.px(CONTROL_RADIUS), t.step);
 }
 
 /// The one inset area that a page may have, for a song's lines: `contents` over `rect`, a faint
@@ -533,7 +491,7 @@ pub fn empty_state(
     let place = Rect::from_x_y_ranges(rect.x_range(), top..=top + t.px(ACTION_HEIGHT));
     let layout = Layout::top_down(Align::Center);
     let mut ui = ui.new_child(UiBuilder::new().max_rect(place).layout(layout));
-    button(&mut ui, t, Emphasis::Secondary, None, action, true).clicked()
+    button(&mut ui, t, Emphasis::Secondary, action, true).clicked()
 }
 
 /// How much room the row of a setting takes.
@@ -819,12 +777,11 @@ mod tests {
     const PLACE: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(60.0, 40.0));
 
     /// An entry of a sidebar with its label.
-    fn nav(ui: &mut Ui, t: &PanelTheme, on: bool, enabled: bool) -> Response {
+    fn nav(ui: &mut Ui, t: &PanelTheme, on: bool) -> Response {
         let item = NavItem {
             icon: Icon::About,
             label: "Right",
             on,
-            blocked: (!enabled).then_some("Why"),
             names: 1.0,
             height: NAV_HEIGHT,
         };
@@ -837,14 +794,33 @@ mod tests {
             |ui, t| drop(chip(ui, t, "Right", true, false)),
             |ui, t| drop(chip(ui, t, "Right", false, false)),
             |ui, t| drop(segmented(ui, t, &["Left", "Right"], 1, false)),
-            |ui, t| drop(button(ui, t, Emphasis::Primary, None, "Save", false)),
-            |ui, t| drop(button(ui, t, Emphasis::Secondary, None, "Search", false)),
-            |ui, t| drop(button(ui, t, Emphasis::Quiet, None, "Add", false)),
+            |ui, t| drop(button(ui, t, Emphasis::Primary, "Save", false)),
+            |ui, t| drop(button(ui, t, Emphasis::Secondary, "Search", false)),
+            |ui, t| {
+                drop(tinted_button(
+                    ui,
+                    t,
+                    PLACE,
+                    Id::unique("tinted"),
+                    "Sync",
+                    false,
+                ))
+            },
+            |ui, t| {
+                drop(text_button(
+                    ui,
+                    t,
+                    PLACE,
+                    Id::unique("text"),
+                    "Copy",
+                    true,
+                    false,
+                ))
+            },
             |ui, t| {
                 let setting = Setting::full(Icon::Motion, "Motion", "Hint");
                 switch_row(ui, t, &setting.blocked(Some("Why")), true);
             },
-            |ui, t| drop(nav(ui, t, false, false)),
         ];
         for t in looks() {
             for (i, draw) in controls.into_iter().enumerate() {
@@ -1011,11 +987,20 @@ mod tests {
         let controls: [Draw; 7] = [
             |ui, t| drop(chip(ui, t, "Right", true, true)),
             |ui, t| drop(chip(ui, t, "Right", false, true)),
-            |ui, t| drop(button(ui, t, Emphasis::Secondary, None, "Right", true)),
-            |ui, t| drop(button(ui, t, Emphasis::Quiet, None, "Right", true)),
+            |ui, t| drop(button(ui, t, Emphasis::Secondary, "Right", true)),
+            |ui, t| {
+                drop(tinted_button(
+                    ui,
+                    t,
+                    PLACE,
+                    Id::unique("tinted"),
+                    "Right",
+                    true,
+                ))
+            },
             |ui, t| drop(segmented(ui, t, &["Right", "Left"], 1, true)),
             |ui, t| drop(segmented(ui, t, &["Right", "Left"], 0, true)),
-            |ui, t| drop(nav(ui, t, false, true)),
+            |ui, t| drop(nav(ui, t, false)),
         ];
         let pos = Pos2::new(30.0, 15.0);
         let hovered = vec![Event::PointerMoved(pos)];
@@ -1045,9 +1030,9 @@ mod tests {
     fn the_accent_is_lighter_under_the_pointer_and_darker_pressed() {
         let controls: [Draw; 5] = [
             |ui, t| drop(chip(ui, t, "Right", true, true)),
-            |ui, t| drop(button(ui, t, Emphasis::Primary, None, "Right", true)),
+            |ui, t| drop(button(ui, t, Emphasis::Primary, "Right", true)),
             |ui, t| drop(main_button(ui, t, "Right", Some("Note"), true)),
-            |ui, t| drop(nav(ui, t, true, true)),
+            |ui, t| drop(nav(ui, t, true)),
             |ui, t| {
                 switch_row(
                     ui,
@@ -1120,13 +1105,13 @@ mod tests {
                     let setting = Setting::on_page(Icon::Motion, "Motion", "Hint").blocked(blocked);
                     switch_row(ui, &t, &setting, true)
                 }),
-                takes_click(|ui| button(ui, &t, Emphasis::Primary, None, "Save", enabled)),
+                takes_click(|ui| button(ui, &t, Emphasis::Primary, "Save", enabled)),
                 takes_click(|ui| icon_button(ui, &t, place, id, Icon::Cross, false, enabled)),
                 takes_click(|ui| nudge(ui, &t, place, id, Icon::Plus, enabled)),
                 takes_click(|ui| main_button(ui, &t, "Export", None, enabled)),
                 takes_click(|ui| small_button(ui, &t, place, id, "Cancel", enabled)),
-                takes_click(|ui| nav(ui, &t, false, enabled)),
-                takes_click(|ui| play_button(ui, &t, place, id, true, enabled)),
+                takes_click(|ui| tinted_button(ui, &t, place, id, "Sync", enabled)),
+                takes_click(|ui| text_button(ui, &t, place, id, "Copy", true, enabled)),
                 takes_click(|ui| {
                     let button = BarButton {
                         icon: Icon::Next,

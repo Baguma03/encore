@@ -142,8 +142,16 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shortcut(
         &[K(Key::ArrowLeft), K(Key::ArrowRight)],
         &[
-            on(Icon::SeekBack, "−5 s", "goes back 5 seconds"),
-            on(Icon::SeekForward, "+5 s", "goes forward 5 seconds"),
+            on(
+                Icon::SeekBack,
+                "−5 s",
+                "goes back 5 seconds, or 3 while lyrics are synced",
+            ),
+            on(
+                Icon::SeekForward,
+                "+5 s",
+                "goes forward 5 seconds, or 3 while lyrics are synced",
+            ),
         ],
         "Seek back / forward 5 s",
         Playback,
@@ -252,8 +260,18 @@ pub const SHORTCUTS: &[Shortcut] = &[
     ),
     shortcut(
         &[Shift(Key::Y)],
-        &[second("opens the lyrics page")],
-        "Lyrics manager",
+        &[second("opens the Lyrics page")],
+        "Lyrics page",
+        Lyrics,
+    ),
+    shortcut(
+        &[K(Key::P)],
+        &[on(
+            Icon::Play,
+            "Pause",
+            "plays or pauses the song on the Lyrics page",
+        )],
+        "Play / pause on the Lyrics page",
         Lyrics,
     ),
     shortcut(
@@ -789,11 +807,12 @@ mod tests {
         );
         is(
             "Y",
-            "Y turns the lyrics on or off, with Shift it opens the lyrics page",
+            "Y turns the lyrics on or off, with Shift it opens the Lyrics page",
         );
         is("T", "T shows or hides the date and clock");
         is("<", "< goes to the previous song");
-        is("←", "← goes back 5 seconds");
+        is("←", "← goes back 5 seconds, or 3 while lyrics are synced");
+        is("P", "P plays or pauses the song on the Lyrics page");
         is("4", "4 switches to the Export page");
         assert_eq!(line("W"), None);
         assert_eq!(line("Ctrl"), None);
@@ -802,7 +821,7 @@ mod tests {
     #[test]
     fn at_rest_the_line_has_the_uses_with_shift() {
         let font = "U goes back one font";
-        let page = "Y opens the lyrics page";
+        let page = "Y opens the Lyrics page";
         assert_eq!(note(None), format!("With Shift: {font}, {page}"));
         assert_eq!(note(Some(Display)), format!("With Shift: {font}"));
         assert_eq!(note(Some(Lyrics)), format!("With Shift: {page}"));

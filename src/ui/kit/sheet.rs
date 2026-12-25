@@ -53,12 +53,11 @@ struct Cell {
 type Draw = fn(&mut Ui, &PanelTheme, egui::Id, bool) -> Response;
 
 /// An entry of a sidebar, `showing` or not.
-fn nav(ui: &mut Ui, t: &PanelTheme, showing: bool, on: bool) -> Response {
+fn nav(ui: &mut Ui, t: &PanelTheme, showing: bool) -> Response {
     let item = NavItem {
         icon: Icon::Shortcuts,
         label: "Shortcuts",
         on: showing,
-        blocked: (!on).then_some("Why"),
         names: 1.0,
         height: t.px(NAV_HEIGHT),
     };
@@ -82,6 +81,13 @@ fn group(ui: &mut Ui, t: &PanelTheme, id: egui::Id, on: bool) -> Response {
     let width = pill_width(ui.painter(), t, "Playback");
     let place = ui.allocate_space(Vec2::new(width, t.px(PILL_HEIGHT))).1;
     pill(ui, t, place, id, "Playback", on)
+}
+
+/// A side action that is a word alone.
+fn word(ui: &mut Ui, t: &PanelTheme, id: egui::Id, strong: bool, on: bool) -> Response {
+    let size = text_button_size(ui.painter(), t, "Insert time", strong);
+    let place = ui.allocate_space(size).1;
+    text_button(ui, t, place, id, "Insert time", strong, on)
 }
 
 /// A key of a drawn keyboard, which has no use when it is off.
@@ -115,17 +121,14 @@ const CONTROLS: [(&str, Draw); 31] = [
         segmented(ui, t, &OPTIONS, 1, on).swap_remove(1)
     }),
     ("Primary", |ui, t, _, on| {
-        button(ui, t, Emphasis::Primary, None, "Export", on)
+        button(ui, t, Emphasis::Primary, "Export", on)
     }),
     ("Secondary", |ui, t, _, on| {
-        button(ui, t, Emphasis::Secondary, None, "Cancel", on)
-    }),
-    ("Quiet", |ui, t, _, on| {
-        button(ui, t, Emphasis::Quiet, Some(Icon::Plus), "Add LRC file", on)
+        button(ui, t, Emphasis::Secondary, "Cancel", on)
     }),
     ("Icon button", |ui, t, id, on| {
         let place = square(ui, t);
-        icon_button(ui, t, place, id, Icon::Copy, false, on)
+        icon_button(ui, t, place, id, Icon::Cross, false, on)
     }),
     ("Icon button, open", |ui, t, id, on| {
         let place = square(ui, t);
@@ -134,16 +137,6 @@ const CONTROLS: [(&str, Draw); 31] = [
     ("Nudge", |ui, t, id, on| {
         let place = square(ui, t);
         nudge(ui, t, place, id, Icon::Plus, on)
-    }),
-    ("Play", |ui, t, id, on| {
-        let place = square(ui, t);
-        play_button(ui, t, place, id, false, on)
-    }),
-    ("Seek bar", |ui, t, id, on| {
-        let size = Vec2::new(200.0, CONTROL_HEIGHT) * t.scale;
-        let place = ui.allocate_space(size).1;
-        seek_bar(ui, t, place, id, 0.4, on);
-        ui.ctx().read_response(id).expect("seek bar")
     }),
     ("Bar button", |ui, t, id, on| bar(ui, t, id, false, on)),
     ("Bar button, on", |ui, t, id, on| bar(ui, t, id, true, on)),
@@ -167,10 +160,12 @@ const CONTROLS: [(&str, Draw); 31] = [
         floating_button(ui, t, place, id, Icon::Menu)
     }),
     ("Field, empty", |ui, t, id, _| {
-        field(ui, t, id, &mut String::new(), "Artist and title", 200.0)
+        let hint = "Artist and title";
+        search_field(ui, t, id, &mut String::new(), hint, 200.0, true)
     }),
     ("Field", |ui, t, id, _| {
-        field(ui, t, id, &mut "Lanterns".to_owned(), "", 200.0)
+        let text = &mut "Lanterns".to_owned();
+        search_field(ui, t, id, text, "", 200.0, true)
     }),
     ("Pill", |ui, t, id, _| group(ui, t, id, false)),
     ("Pill, on", |ui, t, id, _| group(ui, t, id, true)),
@@ -180,8 +175,8 @@ const CONTROLS: [(&str, Draw); 31] = [
     ("Key, small", |ui, t, id, on| {
         key(ui, t, id, KeyForm::Icon, Vec2::new(42.0, 46.0), on)
     }),
-    ("Page", |ui, t, _, on| nav(ui, t, false, on)),
-    ("Page, showing", |ui, t, _, on| nav(ui, t, true, on)),
+    ("Page", |ui, t, _, _| nav(ui, t, false)),
+    ("Page, showing", |ui, t, _, _| nav(ui, t, true)),
     ("Main button", |ui, t, _, on| {
         main_button(ui, t, "Export 2 clips", Some("about 7.2 MB"), on)
     }),
@@ -189,6 +184,15 @@ const CONTROLS: [(&str, Draw); 31] = [
         let size = small_button_size(ui.painter(), t, "Set to now");
         let place = ui.allocate_space(size).1;
         small_button(ui, t, place, id, "Set to now", on)
+    }),
+    ("Tinted button", |ui, t, id, on| {
+        let width = pill_width(ui.painter(), t, "Search");
+        let place = ui.allocate_space(Vec2::new(width, t.px(ACTION_HEIGHT))).1;
+        tinted_button(ui, t, place, id, "Search", on)
+    }),
+    ("Text button", |ui, t, id, on| word(ui, t, id, false, on)),
+    ("Text button, strong", |ui, t, id, on| {
+        word(ui, t, id, true, on)
     }),
     ("Row, off", |ui, t, _, on| {
         let setting = Setting::on_page(Icon::Motion, "Motion", "It moves");
@@ -249,7 +253,7 @@ fn controls(ui: &mut Ui, t: &PanelTheme, cells: &mut Vec<Cell>) {
                 let size = Vec2::new(t.px(CELL), t.px(height));
                 let (place, _) = ui.allocate_exact_size(size, Sense::hover());
                 let missing = match state {
-                    State::Disabled => ["Field", "Floating", "Upright", "Pill"]
+                    State::Disabled => ["Field", "Floating", "Upright", "Pill", "Page"]
                         .iter()
                         .any(|k| kind.starts_with(k)),
                     State::Focused => {
@@ -402,19 +406,18 @@ fn surfaces(ui: &mut Ui, t: &PanelTheme, cover: Option<&art::ArtTextures>) {
         at.x += paint_key_join(ui.painter(), t, keys[1], at);
         at.x += paint_key_cap(ui.painter(), t, keys[2], at) + t.px(GAP_M);
     }
-    well(t).show(ui, |ui| {
-        let size = Vec2::new(ui.available_width(), t.px(PAGE_ROW));
-        for (text, fill) in [("In a list", None), ("Selected", Some(t.selected))] {
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            if let Some(fill) = fill {
-                ui.painter().rect_filled(rect, t.px(CONTROL_RADIUS), fill);
-            }
-            let at = rect.left_center() + Vec2::new(t.px(GAP_M), 0.0);
-            let font = body_font(t);
-            ui.painter()
-                .text(at, Align2::LEFT_CENTER, text, font, t.heading);
+    let size = Vec2::new(ui.available_width(), t.px(PAGE_ROW));
+    for (text, fill) in [("In a list", None), ("Selected", Some(t.selected))] {
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        fill_well(ui.painter(), t, rect);
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(rect, t.px(CONTROL_RADIUS), fill);
         }
-    });
+        let at = rect.left_center() + Vec2::new(t.px(GAP_M), 0.0);
+        let font = body_font(t);
+        ui.painter()
+            .text(at, Align2::LEFT_CENTER, text, font, t.heading);
+    }
 }
 
 /// The area for lyrics with more lines than it shows, scrolled a little, and a progress bar below
@@ -477,14 +480,14 @@ fn sheet(
     cells: &mut Vec<Cell>,
 ) {
     ui.spacing_mut().item_spacing = Vec2::splat(t.px(GAP_M));
-    card(ui, t, None, |ui| controls(ui, t, cells));
-    card(ui, t, None, |ui| icons(ui, t));
+    card(ui, t, |ui| controls(ui, t, cells));
+    card(ui, t, |ui| icons(ui, t));
     ui.horizontal_top(|ui| {
         let width = ((ui.available_width() - 2.0 * t.px(GAP_M)) / 3.0).floor();
         for column in 0..3 {
             ui.vertical(|ui| {
                 ui.set_width(width);
-                card(ui, t, None, |ui| match column {
+                card(ui, t, |ui| match column {
                     0 => sample(ui, t, Density::Page),
                     1 => sample(ui, t, Density::Full),
                     _ => surfaces(ui, t, cover),
@@ -494,7 +497,7 @@ fn sheet(
     });
     lyrics(ui, t, material);
     nothing(ui, t);
-    card(ui, t, None, |ui| logos(ui, t));
+    card(ui, t, |ui| logos(ui, t));
 }
 
 /// Hands the queued events to egui, which the renderer has no way to.
@@ -560,9 +563,13 @@ fn kit_sheet() {
                     let area = Area::new(egui::Id::unique("sheet")).fixed_pos(Pos2::ZERO);
                     area.show(&ctx, |ui| {
                         cells.clear();
-                        let margin = window_margin(&t).sum();
-                        let size = Vec2::new(w as f32, h as f32) - margin;
-                        window(ui, &t, &material, |ui| {
+                        let whole = Vec2::new(w as f32, h as f32);
+                        let place = Rect::from_min_size(Pos2::ZERO, whole);
+                        let base = material.base(&ctx, &t, place, WINDOW_RADIUS);
+                        ui.painter().add(base);
+                        let margin = margin(&t, GAP_XL, GAP_XL);
+                        Frame::new().inner_margin(margin).show(ui, |ui| {
+                            let size = whole - margin.sum();
                             ui.set_min_size(size);
                             ui.set_max_size(size);
                             sheet(ui, &t, &material, cover.as_ref(), cells);

@@ -7,13 +7,14 @@ mod menu_button;
 mod sidebar;
 mod strip;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{
     Area, Context, Frame, Id, Margin, Modal, Order, Rect, ScrollArea, Sense, Shape, Ui, UiBuilder,
     UiKind, Vec2,
 };
-use encore::lyrics::SongKey;
+use encore::lyrics::{Lyrics, LyricsProvider, SongKey};
 
 pub use super::pages::Choice;
 pub use menu_button::MenuButton;
@@ -23,8 +24,10 @@ pub use strip::{close_slider, Playing};
 
 use super::kit::{Material, BAR_HEIGHT, BAR_RADIUS, GAP_M, GAP_XL, PAGE_PAD, WINDOW_RADIUS};
 use super::pages::export::{self, ExportPage, Grab, Marks};
+use super::pages::lyrics::{self, LyricsPage};
 use super::pages::{about, display, home, shortcuts, Env, Page};
 use super::panel_theme::PanelTheme;
+use super::toasts::Toast;
 use super::widgets::ease;
 use super::with_alpha;
 #[cfg(test)]
@@ -32,7 +35,7 @@ use crate::app::settings::Settings;
 use crate::export::ExportRequest;
 #[cfg(test)]
 use crate::player::PlayerState;
-use crate::player::SongInfo;
+use crate::player::{Command, PlayState, SongInfo};
 #[cfg(test)]
 use crate::ui::SongLyrics;
 use sidebar::{Click, Fold};
@@ -143,6 +146,7 @@ pub struct AppWindow {
     /// Whether the sidebar is folded to its icons, once that has been chosen.
     folded: Option<bool>,
     export: ExportPage,
+    lyrics: LyricsPage,
 }
 
 impl Default for AppWindow {
@@ -152,6 +156,7 @@ impl Default for AppWindow {
             page: Page::Home,
             folded: None,
             export: ExportPage::default(),
+            lyrics: LyricsPage::default(),
         }
     }
 }
@@ -193,6 +198,35 @@ impl AppWindow {
     /// What the Export page is to export, if that is possible.
     pub fn take_export(&mut self) -> Option<ExportRequest> {
         self.export.export()
+    }
+
+    /// Has the Lyrics page follow the player and `provider`, and take its keys while it shows.
+    /// Called in every frame; returns what the keys ask of the player.
+    pub fn follow_lyrics(
+        &mut self,
+        ctx: &Context,
+        provider: &LyricsProvider,
+        now: &lyrics::Now<'_>,
+    ) -> Vec<Command> {
+        let shows = self.page() == Some(Page::Lyrics);
+        self.lyrics.follow(ctx, provider, now, shows)
+    }
+
+    /// Whether the Lyrics page shows its sync view, which has keys of its own.
+    pub fn is_syncing(&self) -> bool {
+        self.page() == Some(Page::Lyrics) && self.lyrics.is_syncing()
+    }
+
+    /// What the display shows in place of the lyrics of the song `key` while the Lyrics page shows a
+    /// sync view for it.
+    pub fn lyrics_preview(&self, key: &SongKey) -> Option<Arc<Lyrics>> {
+        let shows = self.page() == Some(Page::Lyrics);
+        shows.then(|| self.lyrics.preview(key)).flatten()
+    }
+
+    /// The notifications of the Lyrics page since the last call.
+    pub fn take_toasts(&mut self) -> Vec<Toast> {
+        self.lyrics.take_toasts()
     }
 
     /// Where the window is, or `None` while it is closed.
@@ -255,8 +289,9 @@ impl AppWindow {
         env: &Env<'_>,
         playing: &Playing<'_>,
     ) -> Option<Choice> {
-        // A click that only closes the volume's slider leaves the window open.
-        let slider = strip::slider_open(ctx);
+        // A click that only closes the volume's slider leaves the window open, and so does one that
+        // misses the sync view.
+        let stays = strip::slider_open(ctx) || self.is_syncing();
         if !self.open {
             close_slider(ctx);
         }
@@ -294,8 +329,7 @@ impl AppWindow {
                 ];
                 let bases = panels.map(|(rect, radius)| material.base(ctx, t, rect, radius));
                 ui.painter().extend(shadows_first(bases));
-                let (page, export) = (self.page, &mut self.export);
-                contents(ui, t, material, &place, open, page, export, env, playing)
+                contents(self, ui, t, material, &place, open, env, playing)
             });
             if modal.backdrop_response.clicked() {
                 return Some(Click::Choice(Choice::Close));
@@ -303,7 +337,7 @@ impl AppWindow {
             modal.inner
         });
         match click.filter(|_| self.open)? {
-            Click::Choice(choice) => Some(choice).filter(|c| !(slider && *c == Choice::Close)),
+            Click::Choice(choice) => Some(choice).filter(|c| !(stays && *c == Choice::Close)),
             Click::Fold => {
                 let now = placement(ctx.content_rect(), t.scale, self.folded);
                 self.folded = Some(!now.sidebar_icons);
@@ -355,16 +389,16 @@ fn columns(t: &PanelTheme, page: Page, rect: Rect) -> usize {
 /// and returns what is clicked.
 #[allow(clippy::too_many_arguments)]
 fn contents(
+    window: &mut AppWindow,
     ui: &mut Ui,
     t: &PanelTheme,
     material: &Material<'_>,
     place: &Placement,
     open: f32,
-    page: Page,
-    export: &mut ExportPage,
     env: &Env<'_>,
     playing: &Playing<'_>,
 ) -> Option<Click> {
+    let page = window.page;
     let mut closed = false;
     for (i, rect) in place.beside_controls().into_iter().enumerate() {
         let id = ui.scope_id().with(("beside", i));
@@ -403,8 +437,8 @@ fn contents(
     let area = ScrollArea::vertical()
         .id_salt(page.title())
         .auto_shrink(false);
+    // These two have their main button below what scrolls.
     if page == Page::Export {
-        // It has its main button below what scrolls.
         let place = export::Place {
             material,
             panel: place.page,
@@ -413,7 +447,21 @@ fn contents(
             position: playing.position,
             progress: env.progress,
         };
-        chosen = export::show(&mut body, t, export, &place);
+        chosen = export::show(&mut body, t, &mut window.export, &place);
+    } else if page == Page::Lyrics {
+        let place = lyrics::Place {
+            material,
+            panel: place.page,
+            columns,
+            provider: env.provider,
+            online: env.config.lyrics_online,
+            lyrics_visible: env.settings.lyrics_enabled,
+            song: env.player.current.as_ref(),
+            position: playing.position,
+            playing: env.player.state == PlayState::Playing,
+            here: window.open,
+        };
+        chosen = lyrics::show(&mut body, t, &mut window.lyrics, &place);
     } else {
         area.show(&mut body, |ui| {
             Frame::new()
@@ -430,7 +478,7 @@ fn contents(
                     }
                     Page::Shortcuts => shortcuts::show(ui, t, height),
                     Page::About => about::show(ui, t, env, height, columns),
-                    // A dialog of its own, which the window makes room for, and the page above.
+                    // They are drawn above, on the whole panel.
                     Page::Lyrics | Page::Export => {}
                 });
         });
@@ -557,6 +605,12 @@ mod snapshot {
     /// navigation to its icons or not, and `_FOLDING=<frames>` changes that so many frames of 1/30
     /// s before the picture. With the window closed `_MENU=rest` shows the menu button, and
     /// `_MENU=hovered` with the pointer on it.
+    ///
+    /// `_LYRICS=<state>,...` is for the Lyrics page: `none` has a song without lyrics, `results`,
+    /// `searching`, `nothing` and `failed` are what a search comes to, `file` adds one, `second`
+    /// selects the second row, `edited` edits the selected one, `performers` and `delete` open
+    /// that part of its row, `error` says that something went wrong, and `syncing` and `timing`
+    /// open these views.
     #[test]
     #[ignore = "needs a GPU"]
     fn window_snapshot() {
@@ -709,6 +763,12 @@ mod snapshot {
                 format!("[{:02}:{:02}.00]{line}\n", at / 60, at % 60)
             })
             .collect();
+        let store = lyrics::samples::Store::new();
+        let page_state = env("LYRICS").unwrap_or_default();
+        if !page_state.contains("none") {
+            store.cache(&song.lyrics_key(), &lyrics::samples::sung());
+            store.wait(&song.lyrics_key());
+        }
         let known = Known {
             lyrics: SongLyrics {
                 state: if clip("none") {
@@ -789,6 +849,7 @@ mod snapshot {
             settings: &settings,
             player: if now { &player } else { &earlier },
             lyrics: Some(&lyrics),
+            provider: &store.provider,
             layout,
             font: "Figtree",
             fullscreen: true,
@@ -841,6 +902,16 @@ mod snapshot {
             }
             let playing_now = if i < 3 { &at_first } else { &player };
             known.follow(&mut window, playing_now, &settings);
+            let now = lyrics::Now {
+                song: playing_now.current.as_ref(),
+                position: playing_now.elapsed(),
+                playing: true,
+                typing: false,
+            };
+            window.follow_lyrics(r.ctx(), &store.provider, &now);
+            if i == 3 && !page_state.is_empty() {
+                window.lyrics.pose(&page_state);
+            }
             if folding.is_some_and(|frames| i == 19 - frames) {
                 window.folded = window.folded.map(|folded| !folded);
             }
@@ -938,7 +1009,7 @@ mod tests {
     use encore::lyrics::{LyricLine, Lyrics, LyricsState};
 
     use super::*;
-    use crate::app::keys::{chosen, key_action, steer, Action, Open, Press};
+    use crate::app::keys::{self, chosen, key_action, steer, Action, Open, Press};
     use crate::app::playback::{Around, Played};
     use crate::app::settings::{Change, Settings};
     use crate::art::{self, ArtTextures, Cover};
@@ -947,19 +1018,11 @@ mod tests {
     use crate::player::{Command, Neighbours, Origin, PlayState, PlayerState, SongInfo};
     use crate::ui::fonts::{DisplayFonts, Status, TextLook};
     use crate::ui::kit::{Pane, COLUMN_GAP, GAP_L, NAV_HEIGHT, NAV_MIDDLE};
+    use crate::ui::pages::lyrics::samples::Store;
     use crate::ui::pages::shortcuts::Group;
     use crate::ui::panel_theme::is_light;
     use crate::ui::toasts::{Clicked, Progress, Toast, Toasts};
     use crate::ui::{ArtView, SongLyrics, View};
-
-    /// The pages that the window shows itself.
-    const PAGES: [Page; 5] = [
-        Page::Home,
-        Page::Display,
-        Page::Export,
-        Page::Shortcuts,
-        Page::About,
-    ];
 
     /// Sizes of Encore's window, with that of the panels together in each and whether the sidebar
     /// has icons alone.
@@ -1114,6 +1177,13 @@ mod tests {
         played: Played,
         art_file: Option<String>,
         glass: Option<Pane>,
+        /// The lyrics that the Lyrics page finds, or none.
+        store: Option<Store>,
+        /// Where the player is, if not where its state says.
+        position: Option<Duration>,
+        /// The keys as the app has them, and whether they steer the window.
+        keys: keys::Keys,
+        steered: bool,
         /// Clicks that reached the layout.
         through: usize,
     }
@@ -1146,6 +1216,12 @@ mod tests {
         /// Those over a box that is still fading, or not, with the part that shows.
         parts: Vec<(TextureId, Rect, Rect, bool)>,
         repaint: Duration,
+        /// What the keys do in the app, and what those of a page ask of the player.
+        actions: Vec<Action>,
+        commands: Vec<Command>,
+        /// The clipboard is asked for its text, or is given this one.
+        asked: bool,
+        copied: Option<String>,
     }
 
     impl Drawn {
@@ -1230,6 +1306,10 @@ mod tests {
                 played: Played::default(),
                 art_file: Some("Marlow Fern/Cover.flac".into()),
                 glass: None,
+                store: None,
+                position: None,
+                keys: keys::Keys::default(),
+                steered: false,
                 through: 0,
             };
             // The first frame only measures the window.
@@ -1258,6 +1338,12 @@ mod tests {
                 events,
                 ..Default::default()
             };
+            self.frame_of(input)
+        }
+
+        /// A frame with everything that `input` has.
+        fn frame_of(&mut self, mut input: RawInput) -> Drawn {
+            self.keys.hook(&self.ctx, &mut input);
             let light = is_light(self.settings.window_theme, &ArtView::default());
             let t = PanelTheme::new(None, light, self.screen);
             let mut drawn = Drawn::default();
@@ -1275,7 +1361,35 @@ mod tests {
                 current: self.art.as_ref(),
                 ..Default::default()
             };
+            let provider = match &self.store {
+                Some(store) => &store.provider,
+                None => lyrics::samples::nothing(),
+            };
+            let position = self.position.unwrap_or(self.player.elapsed());
             let mut output = self.ctx.run_ui(input, |ui| {
+                let presses = ui.input(|i| self.keys.presses(&i.events));
+                for press in presses {
+                    let open = Open {
+                        page: self.window.page(),
+                        syncing: self.window.is_syncing(),
+                        typing: self.keys.typing(),
+                    };
+                    let Some(action) = key_action(press, open) else {
+                        continue;
+                    };
+                    drawn.actions.push(action);
+                    if self.steered {
+                        steer(&mut self.window, action);
+                    }
+                }
+                let now = lyrics::Now {
+                    song: self.player.current.as_ref(),
+                    position,
+                    playing: self.player.state == PlayState::Playing,
+                    typing: self.keys.typing(),
+                };
+                let commands = self.window.follow_lyrics(ui.ctx(), provider, &now);
+                drawn.commands.extend(commands);
                 let layout = ui.interact(whole(self.screen), Id::unique("layout"), Sense::click());
                 self.through += usize::from(layout.clicked());
                 let env = Env {
@@ -1283,6 +1397,7 @@ mod tests {
                     settings: &self.settings,
                     player: &self.player,
                     lyrics: Some(&lyrics),
+                    provider,
                     layout: self.settings.layout,
                     font: "Figtree",
                     fullscreen: self.fullscreen,
@@ -1293,7 +1408,7 @@ mod tests {
                     progress: on_page,
                 };
                 let playing = Playing {
-                    position: self.player.elapsed(),
+                    position,
                     volume: self.player.volume,
                     cover: None,
                 };
@@ -1301,12 +1416,23 @@ mod tests {
                 let material = Material::default().over(self.glass);
                 let choice = self.window.show(&ctx, &t, &material, &env, &playing);
                 drawn.choice = drawn.choice.or(choice);
+                for toast in self.window.take_toasts() {
+                    self.toasts.push(toast);
+                }
                 let page = self.window.place(&ctx, &t).map(|place| place.page);
                 let clicked = self.toasts.show(&ctx, &t, page, in_toast);
                 drawn.clicked = drawn.clicked.take().or(clicked);
             });
             output.textures_delta.clear();
-            drawn.repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            let root = &output.viewport_output[&egui::ViewportId::ROOT];
+            drawn.repaint = root.repaint_delay;
+            let paste = egui::ViewportCommand::RequestPaste;
+            drawn.asked = root.commands.contains(&paste);
+            let commands = output.platform_output.commands.iter();
+            drawn.copied = commands.fold(None, |copied, command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => copied,
+            });
             for shape in &output.shapes {
                 drawn.add(&shape.shape, shape.clip_rect);
             }
@@ -1463,25 +1589,13 @@ mod tests {
     }
 
     #[test]
-    fn pages_that_need_a_song_do_nothing_without_one() {
+    fn every_page_opens_without_a_song() {
         for screen in [[640.0, 480.0], [1920.0, 1080.0]] {
             let mut b = Bench::new(screen, Page::About);
             b.player = PlayerState::default();
             for (i, page) in Page::ALL.into_iter().enumerate() {
-                let open = page != Page::Lyrics;
                 let at = b.entry(i, false);
-                // Resting on it, the pointer brings up why.
-                b.frame(vec![Event::PointerMoved(at)]);
-                let mut why = false;
-                for _ in 0..30 {
-                    let drawn = b.frame(vec![]);
-                    // The strip says so too, but not why the page is blocked.
-                    why |= drawn.texts.iter().any(|t| {
-                        t.text.contains("Nothing is playing") && t.clip != b.parts().controls
-                    });
-                }
-                assert_eq!(why, !open, "{page:?}");
-                assert_eq!(b.click(at), open.then_some(Choice::Page(page)), "{page:?}");
+                assert_eq!(b.click(at), Some(Choice::Page(page)), "{page:?}");
             }
         }
     }
@@ -1580,7 +1694,7 @@ mod tests {
             let mut b = Bench::new(screen, Page::About);
             let logo = b.logo();
             b.click(logo);
-            for page in PAGES {
+            for page in Page::ALL {
                 b.window.open(page);
                 settle(&mut b);
                 assert_eq!(b.parts().sidebar_icons, !icons, "{screen:?} {page:?}");
@@ -1669,7 +1783,7 @@ mod tests {
     #[test]
     fn a_click_outside_closes_the_window_and_one_inside_does_not() {
         for (screen, ..) in SCREENS {
-            for page in PAGES {
+            for page in Page::ALL {
                 let mut b = Bench::new(screen, page);
                 let Placement {
                     sidebar,
@@ -1738,7 +1852,7 @@ mod tests {
     fn the_controls_work_on_every_page() {
         for (screen, ..) in SCREENS {
             let mut places = vec![];
-            for page in PAGES {
+            for page in Page::ALL {
                 let mut b = Bench::new(screen, page);
                 b.frame(vec![]);
                 let drawn = b.frame(vec![]);
@@ -1784,7 +1898,7 @@ mod tests {
     #[test]
     fn the_slider_of_the_volume_takes_its_clicks_from_the_page() {
         for (screen, ..) in SCREENS {
-            for page in PAGES {
+            for page in Page::ALL {
                 let mut b = Bench::new(screen, page);
                 let on_it = b.open_slider();
                 assert!(b.parts().page.contains(on_it), "{screen:?}");
@@ -1904,7 +2018,7 @@ mod tests {
     #[test]
     fn no_page_draws_its_own_name_or_a_close_button() {
         for (screen, ..) in SCREENS {
-            for page in PAGES {
+            for page in Page::ALL {
                 let mut b = Bench::new(screen, page);
                 b.frame(vec![]);
                 let drawn = b.frame(vec![]);
@@ -1922,7 +2036,7 @@ mod tests {
                 let boxes = boxes.map(|(rect, _)| rect.top());
                 let tops = texts.iter().map(|t| t.rect.top()).chain(boxes);
                 let first = tops.fold(f32::INFINITY, f32::min);
-                if page == Page::Export {
+                if matches!(page, Page::Export | Page::Lyrics) {
                     // The area for the lyrics reaches into it.
                     let begins = top - t.px(GAP_L)..top + t.px(PAGE_PAD);
                     assert!(begins.contains(&first), "{screen:?} {first} {top}");
@@ -1944,7 +2058,7 @@ mod tests {
     #[test]
     fn a_window_at_rest_asks_for_no_frames() {
         for (screen, ..) in SCREENS {
-            for page in PAGES {
+            for page in Page::ALL {
                 let mut b = Bench::new(screen, page);
                 for _ in 0..10 {
                     b.frame(vec![]);
@@ -2191,8 +2305,8 @@ mod tests {
             b.window.open(Page::Export);
             kept(&mut b);
         }
-        // Closed, and closed for the lyrics.
-        for action in [Action::CloseWindow, Action::OpenLyricsPanel] {
+        // However it closes.
+        for action in [Action::CloseWindow, Action::ToggleWindow] {
             steer(&mut b.window, action);
             settle(&mut b);
             steer(&mut b.window, Action::ToggleWindow);
@@ -2740,7 +2854,7 @@ mod tests {
                 continue;
             }
             let screen = b.screen;
-            let rest = "With Shift: U goes back one font, Y opens the lyrics page";
+            let rest = "With Shift: U goes back one font, Y opens the Lyrics page";
             for (key, line) in [
                 (
                     "U",
@@ -2823,7 +2937,7 @@ mod tests {
     fn toasts_take_clicks_above_the_open_window() {
         let long = Duration::from_secs(600);
         for (screen, ..) in SCREENS {
-            for page in PAGES {
+            for page in Page::ALL {
                 let mut b = Bench::new(screen, page);
                 let folder = std::path::PathBuf::from("/srv/media/clips");
                 b.toasts.push(Toast::new("Plain", long));
@@ -3204,6 +3318,7 @@ mod tests {
                     settings,
                     player: &b.player,
                     lyrics: Some(&lyrics),
+                    provider: lyrics::samples::nothing(),
                     layout: settings.layout,
                     font: "Figtree",
                     fullscreen: true,
@@ -3487,6 +3602,1002 @@ mod tests {
                 let drawn = b.frame(vec![]);
                 assert!(drawn.has("Start a song in Firefox and it shows up here."));
                 assert!(!drawn.has("Open About"));
+            }
+        }
+    }
+
+    /// The Lyrics page in the window.
+    mod lyrics_page {
+        use encore::lyrics::search::SearchOutcome;
+
+        use super::*;
+        use crate::app::playback::Playback;
+        use crate::ui::pages::lyrics::draft::Kind;
+        use crate::ui::pages::lyrics::samples::{found, results, sung};
+
+        const LRC: &str = "[00:01.00]Lanterns over water\n[00:02.00]Paper boats are leaving\n\
+            [00:03.00]Sing the harbour home\n[00:04.00]Every window burning\n";
+        const PASTED: &str = "[Verse 1: Ana]\nLanterns over water\nPaper boats are leaving\n\
+            [Chorus: Bo]\nSing the harbour home\nEvery window burning\n";
+        const NO_CLIPBOARD_TEXT: &str = "There is no text on the clipboard";
+
+        fn other_song() -> SongInfo {
+            SongInfo {
+                title: "Slow Harbour".into(),
+                ..song()
+            }
+        }
+
+        /// The page on a song whose lyrics are `text`, which another song has as well.
+        fn bench(screen: impl Into<Vec2>, text: &str) -> Bench {
+            let mut b = Bench::new(screen, Page::About);
+            let store = Store::new();
+            if !text.is_empty() {
+                for song in [song(), other_song()] {
+                    store.cache(&song.lyrics_key(), text);
+                }
+            }
+            for song in [song(), other_song()] {
+                store.wait(&song.lyrics_key());
+            }
+            b.store = Some(store);
+            b.steered = true;
+            b.window.open(Page::Lyrics);
+            settle(&mut b);
+            b
+        }
+
+        fn wide(text: &str) -> Bench {
+            bench([1920.0, 1080.0], text)
+        }
+
+        fn text(b: &mut Bench) -> String {
+            b.window.lyrics.draft().text().to_owned()
+        }
+
+        fn edit(b: &mut Bench, text: &str) {
+            b.window.lyrics.draft().edit(text.into());
+        }
+
+        fn press_with(key: Key, modifiers: Modifiers) -> Vec<Event> {
+            let event = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            vec![event(true), event(false)]
+        }
+
+        fn press(key: Key) -> Vec<Event> {
+            press_with(key, Modifiers::NONE)
+        }
+
+        /// Gives the search field (0) or the editor (1) the keyboard.
+        fn focus(b: &mut Bench, field: usize) {
+            let id = b.window.lyrics.fields()[field];
+            b.ctx.memory_mut(|m| m.request_focus(id));
+            b.frame(vec![]);
+            b.frame(vec![]);
+        }
+
+        fn play_song(b: &mut Bench, song: SongInfo) {
+            b.player = PlayerState::snapshot(song, Duration::from_secs(5), PlayState::Playing);
+        }
+
+        fn paste(text: &str) -> Vec<Event> {
+            vec![Event::Paste(text.into())]
+        }
+
+        #[derive(Debug)]
+        struct OnDisk(std::path::PathBuf);
+
+        impl egui::DroppedFile for OnDisk {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                Ok(vec![])
+            }
+        }
+
+        fn drop_file(b: &mut Bench, path: &std::path::Path) {
+            b.time += 0.05;
+            let file = std::sync::Arc::new(OnDisk(path.to_owned()));
+            b.frame_of(RawInput {
+                screen_rect: Some(whole(b.screen)),
+                time: Some(b.time),
+                dropped_files: vec![file],
+                ..Default::default()
+            });
+            b.frame(vec![]);
+        }
+
+        /// A lyrics file `name` with `text` in it.
+        fn file(b: &Bench, name: &str, text: &str) -> std::path::PathBuf {
+            let path = b.store.as_ref().expect("a store").dir.join(name);
+            std::fs::write(&path, text).expect("a file");
+            path
+        }
+
+        fn singers(b: &Bench, song: &SongInfo) -> Vec<String> {
+            let provider = &b.store.as_ref().expect("a store").provider;
+            let info = provider.info(&song.lyrics_key()).expect("lyrics");
+            let names = info.singers.as_ref().map(|singers| {
+                let names = singers.names().into_iter();
+                names.map(str::to_owned).collect()
+            });
+            names.unwrap_or_default()
+        }
+
+        #[test]
+        fn the_page_fits_its_area_at_every_size() {
+            for (screen, ..) in SCREENS {
+                for folded in [true, false] {
+                    let mut b = bench(screen, &sung());
+                    b.window.folded = Some(folded);
+                    let draft = b.window.lyrics.draft();
+                    let mut many = results();
+                    many.candidates[0].title = endless();
+                    many.candidates[1].artist = endless();
+                    found(draft, many);
+                    draft.add_file(&endless(), format!("{}\nTwo", endless()), true);
+                    draft.error = Some(endless());
+                    settle(&mut b);
+                    // Save is there from the first moment and does not scroll away.
+                    let page = b.parts().page;
+                    let save = |b: &mut Bench| {
+                        let drawn = b.frame(vec![]);
+                        text_at(b, &drawn, "Save")
+                    };
+                    let before = save(&mut b);
+                    assert!(page.contains_rect(before), "{screen:?}");
+                    assert_page_fits(&mut b, "Save");
+                    assert_eq!(save(&mut b), before, "{screen:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn every_view_is_on_the_layout_grid_at_every_size() {
+            for screen in every_screen().step_by(3) {
+                for view in ["editor", "performers", "timing", "syncing"] {
+                    let mut b = Bench::new(screen, Page::Lyrics);
+                    edit(&mut b, LRC);
+                    b.window.lyrics.pose(view);
+                    for _ in 0..3 {
+                        // What egui writes over a widget that is off its grid.
+                        assert!(!b.frame(vec![]).has("Unaligned"), "{view} {screen}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_search_line_is_as_wide_as_the_list() {
+            for screen in every_screen() {
+                let mut b = Bench::new(screen, Page::Lyrics);
+                edit(&mut b, LRC);
+                settle(&mut b);
+                let drawn = b.frame(vec![]);
+                let (t, page) = (theme(screen), b.parts().page);
+                if page.height() < t.px(200.0) || page.width() < t.px(300.0) {
+                    continue;
+                }
+                // The selected row reaches beyond the column at both sides.
+                let filled = |inside: Pos2, height: f32| {
+                    let mut boxes = drawn.solid.iter().map(|(rect, _)| *rect);
+                    boxes.find(|rect| {
+                        rect.contains(inside) && (rect.height() - t.px(height)).abs() < 1.5
+                    })
+                };
+                let of = |text| text_at(&b, &drawn, text);
+                let search = filled(of("Search").center(), 38.0).expect("Search");
+                let row = filled(of("Copy").center(), 112.0).expect("the row");
+                let reach = t.px(GAP_L);
+                assert!(
+                    (search.right() + reach - row.right()).abs() < 1.5,
+                    "{screen}"
+                );
+                assert_eq!(row.left() + reach, page.left() + t.px(PAGE_PAD), "{screen}");
+                let field = filled(Pos2::new(row.left() + 2.0 * reach, search.center().y), 38.0);
+                let field = field.expect("the field");
+                assert!((field.left() - row.left() - reach).abs() < 1.0, "{screen}");
+                let fill = of("Fill");
+                assert!(field.right() < fill.left() && fill.right() < search.left());
+                assert!(
+                    (fill.center().y - search.center().y).abs() < 1.5,
+                    "{screen}"
+                );
+                let columns = columns(&t, Page::Lyrics, page);
+                let half = row.right() < page.center().x;
+                assert_eq!(half, columns == 2, "{screen}");
+            }
+        }
+
+        #[test]
+        fn the_line_below_the_editor_holds_together() {
+            for screen in every_screen() {
+                let mut b = Bench::new(screen, Page::Lyrics);
+                edit(&mut b, LRC);
+                settle(&mut b);
+                let drawn = b.frame(vec![]);
+                let (t, page) = (theme(screen), b.parts().page);
+                // Less than any screen has.
+                if page.width() < t.px(380.0) {
+                    continue;
+                }
+                let [insert, add, save] =
+                    ["Insert time", "Add LRC file", "Save"].map(|text| text_at(&b, &drawn, text));
+                let time = text_at(&b, &drawn, "00:05.00");
+                let level = |a: Rect, b: Rect| (a.center().y - b.center().y).abs() < 2.0;
+                assert!(level(time, insert) && level(insert, add), "{screen}");
+                assert!(time.right() < insert.left() && insert.right() < add.left());
+                assert!(add.right() < page.right() - t.px(GAP_L), "{screen}");
+                let mut boxes = drawn.solid.iter().map(|(rect, _)| *rect);
+                let button = boxes.find(|rect| {
+                    rect.contains(save.center()) && (rect.height() - t.px(48.0)).abs() < 1.5
+                });
+                let button = button.expect("Save");
+                let end = page.right() - t.px(PAGE_PAD);
+                assert!((button.right() - end).abs() < 1.5, "{screen}");
+                if level(add, save) {
+                    assert!(add.right() < button.left(), "{screen}");
+                } else {
+                    assert!(add.bottom() <= button.top(), "{screen}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_click_selects_a_row_and_selects_it_again() {
+            let mut b = wide(LRC);
+            found(b.window.lyrics.draft(), results());
+            for _ in 0..2 {
+                for (say, begins) in [
+                    ("KuGou, synced, 3:25", "[00:06.40]Lanterns"),
+                    ("LRCLIB, plain, 3:25", "Lanterns over water"),
+                    ("LRCLIB, synced, 4 lines", "[00:01.00]Lanterns"),
+                ] {
+                    b.frame(vec![]);
+                    let drawn = b.frame(vec![]);
+                    // The same is above the editor while that shows the row.
+                    let at = drawn.find(say).expect(say).rect.center();
+                    b.click(at);
+                    assert!(text(&mut b).starts_with(begins), "{say}");
+                }
+            }
+            assert!(b.frame(vec![]).has("In use"));
+        }
+
+        #[test]
+        fn a_search_is_asked_for_and_only_then() {
+            for enter in [true, false] {
+                let mut b = wide(LRC);
+                assert!(b.window.lyrics.asked.is_empty());
+                b.config.lyrics_online = true;
+                click_on(&mut b, "Fill");
+                focus(&mut b, 0);
+                b.frame(vec![Event::Text(" live".into())]);
+                assert!(b.window.lyrics.asked.is_empty());
+                if enter {
+                    b.frame(press(Key::Enter));
+                } else {
+                    click_on(&mut b, "Search");
+                }
+                let asked = &b.window.lyrics.asked;
+                assert_eq!(asked.len(), 1);
+                let query = asked[0].query.as_deref();
+                assert_eq!(query, Some("Marlow Fern - Lanterns Over Water live"));
+                assert!(b.frame(vec![]).has("Searching LRCLIB and KuGou…"));
+            }
+        }
+
+        #[test]
+        fn save_keeps_what_the_editor_shows_and_begins_afresh() {
+            let mut b = wide(LRC);
+            found(b.window.lyrics.draft(), results());
+            edit(&mut b, "Not this");
+            let second = b.window.lyrics.draft().rows()[2].id;
+            b.window.lyrics.draft().select(second);
+            edit(&mut b, "[00:01.00]Mine");
+            assert_eq!(click_on(&mut b, "Save"), Some(Choice::Close));
+            let key = song().lyrics_key();
+            let info = b.store.as_ref().expect("a store").provider.info(&key);
+            assert_eq!(&*info.expect("lyrics").text, "[00:01.00]Mine");
+            assert!(b.frame(vec![]).has("Lyrics saved"));
+            steer(&mut b.window, Action::CloseWindow);
+            settle(&mut b);
+            b.window.open(Page::Lyrics);
+            settle(&mut b);
+            let draft = b.window.lyrics.draft();
+            assert_eq!(draft.rows().len(), 1);
+            assert_eq!(draft.text(), "[00:01.00]Mine");
+            assert!(!draft.edited() && draft.query.is_empty());
+            assert!(b.frame(vec![]).has("Saved lyrics, synced, 1 line"));
+        }
+
+        #[test]
+        fn a_failed_save_keeps_everything() {
+            let mut b = wide(LRC);
+            // A file where the folder for saved lyrics would be.
+            file(&b, "manual", "");
+            edit(&mut b, "[00:01.00]Mine");
+            assert_eq!(click_on(&mut b, "Save"), None);
+            let error = b.window.lyrics.draft().error.clone().expect("an error");
+            assert!(error.starts_with("Couldn't save: "), "{error}");
+            assert!(b.frame(vec![]).texts.iter().any(|t| t.text == error));
+            b.window.close();
+            settle(&mut b);
+            b.window.open(Page::Lyrics);
+            settle(&mut b);
+            assert_eq!(text(&mut b), "[00:01.00]Mine");
+            assert!(b.window.lyrics.draft().edited());
+        }
+
+        #[test]
+        fn a_draft_outlasts_other_pages_a_closed_window_and_the_song() {
+            let mut b = wide(LRC);
+            b.window.lyrics.draft().query = "live".into();
+            edit(&mut b, "Mine");
+            let kept = |b: &mut Bench| {
+                settle(b);
+                b.window.open(Page::Lyrics);
+                settle(b);
+                assert_eq!(text(b), "Mine");
+                assert_eq!(b.window.lyrics.draft().query, "live");
+            };
+            b.window.open(Page::Home);
+            kept(&mut b);
+            for close in [Key::Escape, Key::Tab] {
+                b.frame(press(close));
+                assert_eq!(b.window.page(), None);
+                kept(&mut b);
+            }
+            let outside = Pos2::new(4.0, 4.0);
+            assert_eq!(b.click(outside), Some(Choice::Close));
+            b.window.close();
+            // What the player knows of the song comes in parts.
+            for album in ["", "Another"] {
+                play_song(
+                    &mut b,
+                    SongInfo {
+                        album: album.into(),
+                        duration: None,
+                        ..song()
+                    },
+                );
+                kept(&mut b);
+            }
+            // The playback ends.
+            b.player = PlayerState::default();
+            kept(&mut b);
+            let drawn = b.frame(vec![]);
+            assert!(drawn.has("--:--.--"));
+            let [mut arrow, pause] = [Key::ArrowRight, Key::P].map(|key| b.frame(press(key)));
+            arrow.commands.extend(pause.commands);
+            assert_eq!(arrow.commands, []);
+            assert_eq!(click_on(&mut b, "Save"), Some(Choice::Close));
+        }
+
+        #[test]
+        fn another_song_drops_the_draft_also_while_hidden() {
+            for hidden in [true, false] {
+                let mut b = wide(LRC);
+                edit(&mut b, "Mine");
+                if hidden {
+                    b.window.close();
+                }
+                play_song(&mut b, other_song());
+                b.frame(vec![]);
+                play_song(&mut b, song());
+                b.frame(vec![]);
+                b.window.open(Page::Lyrics);
+                settle(&mut b);
+                assert_eq!(text(&mut b), LRC, "{hidden}");
+                assert!(!b.window.lyrics.draft().edited());
+            }
+        }
+
+        #[test]
+        fn another_song_keeps_the_timing_view() {
+            let mut b = wide(LRC);
+            click_on(&mut b, "Timing");
+            play_song(&mut b, other_song());
+            settle(&mut b);
+            assert!(b.frame(vec![]).has("Slow Harbour, Marlow Fern"));
+            click_on(&mut b, "Back");
+            assert!(b.frame(vec![]).has("Save"));
+        }
+
+        #[test]
+        fn a_pass_and_its_preview_count_only_while_the_page_shows() {
+            let mut b = wide("One\nTwo\nThree");
+            let key = song().lyrics_key();
+            click_on(&mut b, "Sync");
+            assert!(b.window.is_syncing());
+            assert!(b.window.lyrics_preview(&key).is_none());
+            b.frame(press(Key::Space));
+            let preview = b.window.lyrics_preview(&key).expect("a preview");
+            assert_eq!(b.window.lyrics_preview(&other_song().lyrics_key()), None);
+            for hide in [
+                |w: &mut AppWindow| w.close(),
+                |w: &mut AppWindow| w.open(Page::Home),
+            ] {
+                hide(&mut b.window);
+                settle(&mut b);
+                assert!(!b.window.is_syncing());
+                assert!(b.window.lyrics_preview(&key).is_none());
+                // Its keys are those of the app again.
+                let drawn = b.frame(press(Key::Space));
+                assert_eq!(drawn.actions, [Action::TogglePause]);
+                b.window.open(Page::Lyrics);
+                settle(&mut b);
+                assert!(b.window.is_syncing());
+                assert_eq!(b.window.lyrics_preview(&key), Some(preview.clone()));
+            }
+        }
+
+        #[test]
+        fn nothing_but_its_own_ends_a_sync_pass() {
+            let mut b = wide("One\nTwo\nThree");
+            click_on(&mut b, "Sync");
+            b.frame(press(Key::Space));
+            // Neither a click that misses the window, nor a file, nor other lyrics.
+            assert_eq!(b.click(Pos2::new(4.0, 4.0)), None);
+            let dropped = file(&b, "a.lrc", "Dropped");
+            drop_file(&mut b, &dropped);
+            let provider = &b.store.as_ref().expect("a store").provider;
+            let saved = provider.save_override(&song().lyrics_key(), "Another");
+            saved.expect("saved");
+            settle(&mut b);
+            assert!(b.window.is_syncing());
+            assert_eq!(text(&mut b), "One\nTwo\nThree\n");
+            click_on(&mut b, "Apply");
+            assert!(!b.window.is_syncing());
+            let applied = text(&mut b);
+            assert!(applied.contains("One\nTwo\nThree"), "{applied}");
+            assert!(applied.contains("[00:0"), "{applied}");
+            let rows = b.window.lyrics.draft().rows();
+            assert_eq!((rows.len(), rows[1].kind), (2, Kind::File));
+            // Escape leaves the editor as it is, and then closes the window.
+            click_on(&mut b, "Sync");
+            b.frame(press(Key::Backspace));
+            assert_eq!(b.frame(press(Key::Escape)).actions, []);
+            assert!(!b.window.is_syncing());
+            assert_eq!(text(&mut b), applied);
+            let drawn = b.frame(press(Key::Escape));
+            assert_eq!(drawn.actions, [Action::CloseWindow]);
+        }
+
+        #[test]
+        fn no_key_acts_twice() {
+            let states = ["editor", "timing", "typing", "syncing"];
+            for (state, modifiers) in states
+                .into_iter()
+                .flat_map(|state| [Modifiers::NONE, Modifiers::ALT].map(|m| (state, m)))
+            {
+                let mut b = wide(LRC);
+                b.steered = false;
+                for &key in Key::ALL {
+                    // Editing goes on in the field, whatever is typed.
+                    b.window.lyrics.draft().timing = state == "timing";
+                    if state == "syncing" && !b.window.is_syncing() {
+                        b.window.lyrics.draft().start_sync();
+                    }
+                    if state == "typing" {
+                        focus(&mut b, 0);
+                    }
+                    b.frame(vec![]);
+                    let drawn = b.frame(press_with(key, modifiers));
+                    let acts = drawn.actions.len() + drawn.commands.len();
+                    assert!(acts <= 1, "{state} {modifiers:?} {key:?}");
+                    let own = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::P);
+                    let own = own
+                        && match state {
+                            "typing" => modifiers.alt,
+                            "syncing" => !modifiers.alt,
+                            _ => true,
+                        };
+                    assert_eq!(drawn.commands.len(), usize::from(own), "{state} {key:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_page_takes_its_keys_only_while_it_shows() {
+            let mut b = wide(LRC);
+            let at = |s| Command::SeekTo(Duration::from_secs(s));
+            b.position = Some(Duration::from_secs(20));
+            assert_eq!(b.frame(press(Key::ArrowRight)).commands, [at(25)]);
+            assert_eq!(b.frame(press(Key::P)).commands, [Command::TogglePause]);
+            b.window.lyrics.draft().start_sync();
+            assert_eq!(b.frame(press(Key::ArrowLeft)).commands, [at(17)]);
+            // In the sync view these are still the app's.
+            for (key, action) in [
+                (Key::F11, Action::Fullscreen),
+                (Key::Tab, Action::ToggleWindow),
+            ] {
+                assert_eq!(b.frame(press(key)).actions, [action]);
+            }
+            // The window fades out now, and the pass waits.
+            let fading = b.frame(press(Key::ArrowLeft));
+            assert!(fading.commands.is_empty() && !fading.texts.is_empty());
+            assert_eq!(fading.actions, [Action::SeekBack]);
+            let shift_y = press_with(Key::Y, Modifiers::SHIFT);
+            assert_eq!(
+                b.frame(shift_y.clone()).actions,
+                [Action::OpenPage(Page::Lyrics)]
+            );
+            assert!(b.window.is_syncing());
+            assert_eq!(b.frame(shift_y).actions, [Action::CloseWindow]);
+            b.window.open(Page::Home);
+            settle(&mut b);
+            let home = b.frame(press(Key::ArrowRight));
+            assert_eq!(home.actions, [Action::SeekForward]);
+            assert_eq!(home.commands, []);
+        }
+
+        #[test]
+        fn the_keyboard_is_not_left_to_a_field_that_is_gone() {
+            for hide in [
+                |w: &mut AppWindow| w.close(),
+                |w: &mut AppWindow| w.open(Page::Home),
+            ] {
+                let mut b = wide(LRC);
+                focus(&mut b, 1);
+                assert!(b.ctx.text_edit_focused());
+                hide(&mut b.window);
+                b.frame(vec![]);
+                b.frame(vec![Event::Text("x".into())]);
+                assert!(!b.ctx.text_edit_focused());
+                assert_eq!(text(&mut b), LRC);
+            }
+        }
+
+        #[test]
+        fn escape_leaves_a_text_field_before_it_closes_the_window() {
+            for field in [0, 1] {
+                let mut b = wide(LRC);
+                focus(&mut b, field);
+                assert!(b.ctx.text_edit_focused(), "{field}");
+                assert_eq!(b.frame(press(Key::Escape)).actions, [], "{field}");
+                assert!(!b.ctx.text_edit_focused(), "{field}");
+                let actions = b.frame(press(Key::Escape)).actions;
+                assert_eq!(actions, [Action::CloseWindow], "{field}");
+            }
+        }
+
+        #[test]
+        fn tab_stays_out_of_the_text_fields_and_fullscreen_works_in_them() {
+            for field in [0, 1] {
+                let mut b = wide(LRC);
+                focus(&mut b, field);
+                assert_eq!(b.frame(press(Key::Tab)).actions, [], "{field}");
+                b.frame(vec![]);
+                let focused = b.ctx.memory(|m| m.focused());
+                assert_eq!(focused, Some(b.window.lyrics.fields()[field]));
+                assert_eq!(text(&mut b), LRC);
+                assert!(b.window.lyrics.draft().query.is_empty());
+                let actions = b.frame(press(Key::F11)).actions;
+                assert_eq!(actions, [Action::Fullscreen], "{field}");
+            }
+        }
+
+        #[test]
+        fn undo_brings_back_no_other_text() {
+            let mut b = wide(LRC);
+            found(b.window.lyrics.draft(), results());
+            focus(&mut b, 1);
+            b.frame(vec![Event::Text("x".into())]);
+            for _ in 0..30 {
+                b.frame(vec![]);
+            }
+            let second = b.window.lyrics.draft().rows()[1].id;
+            b.window.lyrics.draft().select(second);
+            focus(&mut b, 1);
+            let before = text(&mut b);
+            for _ in 0..3 {
+                b.frame(press_with(Key::Z, Modifiers::COMMAND));
+            }
+            assert_eq!(text(&mut b), before);
+        }
+
+        #[test]
+        fn insert_time_puts_the_position_at_the_cursor() {
+            let mut b = wide("One\nTwo");
+            b.position = Some(Duration::from_millis(12_340));
+            click_on(&mut b, "Insert time");
+            let now = text(&mut b);
+            assert!(now.contains("[00:12.34]"), "{now}");
+            b.frame(vec![]);
+            assert!(b.ctx.text_edit_focused());
+            b.window.lyrics.draft().reset();
+            assert_eq!(text(&mut b), "One\nTwo\n");
+        }
+
+        #[test]
+        fn copy_copies_the_text_as_it_is_edited() {
+            let mut b = wide(LRC);
+            edit(&mut b, "Mine");
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            let pos = text_at(&b, &drawn, "Copy").center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            b.frame(vec![Event::PointerMoved(pos)]);
+            b.frame(vec![button(true)]);
+            let copied = b.frame(vec![button(false)]).copied;
+            assert_eq!(copied.as_deref(), Some("Mine"));
+        }
+
+        #[test]
+        fn delete_asks_and_keeps_edits() {
+            let mut b = wide("");
+            let provider = &b.store.as_ref().expect("a store").provider;
+            let saved = provider.save_override(&song().lyrics_key(), LRC);
+            saved.expect("saved");
+            settle(&mut b);
+            click_on(&mut b, "Delete");
+            assert!(b.frame(vec![]).has("Delete the saved lyrics?"));
+            click_on(&mut b, "Keep");
+            assert_eq!(text(&mut b), LRC);
+            edit(&mut b, "Mine");
+            click_on(&mut b, "Delete");
+            click_on(&mut b, "Delete");
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            assert!(!drawn.has("In use") && drawn.has("Edited"));
+            assert_eq!(text(&mut b), "Mine");
+            let provider = &b.store.as_ref().expect("a store").provider;
+            assert!(!provider.has_override(&song().lyrics_key()));
+        }
+
+        #[test]
+        fn a_file_that_comes_while_hidden_waits_in_the_list() {
+            let mut b = wide(LRC);
+            edit(&mut b, "Mine");
+            let [one, two] = ["one.lrc", "two.lrc"].map(|name| file(&b, name, name));
+            b.window.close();
+            settle(&mut b);
+            b.window.lyrics.pick(&one, false);
+            // Files that are dropped on another page are not for this one.
+            b.window.open(Page::About);
+            settle(&mut b);
+            drop_file(&mut b, &two);
+            b.window.open(Page::Lyrics);
+            settle(&mut b);
+            assert_eq!(text(&mut b), "Mine");
+            let drawn = b.frame(vec![]);
+            assert!(drawn.has("one.lrc") && !drawn.has("two.lrc"));
+            // While it shows they go to the editor.
+            b.window.lyrics.pick(&one, true);
+            assert_eq!(text(&mut b), "one.lrc");
+            drop_file(&mut b, &two);
+            assert_eq!(text(&mut b), "two.lrc");
+            let used = b.window.lyrics.draft().rows()[0].text().to_owned();
+            assert_eq!(used, "Mine");
+            // One that cannot be read says so and changes nothing.
+            b.window.lyrics.pick(&one.with_extension("txt"), true);
+            assert_eq!(text(&mut b), "two.lrc");
+            assert!(b.window.lyrics.draft().error.is_some());
+        }
+
+        #[test]
+        fn without_a_song_the_page_says_what_to_do() {
+            for (screen, ..) in SCREENS {
+                let mut b = Bench::new(screen, Page::About);
+                b.player = PlayerState::default();
+                b.window = AppWindow::default();
+                b.window.open(Page::Lyrics);
+                settle(&mut b);
+                assert_page_fits(
+                    &mut b,
+                    "Play a song, then find, write and time its lyrics here.",
+                );
+                let drawn = b.frame(press(Key::ArrowRight));
+                assert!(drawn.commands.is_empty() && !drawn.has("Save"));
+                play_song(&mut b, song());
+                settle(&mut b);
+                assert!(b.frame(vec![]).has("Save"), "{screen:?}");
+            }
+        }
+
+        #[test]
+        fn what_a_search_came_to_ends_the_list() {
+            let mut b = wide(LRC);
+            b.config.lyrics_online = true;
+            let says = |b: &mut Bench, text: &str| {
+                b.frame(vec![]);
+                assert!(b.frame(vec![]).has(text), "{text}");
+            };
+            says(
+                &mut b,
+                "Search LRCLIB and KuGou for other lyrics, or add an LRC file.",
+            );
+            b.window.lyrics.pose("searching");
+            says(&mut b, "Searching LRCLIB and KuGou…");
+            b.window.lyrics.pose("nothing");
+            says(
+                &mut b,
+                "No lyrics found. Try another spelling, or add an LRC file.",
+            );
+            let instrumental = SearchOutcome {
+                instrumental: true,
+                ..SearchOutcome::default()
+            };
+            found(b.window.lyrics.draft(), instrumental);
+            says(&mut b, "LRCLIB lists this song as an instrumental.");
+            b.config.lyrics_online = false;
+            says(&mut b, "Online lyrics are off. Add an LRC file instead.");
+        }
+
+        #[test]
+        fn seeks_of_the_page_and_of_the_app_are_one() {
+            let s = Duration::from_secs;
+            let now = std::time::Instant::now();
+            let paused = |at| PlayerState::snapshot(song(), at, PlayState::Paused);
+            let mut playback = Playback::default();
+            let mut b = wide(LRC);
+            // The app has a seek on its way.
+            let mut state = paused(s(10));
+            playback.record(Command::SeekTo(s(20)), &state, now);
+            let mut frame = |state: &PlayerState, playback: &mut Playback, events| {
+                b.position = Some(playback.position(state, now));
+                let drawn = b.frame(events);
+                for command in &drawn.commands {
+                    playback.record(*command, state, now);
+                }
+                drawn
+            };
+            assert!(frame(&state, &mut playback, vec![]).has("00:20.00"));
+            // Steps of the page go on from there, and each from the one before.
+            for to in [25, 30, 35] {
+                let drawn = frame(&state, &mut playback, press(Key::ArrowRight));
+                assert_eq!(drawn.commands, [Command::SeekTo(s(to))]);
+            }
+            assert!(frame(&state, &mut playback, vec![]).has("00:35.00"));
+            // So does one of the app in between.
+            playback.record(Command::SeekTo(s(70)), &state, now);
+            let drawn = frame(&state, &mut playback, press(Key::ArrowLeft));
+            assert_eq!(drawn.commands, [Command::SeekTo(s(65))]);
+            // Two in one frame are two steps.
+            let twice = [press(Key::ArrowLeft), press(Key::ArrowLeft)].concat();
+            let drawn = frame(&state, &mut playback, twice);
+            let steps = [60, 55].map(|to| Command::SeekTo(s(to)));
+            assert_eq!(drawn.commands, steps);
+            // Once the player has caught up, the page shows where the player is.
+            for at in [55, 56, 40] {
+                state = paused(s(at));
+                let drawn = frame(&state, &mut playback, vec![]);
+                assert!(drawn.has(&format!("00:{at}.00")), "{at}");
+            }
+        }
+
+        /// The page with the performers of its row open.
+        fn asking() -> Bench {
+            let mut b = wide(LRC);
+            click_on(&mut b, "Performers");
+            b
+        }
+
+        /// Clicks on `label`, which asks for the clipboard's text.
+        fn ask(b: &mut Bench, label: &str) {
+            click_on(b, label);
+            let now = b.time;
+            let wait = b.window.lyrics.draft().paste_wait(now);
+            assert!(wait.is_some(), "{label}");
+        }
+
+        #[test]
+        fn the_answer_is_saved_and_other_pastes_reach_the_text_fields() {
+            let mut b = asking();
+            // Before any request.
+            focus(&mut b, 0);
+            b.frame(paste("one "));
+            assert_eq!(b.window.lyrics.draft().query, "one ");
+            focus(&mut b, 1);
+            b.frame(paste("two "));
+            assert!(text(&mut b).contains("two "));
+            assert!(singers(&b, &song()).is_empty());
+            // The answer is saved and reaches neither field, even one that has the keyboard.
+            let before = text(&mut b);
+            ask(&mut b, "Paste");
+            focus(&mut b, 1);
+            b.window.lyrics.draft().error = Some("An earlier error".into());
+            b.frame(paste(PASTED));
+            assert_eq!(text(&mut b), before);
+            assert_eq!(singers(&b, &song()), ["Ana", "Bo"]);
+            assert!(b.window.lyrics.draft().error.is_none());
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            for text in [
+                "Performers saved",
+                "2 sections: Ana, Bo",
+                "Performers: Ana, Bo",
+            ] {
+                assert!(drawn.has(text), "{text}");
+            }
+            // After it, and after a request that nothing answered, pastes are the fields' again.
+            b.frame(paste("three "));
+            assert!(text(&mut b).contains("three "));
+            ask(&mut b, "Paste again");
+            focus(&mut b, 1);
+            b.time += 2.0;
+            b.frame(paste("four "));
+            assert!(text(&mut b).contains("four "));
+            assert_eq!(singers(&b, &song()), ["Ana", "Bo"]);
+        }
+
+        #[test]
+        fn an_unanswered_request_wakes_the_page_for_its_error() {
+            let mut b = asking();
+            for _ in 0..30 {
+                b.frame(vec![]);
+            }
+            ask(&mut b, "Paste");
+            for _ in 0..12 {
+                b.frame(vec![]);
+            }
+            let idle = b.frame(vec![]);
+            assert!(!idle.has(NO_CLIPBOARD_TEXT));
+            let wait = idle.repaint.as_secs_f64();
+            assert!((0.5..=2.0).contains(&wait), "{wait}");
+            b.time += wait;
+            assert!(b.frame(vec![]).has(NO_CLIPBOARD_TEXT));
+        }
+
+        #[test]
+        fn leaving_drops_the_request_without_an_error() {
+            for hide in [
+                |w: &mut AppWindow| w.close(),
+                |w: &mut AppWindow| w.open(Page::Home),
+            ] {
+                let mut b = asking();
+                ask(&mut b, "Paste");
+                hide(&mut b.window);
+                b.frame(vec![]);
+                b.window.open(Page::Lyrics);
+                b.frame(paste(PASTED));
+                b.time += 5.0;
+                assert!(!b.frame(vec![]).has(NO_CLIPBOARD_TEXT));
+                assert!(b.window.lyrics.draft().error.is_none());
+                assert!(singers(&b, &song()).is_empty());
+            }
+        }
+
+        #[test]
+        fn a_refused_text_keeps_the_saved_performers() {
+            let mut b = asking();
+            ask(&mut b, "Paste");
+            b.frame(paste(PASTED));
+            ask(&mut b, "Paste again");
+            let drawn = b.frame(paste("Lanterns over water"));
+            let error = "No headings like [Verse 1: Name] in the pasted text";
+            assert!(drawn.has(error));
+            assert_eq!(singers(&b, &song()), ["Ana", "Bo"]);
+            // Removing them leaves the lyrics, and the row offers to paste.
+            click_on(&mut b, "Remove");
+            assert!(singers(&b, &song()).is_empty());
+            settle(&mut b);
+            let drawn = b.frame(vec![]);
+            for text in ["Performers removed", "Signed by the song's artist", "Paste"] {
+                assert!(drawn.has(text), "{text}");
+            }
+            assert!(!drawn.has(error) && !drawn.has("Remove"));
+            assert_eq!(text(&mut b), LRC);
+        }
+
+        #[test]
+        fn an_answer_is_never_saved_for_another_song() {
+            let mut b = asking();
+            ask(&mut b, "Paste");
+            play_song(&mut b, other_song());
+            b.frame(paste(PASTED));
+            for song in [song(), other_song()] {
+                assert!(singers(&b, &song).is_empty());
+            }
+            b.time += 3.0;
+            assert!(!b.frame(vec![]).has(NO_CLIPBOARD_TEXT));
+        }
+
+        #[test]
+        fn an_answer_is_saved_in_every_view() {
+            for sync in [false, true] {
+                let mut b = asking();
+                ask(&mut b, "Paste");
+                if sync {
+                    b.window.lyrics.draft().start_sync();
+                } else {
+                    b.window.lyrics.draft().timing = true;
+                }
+                b.frame(paste(PASTED));
+                assert_eq!(singers(&b, &song()), ["Ana", "Bo"]);
+                assert_eq!(b.window.is_syncing(), sync);
+            }
+        }
+
+        #[test]
+        fn a_screen_twice_as_large_has_everything_twice_as_large() {
+            for view in ["editor", "timing", "syncing"] {
+                let texts = |screen: [f32; 2]| {
+                    let mut b = bench(screen, LRC);
+                    b.window.lyrics.pose(view);
+                    settle(&mut b);
+                    b.frame(vec![]).texts
+                };
+                let small = texts([1920.0, 1080.0]);
+                let large = texts([3840.0, 2160.0]);
+                assert_eq!(small.len(), large.len(), "{view}");
+                for (a, b) in small.iter().zip(&large) {
+                    // Laid out off the screen first, only for its size.
+                    if a.rect.left() < 0.0 {
+                        continue;
+                    }
+                    // Whole pixels and the hinting of the font leave small differences.
+                    let off = b.rect.center() - 2.0 * a.rect.center().to_vec2();
+                    let text = &a.text;
+                    assert!(off.to_vec2().length() < 6.0, "{view} {text} {off:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_timing_steps_and_reset_share_a_line() {
+            // The page is too narrow for that on the smallest screen.
+            for (screen, ..) in &SCREENS[1..] {
+                let mut b = bench(*screen, LRC);
+                b.window.lyrics.pose("timing");
+                settle(&mut b);
+                let drawn = b.frame(vec![]);
+                let line = |text: &str| text_at(&b, &drawn, text).center().y;
+                assert!((line("Reset") - line("+0.5 s")).abs() < 1.0, "{screen:?}");
+            }
+        }
+
+        #[test]
+        fn the_timing_view_says_why_lyrics_cannot_be_stretched() {
+            let hint = "For a sped-up or slowed version of the song";
+            let why = "The lyrics have no [length:] tag";
+            for tagged in [true, false] {
+                let tag = if tagged { "[length:3:20]\n" } else { "" };
+                let mut b = wide(&format!("{tag}{LRC}"));
+                click_on(&mut b, "Timing");
+                let drawn = b.frame(vec![]);
+                assert_eq!((drawn.has(hint), drawn.has(why)), (tagged, !tagged));
+                // The whole row is the switch, but only when there is something to stretch.
+                click_on(&mut b, "Stretch to song length");
+                let provider = &b.store.as_ref().expect("a store").provider;
+                let adjustments = provider.adjustments(&song().lyrics_key());
+                assert_eq!(adjustments.stretch, tagged);
+            }
+        }
+
+        #[test]
+        fn the_sync_list_has_three_rows_at_every_size() {
+            for (screen, ..) in SCREENS {
+                let mut b = bench(screen, "One\nTwo\nThree\nFour\nFive");
+                b.window.lyrics.pose("syncing");
+                settle(&mut b);
+                let drawn = b.frame(vec![]);
+                let page = b.parts().page;
+                let apply = text_at(&b, &drawn, "Apply");
+                assert!(page.contains_rect(apply), "{screen:?}");
+                let rows = drawn
+                    .texts
+                    .iter()
+                    .filter(|t| t.text.contains(":--.--") || t.text.starts_with("00:"));
+                let rows =
+                    rows.filter(|t| t.clip.contains_rect(t.rect) && t.rect.bottom() < apply.top());
+                assert!(rows.count() >= 3, "{screen:?}");
+                let low = page.height() < theme(b.screen).px(420.0);
+                assert_eq!(drawn.has("stamp"), !low, "{screen:?}");
             }
         }
     }

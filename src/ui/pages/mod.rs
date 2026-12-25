@@ -1,14 +1,14 @@
-//! The pages of the app window: what the sidebar has for each, and the drawing of those that are
-//! shown in the window. The lyrics are a dialog of their own.
+//! The pages of the app window: what the sidebar has for each, and their drawing.
 
 pub mod about;
 pub mod display;
 pub mod export;
 pub mod home;
+pub mod lyrics;
 pub mod shortcuts;
 
 use egui::Key;
-use encore::lyrics::LyricsState;
+use encore::lyrics::{LyricsProvider, LyricsState};
 
 use super::kit::Icon;
 use super::toasts::Progress;
@@ -76,15 +76,6 @@ impl Page {
         let place = NUMBERS.iter().position(|number| *number == key)?;
         Some(Self::ALL[place])
     }
-
-    /// Why the page cannot be opened, or `None` when it can; `song` tells whether the player has
-    /// one.
-    pub fn blocked(self, song: bool) -> Option<&'static str> {
-        match self {
-            Self::Lyrics if !song => Some("Nothing is playing"),
-            _ => None,
-        }
-    }
 }
 
 /// What is chosen in the window or on one of its pages.
@@ -117,6 +108,8 @@ pub struct Env<'a> {
     pub player: &'a PlayerState,
     /// The lyrics of the current song, or `None` with lyrics switched off.
     pub lyrics: Option<&'a LyricsState>,
+    /// Where the lyrics of any song are from.
+    pub provider: &'a LyricsProvider,
     pub layout: Layout,
     /// Name of the display font.
     pub font: &'a str,

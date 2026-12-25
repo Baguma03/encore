@@ -83,19 +83,13 @@ pub fn show(ui: &mut Ui, t: &PanelTheme, page: Page, fold: Fold, env: &Env<'_>) 
     }
 
     place.min.y = logo.bottom() + rows.logo_gap;
-    let song = env.player.current.is_some();
     ui.scope_builder(UiBuilder::new().max_rect(place), |ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(rows.gap);
         let mut entry = |ui: &mut Ui, icon, label, choice| {
-            let (on, blocked) = match choice {
-                Choice::Page(entry) => (entry == page, entry.blocked(song)),
-                _ => (false, None),
-            };
             let item = NavItem {
                 icon,
                 label,
-                on,
-                blocked,
+                on: choice == Choice::Page(page),
                 names: fold.names,
                 height: rows.entry,
             };

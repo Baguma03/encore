@@ -957,7 +957,7 @@ pub struct Place<'a> {
 }
 
 /// A ui of its own over `rect`, whose contents are cut off there.
-fn part(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
+pub(super) fn part(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
     let mut part = ui.new_child(UiBuilder::new().id_salt(name).max_rect(rect));
     part.shrink_clip_rect(rect);
     part
@@ -1954,7 +1954,7 @@ fn pick_word(ui: &mut Ui, t: &PanelTheme, options: &[Word], several: bool) -> Op
 
 /// Draws `contents` over `column` in `view` and scrolls them where they are higher than that. A
 /// thin line is below them while they go on there.
-fn scrolled(
+pub(super) fn scrolled(
     ui: &mut Ui,
     t: &PanelTheme,
     view: Rect,

@@ -140,13 +140,6 @@ impl Settings {
         }
     }
 
-    /// Whether the lyrics are on the left of the display, as the Handwritten layout always has them.
-    /// A dialog that leaves them in view is then on the right.
-    pub fn lyrics_left(&self) -> bool {
-        self.layout.writes_lyrics
-            || (self.layout.aligns_lyrics && self.lyrics_align() == LyricsAlign::Left)
-    }
-
     pub fn apply(&mut self, change: Change) -> Effect {
         let notice = match change {
             Change::Layout(layout) => {
@@ -411,27 +404,6 @@ mod tests {
             assert_eq!(names, ["theme"]);
             assert_eq!(effect, Effect::default());
             assert_eq!(s.window_theme, theme);
-        }
-    }
-
-    #[test]
-    fn the_side_of_the_lyrics_is_that_of_the_layout() {
-        let mut s = settings(&["Figtree"]);
-        for (id, align, left) in [
-            ("encore-classic", LyricsAlign::Left, true),
-            ("encore-classic", LyricsAlign::Right, false),
-            ("blend", LyricsAlign::Left, true),
-            ("blend", LyricsAlign::Right, false),
-            // These do not follow the alignment.
-            ("classic", LyricsAlign::Left, false),
-            ("vibrant", LyricsAlign::Left, false),
-            ("handwritten", LyricsAlign::Left, true),
-            ("handwritten", LyricsAlign::Right, true),
-        ] {
-            let layout = layout(id);
-            s.layout = layout;
-            s.lyrics_align.insert(layout, align);
-            assert_eq!(s.lyrics_left(), left, "{} {align:?}", layout.name);
         }
     }
 
